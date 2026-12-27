@@ -4,17 +4,27 @@
 //! what [`Root::with_calls`](crate::root::Root::with_calls) needs. So a server under test has
 //! two stand-ins: its own, and this one, of which it is a client itself.
 //!
-//! It follows the pages `docs/spec/memory-server.md` and `docs/spec/process-server.md`, but
-//! leaves out what a test of a server does not need:
+//! It follows the pages `docs/spec/memory-server.md`, `docs/spec/process-server.md` and
+//! `docs/spec/copies.md`, but leaves out what a test of a server does not need:
 //! - Every program with a number runs until it ends, also without `create`. It has the limit
 //!   [`LIMIT`], may connect to and offer everything, look at all others, and use all memory of
-//!   devices. Its creator is `init`, unless [`RootStandIn::set_creator`] says otherwise.
+//!   devices. Its creator is `init`, unless [`RootStandIn::set_creator`] says otherwise. It has
+//!   the permission `copies` and a pot and a group of its own.
+//!   [`RootStandIn::forbid_copies`] and [`RootStandIn::fix`] change that. As on the page, `init`
+//!   and every program that has offered a service or got something from `init` are fixed.
 //! - [`RootStandIn::allow_only`] limits to which names such a program may connect, and which
 //!   ones it may offer. For a program that `create` has made, only `may_connect` looks at what
 //!   `allow` has given it.
 //! - Every program counts as a client of every other one. So nobody is a stranger.
-//! - PageTables and shared ranges do not count towards the limit, and there is no limit for
-//!   the number of ranges, programs, services and connections.
+//! - PageTables and shared ranges do not count towards the limit, also not towards the 256
+//!   Pages of one `copy`. There is no limit for the number of ranges, programs, services and
+//!   connections, only for the programs of one pot.
+//! - Priorities and AVX-512 are not looked at.
+//! - `copy` leaves out memory of devices and RAM for them.
+//! - `become` happens at once, and not in steps. It takes back no capability, connection or
+//!   object from `make`. The caller of [`Root::become_program`](crate::root::Root::become_program)
+//!   goes on as the same program, and gets [`Error::Gone`] instead of no answer.
+//! - A program that is New cannot be watched.
 //! - It never reports a fault. Memory can still be used after `unmap` and after the end of a
 //!   share.
 //! - Services exist, but nobody can send a request to their Endpoints. A
@@ -63,7 +73,7 @@ use protocol::programs::{
     self, Amount, ClockRate, DEVICE_COST, Ending, INIT_TIME, INTERRUPT_SLOTS, Interrupt,
     KERNEL_TEXT_PIECE, MAX_DEVICE_GRANTS, MAX_DEVICE_PROGRAMS, MAX_GIVEN_SHARES, MAX_GIVEN_TIME,
     MAX_WATCHED, MORE_PORTS_SLOTS, ObjectKind, Overview, PciArea, Permission, PortRange, PowerOff,
-    ProgramNote, ProgramState, Screen, TimeNote,
+    ProgramNote, ProgramState, Screen, SignalSet, StartAddress, TimeNote,
 };
 use protocol::{Argument, Error, Name, ProgramNumber, pci};
 
@@ -71,6 +81,8 @@ use super::{Client, StandIn};
 use crate::either::Either;
 use crate::root::RootCalls;
 use crate::server::{Call, Kept, Outcome, Server};
+
+mod copies;
 
 /// Both protocols of the root program.
 pub type Request = Either<memory::Request, programs::Request>;
@@ -203,12 +215,39 @@ struct Program {
     gone: VecDeque<ProgramNumber>,
     /// Whether it has a Notification for that, in the slot [`listener`].
     listens: bool,
+    /// The first program of its pot, which is often itself.
+    pot: ProgramNumber,
+    /// Its group.
+    group: ProgramNumber,
+    /// Whether it may copy and replace itself.
+    copies: bool,
+    /// Whether it has offered a service, or a test has said that it cannot be copied.
+    is_fixed: bool,
+    /// Whether nobody has said which names it may use, so that it may use all.
+    is_free: bool,
+    /// If it is a copy that is not complete, the address from the last answer.
+    copy_next: Option<u64>,
+    /// Which signals it handles.
+    handled: SignalSet,
+    /// Which signals wait for it.
+    waiting: SignalSet,
+    /// Where it has begun last, and with which argument.
+    start: Option<(StartAddress, u64)>,
 }
 
 impl Program {
-    /// Has nothing yet.
-    const fn new(creator: Option<ProgramNumber>, limit: u64) -> Self {
+    /// Has nothing yet, and a pot and a group of its own.
+    const fn new(number: ProgramNumber, creator: Option<ProgramNumber>, limit: u64) -> Self {
         Self {
+            pot: number,
+            group: number,
+            copies: creator.is_none(),
+            is_fixed: false,
+            is_free: creator.is_none(),
+            copy_next: None,
+            handled: SignalSet::EMPTY,
+            waiting: SignalSet::EMPTY,
+            start: None,
             ending: None,
             ended_after: 0,
             has_begun: creator.is_none(),
@@ -265,12 +304,12 @@ impl Program {
         }
     }
 
-    /// Checks that `range` is free and that so many Pages more are within the limit. `given`
-    /// is what counts for programs that this one has created.
-    fn check(&self, range: Range, added: u64, given: u64) -> Result<(), Error> {
+    /// Checks that `range` is free and that so many Pages more are within the limit of the pot.
+    /// `others` is what counts for the pot besides [`own`](Self::own).
+    fn check(&self, range: Range, added: u64, others: u64, limit: u64) -> Result<(), Error> {
         if numbers(range).any(|page| self.pages.contains_key(&page)) {
             Err(Error::AlreadyExists)
-        } else if self.own().saturating_add(given).saturating_add(added) > self.limit {
+        } else if self.own().saturating_add(others).saturating_add(added) > limit {
             Err(Error::LimitReached)
         } else {
             Ok(())
@@ -583,8 +622,9 @@ impl RootStandIn {
         count
     }
 
-    /// Returns the Page at `address` that [`fill`](crate::root::Root::fill) has copied into a
-    /// program, and what the program may do with it.
+    /// Returns the Page at `address` that [`fill`](crate::root::Root::fill) or
+    /// [`copy`](crate::root::Root::copy) has copied into a program, and what the program may do
+    /// with it. What the program has written since is not in it.
     #[must_use]
     pub fn page(&self, program: ProgramNumber, address: u64) -> Option<(&[u8], Access)> {
         let program = self.programs.get(&program)?;
@@ -637,17 +677,19 @@ impl RootStandIn {
         })
     }
 
-    /// Returns how many Pages count for the programs that this one has created.
+    /// Returns how many Pages count for the programs that this one has started with `create`.
     fn given(&self, creator: ProgramNumber) -> u64 {
-        let programs = self.programs.values();
-        let created = programs.filter(|program| program.creator == Some(creator));
-        created.fold(0, |sum, program| sum.saturating_add(program.cost()))
+        let programs = self.programs.iter();
+        let created = programs.filter(|(number, program)| {
+            program.creator == Some(creator) && program.pot == **number
+        });
+        created.fold(0, |sum, (_, program)| sum.saturating_add(program.cost()))
     }
 
     /// Returns a program that runs, and lets it exist if it has never been seen.
     fn running(&mut self, number: ProgramNumber) -> Result<&mut Program, Error> {
         let program = self.programs.entry(number);
-        let program = program.or_insert_with(|| Program::new(None, LIMIT));
+        let program = program.or_insert_with(|| Program::new(number, None, LIMIT));
         if program.ending.is_none() && program.has_begun {
             Ok(program)
         } else {
@@ -675,7 +717,7 @@ impl RootStandIn {
         let mut may = |number: ProgramNumber, offers| {
             let program = self.running(number)?;
             // Nobody has given these anything, so they may do everything.
-            let is_free = program.creator.is_none() && !program.is_limited;
+            let is_free = program.is_free && !program.is_limited;
             Ok(is_free || program.has_name(name, offers) || owns(number, name, offers))
         };
         if !may(client, true)? {
@@ -692,10 +734,11 @@ impl RootStandIn {
             .ok_or(Error::NotFound)
     }
 
-    /// Returns a program that `client` has created and that has not begun.
+    /// Returns a program that `client` has created, that has not begun, and that is no copy
+    /// which is not complete.
     fn new_one(&mut self, client: ProgramNumber, number: u64) -> Result<&mut Program, Error> {
         let program = self.created_by(client, number)?;
-        if program.has_begun || program.ending.is_some() {
+        if program.has_begun || program.ending.is_some() || program.copy_next.is_some() {
             Err(Error::NotAllowed)
         } else {
             Ok(program)
@@ -709,8 +752,10 @@ impl RootStandIn {
     fn area(&mut self, program: ProgramNumber, address: u64) -> Area {
         let size = AREA_PAGES * PAGE_SIZE;
         let place = usize::try_from(address % size).unwrap_or(0);
-        let area = self.areas.entry((program, address / size));
-        let area = area.or_insert_with(|| {
+        let index = address / size;
+        let is_new = !self.areas.contains_key(&(program, index));
+        let area = self.areas.entry((program, index));
+        let area = *area.or_insert_with(|| {
             // Whoever gets Pages gets them full of zeros, also if they were in use before.
             if let Some(area) = USED.with_borrow_mut(Vec::pop) {
                 return area;
@@ -722,6 +767,14 @@ impl RootStandIn {
             let bytes = bytes.get_mut(start..end).unwrap_or_default();
             Cell::from_mut(bytes).as_slice_of_cells()
         });
+        // What `fill` or `copy` has put there is in the memory when somebody first looks.
+        if is_new && let Some(own) = self.programs.get(&program) {
+            let first = index * AREA_PAGES;
+            for (number, bytes) in own.contents.range(first..first + AREA_PAGES) {
+                let start = usize::try_from((number - first) * PAGE_SIZE).unwrap_or(usize::MAX);
+                write(area.get(start..).unwrap_or_default(), bytes);
+            }
+        }
         area.get(place..).unwrap_or_default()
     }
 
@@ -802,7 +855,10 @@ impl RootStandIn {
         client: ProgramNumber,
         request: memory::Request,
     ) -> Result<memory::Answer, Error> {
-        let given = self.given(client);
+        self.running(client)?;
+        let pot = self.pot_of(client);
+        let (others, limit) = self.pot_room(client);
+        let given = self.pot_given(pot);
         let limits_devices = self.limits_devices;
         let program = self.running(client)?;
         Ok(match request {
@@ -814,7 +870,7 @@ impl RootStandIn {
                     Place::Any(pages) => program.choose(pages)?,
                     Place::At(range) => range,
                 };
-                program.check(range, range.pages().get(), given)?;
+                program.check(range, range.pages().get(), others, limit)?;
                 let page = Page::new(access);
                 program
                     .pages
@@ -900,7 +956,7 @@ impl RootStandIn {
                 {
                     return Err(Error::AlreadyExists);
                 }
-                program.check(range, 0, given)?;
+                program.check(range, 0, others, limit)?;
                 let page = Page {
                     share: Some(number),
                     ..Page::new(share.access.into())
@@ -914,8 +970,8 @@ impl RootStandIn {
                 }
             }
             memory::Request::Usage => memory::Answer::Usage {
-                used: program.own().saturating_add(given),
-                limit: Limit::new(program.limit).ok_or(Error::NotFound)?,
+                used: program.own().saturating_add(others),
+                limit: Limit::new(limit).ok_or(Error::NotFound)?,
                 given,
             },
             memory::Request::MapDevice { device, place, .. } => {
@@ -942,7 +998,7 @@ impl RootStandIn {
                     Place::Any(pages) => program.choose(pages)?,
                     Place::At(range) => range,
                 };
-                program.check(range, 0, given)?;
+                program.check(range, 0, others, limit)?;
                 for (number, address) in numbers(range).zip(addresses) {
                     let page = Page {
                         device: Some(address),
@@ -963,7 +1019,7 @@ impl RootStandIn {
                     Place::Any(pages) => program.choose(pages)?,
                     Place::At(range) => range,
                 };
-                program.check(range, range.pages().get(), given)?;
+                program.check(range, range.pages().get(), others, limit)?;
                 if count(program.lent.iter()) == MAX_DEVICE_PAGES_RANGES {
                     return Err(Error::LimitReached);
                 }
@@ -1007,17 +1063,13 @@ impl RootStandIn {
                 version: programs::VERSION,
             },
             programs::Request::Create { limit, .. } => {
-                let given = self.given(client);
-                let creator = self.running(client)?;
-                let used = creator.own().saturating_add(given);
-                if used.saturating_add(limit.get()) > creator.limit {
+                let is_untrusted = self.running(client)?.is_untrusted;
+                let pot = self.pot_of(client);
+                if self.pot_used(pot).saturating_add(limit.get()) > self.pot_limit(pot) {
                     return Err(Error::LimitReached);
                 }
-                let is_untrusted = creator.is_untrusted;
-                let number = FIRST_CREATED.saturating_add(self.created);
-                self.created += 1;
-                let program = ProgramNumber::new(number).ok_or(Error::LimitReached)?;
-                let mut new = Program::new(Some(client), limit.get());
+                let program = self.next_number()?;
+                let mut new = Program::new(program, Some(client), limit.get());
                 new.is_untrusted = is_untrusted;
                 self.programs.insert(program, new);
                 programs::Answer::Create { program }
@@ -1029,12 +1081,15 @@ impl RootStandIn {
                 access,
             } => {
                 let copies = self.source.clone();
+                self.new_one(client, program)?;
+                let number = ProgramNumber::new(program).ok_or(Error::NotFound)?;
+                let (others, limit) = self.pot_room(number);
                 let program = self.new_one(client, program)?;
                 let range = target.get();
                 if source.get() != SOURCE || count(numbers(range)) != count(copies.chunks(PAGE)) {
                     return Err(Error::NotFound);
                 }
-                program.check(range, range.pages().get(), 0)?;
+                program.check(range, range.pages().get(), others, limit)?;
                 for (number, copy) in numbers(range).zip(copies.chunks(PAGE)) {
                     program.pages.insert(number, Page::new(access));
                     program.contents.insert(number, copy.into());
@@ -1051,16 +1106,12 @@ impl RootStandIn {
                 program.names.push((name, permission));
                 programs::Answer::Allow
             }
-            programs::Request::Begin { program, .. } => {
-                let new = self.new_one(client, program)?;
-                new.has_begun = true;
-                let name = new.name;
-                let end = self.ends_at_begin.take_if(|(one, _)| Some(*one) == name);
-                if let Some((_, code)) = end
-                    && let Some(number) = ProgramNumber::new(program)
-                {
-                    self.end(number, Ending::Exited { code }, call);
-                }
+            programs::Request::Begin {
+                program,
+                start,
+                argument,
+            } => {
+                self.begin(client, program, (start, argument), call)?;
                 programs::Answer::Begin
             }
             programs::Request::Exit { code } => {
@@ -1076,22 +1127,9 @@ impl RootStandIn {
             }
             programs::Request::Wait { program } => {
                 let program = program.map(|program| program.get());
-                if let Some(number) = program {
-                    let program = self.created_by(client, number)?;
-                    if !program.has_begun && program.ending.is_none() {
-                        return Err(Error::NotAllowed);
-                    }
-                }
-                let mut programs = self.programs.values();
-                let is_own = |program: &Program| {
-                    program.creator == Some(client)
-                        && (program.has_begun || program.ending.is_some())
-                };
-                if !programs.any(is_own) {
-                    return Err(Error::NotFound);
-                }
-                if let Some(answer) = self.result(client, program) {
-                    return Ok(Some(answer));
+                self.check_wait(client, program)?;
+                if let Some((program, ending)) = self.result(client, program, false) {
+                    return Ok(Some(programs::Answer::Wait { program, ending }));
                 }
                 let waiting = Waiting::End(client, program, call.keep()?);
                 self.waiting.push(waiting);
@@ -1107,6 +1145,7 @@ impl RootStandIn {
                     return Err(Error::AlreadyExists);
                 }
                 self.services.push((name, client));
+                self.running(client)?.is_fixed = true;
                 let capability = self.object(false)?;
                 for index in (0..self.waiting.len()).rev() {
                     let waits = matches!(
@@ -1339,8 +1378,10 @@ impl RootStandIn {
                 programs::Answer::KernelText { length, bytes }
             }
             programs::Request::GiveDevice { program, place } => {
-                let own = self.new_one(client, program)?;
-                let (has_one, used, limit) = (own.has_device, own.own(), own.limit);
+                let has_one = self.new_one(client, program)?.has_device;
+                let number = ProgramNumber::new(program).ok_or(Error::NotFound)?;
+                let pot = self.pot_of(number);
+                let (used, limit) = (self.pot_used(pot), self.pot_limit(pot));
                 if client != ProgramNumber::INIT {
                     return Err(Error::NotAllowed);
                 }
@@ -1430,6 +1471,47 @@ impl RootStandIn {
                     time: (!has_ended).then_some(time),
                 }
             }
+            programs::Request::AllowCopies { program } => {
+                self.allow_copies(client, program)?;
+                programs::Answer::AllowCopies
+            }
+            programs::Request::CreateHere { .. } => programs::Answer::CreateHere {
+                program: self.create_here(client)?,
+            },
+            programs::Request::Copy { begun } => self.copy(client, begun)?,
+            programs::Request::Become {
+                program,
+                start,
+                argument,
+                signals,
+            } => {
+                self.replace(client, program, (start, argument), signals, call)?;
+                return Ok(None);
+            }
+            programs::Request::WaitNow { program, keep } => {
+                let program = program.map(|program| program.get());
+                self.check_wait(client, program)?;
+                let (program, ending) = self.result(client, program, keep).ok_or(Error::NotYet)?;
+                programs::Answer::WaitNow { program, ending }
+            }
+            programs::Request::Handle { signals, program } => {
+                let Some(before) = self.handle(client, signals, program, call)? else {
+                    return Ok(None);
+                };
+                programs::Answer::Handle { before }
+            }
+            programs::Request::SendSignal { to, signal } => {
+                let Some(programs) = self.send_signal(client, to, signal, call)? else {
+                    return Ok(None);
+                };
+                programs::Answer::SendSignal { programs }
+            }
+            programs::Request::NextSignal { of } => self.next_signal(client, of)?,
+            programs::Request::SetGroup { program, group } => {
+                self.set_group(client, program, group)?;
+                programs::Answer::SetGroup
+            }
+            programs::Request::GroupOf { program } => self.group_of(client, program)?,
         }))
     }
 
@@ -1464,9 +1546,33 @@ impl RootStandIn {
         Ok(SlotName::own(first + *given - 1))
     }
 
-    /// Returns how a program of `client` has ended, and forgets it. If several fit, it is the
-    /// one that has ended first.
-    fn result(&mut self, client: ProgramNumber, wanted: Option<u64>) -> Option<programs::Answer> {
+    /// Makes sure that `client` can wait for this program, or for any.
+    fn check_wait(&mut self, client: ProgramNumber, program: Option<u64>) -> Result<(), Error> {
+        if let Some(number) = program {
+            let program = self.created_by(client, number)?;
+            if !program.has_begun && program.ending.is_none() {
+                return Err(Error::NotAllowed);
+            }
+        }
+        let mut programs = self.programs.values();
+        let is_own = |program: &Program| {
+            program.creator == Some(client) && (program.has_begun || program.ending.is_some())
+        };
+        if programs.any(is_own) {
+            Ok(())
+        } else {
+            Err(Error::NotFound)
+        }
+    }
+
+    /// Returns how a program of `client` has ended, and forgets it unless `keep` is set. If
+    /// several fit, it is the one that has ended first.
+    fn result(
+        &mut self,
+        client: ProgramNumber,
+        wanted: Option<u64>,
+        keep: bool,
+    ) -> Option<(ProgramNumber, Ending)> {
         let programs = self.programs.iter_mut();
         let ended = programs.filter(|(number, program)| {
             program.creator == Some(client)
@@ -1474,11 +1580,10 @@ impl RootStandIn {
                 && wanted.is_none_or(|wanted| wanted == number.get())
         });
         let (number, program) = ended.min_by_key(|(_, program)| program.ended_after)?;
-        program.creator = None;
-        Some(programs::Answer::Wait {
-            program: *number,
-            ending: program.ending?,
-        })
+        if !keep {
+            program.creator = None;
+        }
+        Some((*number, program.ending?))
     }
 
     /// Ends a program with its family, and tells those who want to know. Only its own result is
@@ -1515,6 +1620,9 @@ impl RootStandIn {
         program.ended_after = self.ended;
         self.ended += 1;
         program.pages.clear();
+        program.copy_next = None;
+        program.waiting = SignalSet::EMPTY;
+        let creator = program.creator;
         if limits_devices {
             program.lent.clear();
         }
@@ -1529,22 +1637,32 @@ impl RootStandIn {
                 program.listens = program.listens && call.signal(listener(*watcher));
             }
         }
+        if let Some(creator) = creator {
+            self.child_has_ended(creator, call);
+        }
+        self.give_up_requests(number, call);
+        for index in (0..self.waiting.len()).rev() {
+            let Some(Waiting::End(client, wanted, _)) = self.waiting.get(index) else {
+                continue;
+            };
+            let (client, wanted) = (*client, *wanted);
+            if let Some((program, ending)) = self.result(client, wanted, false)
+                && let Waiting::End(_, _, kept) = self.waiting.remove(index)
+            {
+                let answer = programs::Answer::Wait { program, ending };
+                call.answer(kept, Ok(Either::Second(answer)));
+            }
+        }
+    }
+
+    /// Answers every request of this program that waits with [`Error::Gone`].
+    fn give_up_requests(&mut self, number: ProgramNumber, call: &mut Call<'_, Request>) {
         for index in (0..self.waiting.len()).rev() {
             let waiting = self.waiting.get(index);
             if waiting.is_some_and(|waiting| waiting.client() == number) {
                 let (Waiting::End(_, _, kept) | Waiting::Service(_, _, kept)) =
                     self.waiting.remove(index);
                 call.answer(kept, Err(Error::Gone));
-                continue;
-            }
-            let Some(Waiting::End(client, wanted, _)) = waiting else {
-                continue;
-            };
-            let (client, wanted) = (*client, *wanted);
-            if let Some(answer) = self.result(client, wanted)
-                && let Waiting::End(_, _, kept) = self.waiting.remove(index)
-            {
-                call.answer(kept, Ok(Either::Second(answer)));
             }
         }
     }
@@ -1629,6 +1747,13 @@ impl<const REPLIES: usize> RootCalls for Client<'_, RootStandIn, REPLIES> {
 /// The slot for the Notification of a program.
 fn listener(program: ProgramNumber) -> SlotName {
     SlotName::from_raw(program.get().saturating_add(1 << 40))
+}
+
+/// Copies `bytes` to the start of `memory`.
+fn write(memory: &[Cell<u8>], bytes: &[u8]) {
+    for (place, byte) in memory.iter().zip(bytes) {
+        place.set(*byte);
+    }
 }
 
 /// Returns the numbers of the Pages of a range.

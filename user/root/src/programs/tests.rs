@@ -6,7 +6,11 @@
 //!
 //! **Only `library.rs` knows the names and signatures of the real process server.**
 
+mod becoming;
 mod connecting;
+mod copies;
+mod copy_model;
+mod copy_sequences;
 mod creating;
 mod device_pages;
 mod devices;
@@ -25,6 +29,7 @@ mod more_ports;
 mod ports;
 mod sequences;
 mod sharing;
+mod signals;
 mod steps;
 mod subject;
 mod time;
@@ -36,12 +41,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::vec::Vec;
 
 use protocol::memory::{
-    Address, DeviceAccess, DeviceAddress, DeviceRange, Limit, PAGE_SIZE, Pages, Range,
+    Access, Address, DeviceAccess, DeviceAddress, DeviceRange, Limit, PAGE_SIZE, Pages, Range,
 };
 use protocol::memory::{PIECE_PAGES, Place, Request as MemoryRequest};
 use protocol::programs::{
     Amount, Answer, ClockRate, Colour, Ending, Interrupt, LAST_SLOT, ObjectKind, PciArea,
-    Permission, PortRange, PowerOff, Priority, Request, Screen, StartAddress,
+    Permission, PortRange, PowerOff, Priority, Recipients, Request, Screen, Signal, SignalSet,
+    StartAddress,
 };
 use protocol::{
     Badge, Error, Failure, Message, Name, ProgramNumber, ThreadNumber, TypedAnswer, TypedRequest,
@@ -326,6 +332,102 @@ fn connect(text: &str) -> Request {
 fn connect_later(text: &str) -> Request {
     Request::ConnectLater { name: name(text) }
 }
+
+fn allow_copies(program: u64) -> Request {
+    Request::AllowCopies { program }
+}
+
+fn mark_untrusted(program: u64) -> Request {
+    Request::MarkUntrusted { program }
+}
+
+fn create_here(priority: u64) -> Request {
+    Request::CreateHere {
+        priority: Priority::new(priority).unwrap(),
+        avx512: false,
+    }
+}
+
+/// Goes on with a copy, at the address from the last answer.
+fn copy_on(copy: u64, next: u64) -> Request {
+    Request::Copy {
+        begun: Some((core::num::NonZeroU64::new(copy).unwrap(), next)),
+    }
+}
+
+/// Asks for `become`, with the same start and argument as [`begin`].
+fn become_new(program: u64, signals: &[u64]) -> Request {
+    Request::Become {
+        program,
+        start: StartAddress::new(START).unwrap(),
+        argument: 7,
+        signals: set_of(signals),
+    }
+}
+
+fn wait_now(program: u64) -> Request {
+    Request::WaitNow {
+        program: core::num::NonZeroU64::new(program),
+        keep: false,
+    }
+}
+
+/// Returns the set of signals with these numbers.
+fn set_of(signals: &[u64]) -> SignalSet {
+    let signals = signals.iter().map(|signal| Signal::new(*signal).unwrap());
+    signals.fold(SignalSet::EMPTY, SignalSet::with)
+}
+
+/// Says which signals a new program handles, or for 0 the caller.
+fn handle(program: u64, signals: &[u64]) -> Request {
+    Request::Handle {
+        signals: set_of(signals),
+        program: core::num::NonZeroU64::new(program),
+    }
+}
+
+/// Sends a signal, or for 0 none.
+fn send_signal(to: Recipients, signal: u64) -> Request {
+    Request::SendSignal {
+        to,
+        signal: Signal::new(signal),
+    }
+}
+
+fn next_signal(of: &[u64]) -> Request {
+    Request::NextSignal { of: set_of(of) }
+}
+
+fn set_group(program: u64, group: u64) -> Request {
+    Request::SetGroup {
+        program: core::num::NonZeroU64::new(program),
+        group: core::num::NonZeroU64::new(group),
+    }
+}
+
+fn group_of(program: u64) -> Request {
+    Request::GroupOf {
+        program: core::num::NonZeroU64::new(program),
+    }
+}
+
+fn map(pages: u64) -> MemoryRequest {
+    MemoryRequest::Map {
+        place: Place::Any(Pages::new(pages).unwrap()),
+        access: Access::ReadWrite,
+    }
+}
+
+fn map_at(address: u64, pages: u64, access: Access) -> MemoryRequest {
+    let (address, pages) = (Address::new(address).unwrap(), Pages::new(pages).unwrap());
+    MemoryRequest::Map {
+        place: Place::At(Range::new(address, pages).unwrap()),
+        access,
+    }
+}
+
+/// Begins a copy of the caller.
+const COPY: Request = Request::Copy { begun: None };
 
 const NOTIFICATION: Request = Request::Make {
     kind: ObjectKind::Notification,
@@ -655,6 +757,156 @@ impl<'a> World<'a> {
         client
     }
 
+    /// Makes a program of `init` that may copy itself, and starts it.
+    fn unix(&mut self, limit: u64) -> u64 {
+        self.unix_with(limit, &[])
+    }
+
+    /// The same, for one that may do this too.
+    fn unix_with(&mut self, limit: u64, names: &[(Permission, &str)]) -> u64 {
+        let program = self.child_with(1, limit);
+        for (permission, text) in names {
+            self.ok(1, allow(program, *permission, text));
+        }
+        self.ok(1, allow_copies(program));
+        self.ok(1, begin(program));
+        program
+    }
+
+    /// Sends one `copy`, and returns the number of the copy and the next address, or 0.
+    fn copy_part(&mut self, program: u64, request: Request) -> (u64, u64) {
+        match self.ok(program, request) {
+            Answer::Copy { program, next } => {
+                (program.get(), next.map_or(0, core::num::NonZero::get))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Makes a whole copy of a program, which does not run yet.
+    fn copy(&mut self, program: u64) -> u64 {
+        let (copy, mut next) = self.copy_part(program, COPY);
+        while next != 0 {
+            let (same, after) = self.copy_part(program, copy_on(copy, next));
+            assert_eq!(same, copy);
+            assert!(after == 0 || after > next, "it goes back");
+            next = after;
+        }
+        copy
+    }
+
+    /// The same, and starts it.
+    fn fork(&mut self, program: u64) -> u64 {
+        let copy = self.copy(program);
+        self.ok(program, begin(copy));
+        copy
+    }
+
+    /// Makes an empty program in the pot of the caller.
+    fn here(&mut self, program: u64) -> u64 {
+        match self.ok(program, create_here(0)) {
+            Answer::CreateHere { program } => program.get(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Asks for `become`, which has to succeed. A patient world also does all of its steps.
+    fn replace(&mut self, program: u64, new: u64, signals: &[u64]) {
+        let answer = self.ask(program, become_new(new, signals));
+        // Nobody but a borrower of the capability can see it.
+        assert_eq!(answer, Some(Err(Error::Gone)));
+    }
+
+    /// Lets a program map so many Pages, and returns where.
+    fn map(&mut self, program: u64, pages: u64) -> u64 {
+        self.memory(program, map(pages)).unwrap()[0]
+    }
+
+    /// Lets a program use an address, with a fault if it needs one. Returns whether it goes on.
+    fn reach(&mut self, program: u64, address: u64, access: Access) -> bool {
+        if self.subject.can_reach(program, address, access) {
+            return true;
+        }
+        let code = match access {
+            Access::Read => 4,
+            Access::ReadWrite => 6,
+            Access::ReadExecute => 0x14,
+        };
+        self.fault(program, [14, address, code, START]);
+        let goes_on = self.resumed() == [program];
+        assert_eq!(goes_on, self.subject.can_reach(program, address, access));
+        goes_on
+    }
+
+    /// Lets a program write to the start of a Page.
+    fn put(&mut self, program: u64, address: u64, value: u64) {
+        assert!(self.reach(program, address, Access::ReadWrite));
+        assert!(self.subject.write(program, address, value));
+    }
+
+    /// What a program finds at the start of a Page.
+    fn get(&mut self, program: u64, address: u64) -> u64 {
+        assert!(self.reach(program, address, Access::Read));
+        self.subject.read(program, address).unwrap()
+    }
+
+    /// The state and the Pages of a program, and its creator, as `next_program` says. `None` if
+    /// there is no such program.
+    fn note(&mut self, program: u64) -> Option<[u64; 3]> {
+        let [found, state, pages, creator] = self.send(1, 0x2_0026, [program - 1, 0, 0, 0]).words;
+        (found == program).then_some([state, pages, creator])
+    }
+
+    /// Whether a program is untrusted. The kernel and the answer have to agree.
+    fn is_marked(&mut self, program: u64) -> bool {
+        let answer = self.send(1, 0x2_0033, [program, 0, 0, 0]);
+        assert_eq!(answer.label, 0, "{program}");
+        let is_marked = answer.words == [1, 0, 0, 0];
+        if let Some(thread) = self.seen().threads.get(&program) {
+            assert_eq!(thread.is_untrusted, is_marked, "{program}");
+        }
+        is_marked
+    }
+
+    /// Sends a signal to one program, which has to be there.
+    fn signal_to(&mut self, from: u64, to: u64, signal: u64) {
+        let answer = self.ok(from, send_signal(Recipients::Program(to), signal));
+        assert_eq!(answer, Answer::SendSignal { programs: 1 });
+    }
+
+    /// Returns all signals that wait for a program, without taking any.
+    fn waiting(&mut self, program: u64) -> SignalSet {
+        match self.ok(program, next_signal(&[])) {
+            Answer::NextSignal {
+                signal: None,
+                others,
+            } => others,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Returns the group of a program, and the first program of its pot.
+    fn group(&mut self, who: u64, program: u64) -> (u64, u64) {
+        match self.ok(who, group_of(program)) {
+            Answer::GroupOf { group, first } => (group.get(), first.get()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Takes the result of a program that has ended, with `wait_now`.
+    fn how(&mut self, creator: u64, program: u64) -> Ending {
+        match self.ok(creator, wait_now(program)) {
+            Answer::WaitNow {
+                program: found,
+                ending,
+            } => {
+                assert_eq!(found.get(), program);
+                ending
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// Takes the answer to `wait` apart.
     fn result(&self, program: u64, request: &Request) -> (u64, Ending) {
         match self.answer_to(program, request) {
@@ -670,7 +922,7 @@ impl<'a> World<'a> {
             program: Some(ended),
         } = self.ok(program, Request::NextGone)
         {
-            assert!(news.len() < 128, "a program is returned twice");
+            assert!(news.len() < 256, "a program is returned twice");
             news.push(ended.get());
         }
         news

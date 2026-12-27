@@ -83,7 +83,7 @@ impl Shares {
 
 impl Programs<'_> {
     /// Returns the share of the program at this place, if it has one of its own.
-    fn own_share(&self, place: Place) -> Option<ShareNumber> {
+    pub(super) fn own_share(&self, place: Place) -> Option<ShareNumber> {
         let program = self.table.get(place)?;
         let number = program.share?;
         let given = self.shares.get(number)?;

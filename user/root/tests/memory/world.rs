@@ -356,6 +356,95 @@ impl World<'_> {
         Ok(())
     }
 
+    /// Makes a program in the pot of `member`, with a Thread and objects like a real one.
+    pub fn create_here(&mut self, index: usize, member: usize) -> Result<(), Error> {
+        self.checked(|world| {
+            let (place, member) = (at(index), at(member));
+            world.memory.create_here(&mut world.fake, place, member)
+        })?;
+        let frames = self.memory.object_frames(at(index)).unwrap();
+        self.fake.make_other(frames.thread);
+        self.fake.make_other(frames.objects);
+        self.check();
+        Ok(())
+    }
+
+    /// Returns what counts for one program.
+    pub fn own(&self, index: usize) -> u64 {
+        self.memory.used_pages(at(index))
+    }
+
+    /// Does one `copy` request, and checks that it has copied at most 256 Pages, with the
+    /// PageTables and the Pages of the stack.
+    pub fn copy(&mut self, target: usize, source: usize, start: u64) -> Result<Option<u64>, Error> {
+        let before = self.own(target);
+        let next = self.checked(|world| {
+            let (target, source) = (at(target), at(source));
+            world.memory.copy(&mut world.fake, target, source, start)
+        })?;
+        assert!(
+            next.is_none_or(|next| next > start),
+            "no progress: {next:?}"
+        );
+        let pages = |address| address / PAGE_SIZE;
+        let stack = pages(STACK_START)..pages(STACK_START) + 64;
+        let stack = stack.filter(|&page| page >= start && next.is_none_or(|next| page < next));
+        let copied = self.own(target) - before + stack.count() as u64;
+        assert!(copied <= 256, "one request has copied {copied} Pages");
+        Ok(next)
+    }
+
+    /// Repeats `copy` from `start` on until the copy is complete, and returns how many
+    /// requests that took.
+    pub fn copy_from(&mut self, target: usize, source: usize, start: u64) -> Result<u64, Error> {
+        let mut start = Some(start);
+        let mut calls = 0;
+        while let Some(from) = start {
+            start = self.copy(target, source, from)?;
+            calls += 1;
+            assert!(calls < 10_000, "the copy never ends");
+        }
+        Ok(calls)
+    }
+
+    /// The same, from the first Page on.
+    pub fn copy_all(&mut self, target: usize, source: usize) -> Result<u64, Error> {
+        let start = self.memory.first_to_copy(at(source)).unwrap();
+        self.copy_from(target, source, start)
+    }
+
+    /// Destroys the Thread and the objects of a program, and empties it in as many steps as
+    /// it takes. Returns how many.
+    pub fn strip(&mut self, index: usize) -> u64 {
+        let frames = self.memory.object_frames(at(index)).unwrap();
+        self.fake.clear(frames.thread);
+        self.fake.clear(frames.objects);
+        let mut steps = 0;
+        loop {
+            let before = self.memory.free_pages();
+            let is_done = self.memory.strip(&mut self.fake, at(index));
+            self.check();
+            assert!(self.memory.free_pages() - before <= PAGES_PER_STEP);
+            steps += 1;
+            assert!(steps < 10_000, "strip never ends");
+            if is_done {
+                return steps;
+            }
+        }
+    }
+
+    /// Puts the new program at `from` in the place of the stripped one at `index`.
+    pub fn adopt(&mut self, index: usize, from: usize) {
+        let frames = self.memory.object_frames(at(from));
+        let adopted = self.memory.adopt(&mut self.fake, at(index), at(from));
+        assert_eq!(adopted, Some(()));
+        self.check();
+        assert_eq!(self.memory.object_frames(at(index)), frames);
+        assert_eq!(self.memory.object_frames(at(from)), None);
+        assert_eq!(self.own(from), 0);
+        assert!(self.fake.is_empty(at(from)), "something is left");
+    }
+
     /// Ends a program in as many steps as it takes, like the module for programs.
     pub fn end(&mut self, index: usize) {
         if let Some(frames) = self.memory.object_frames(at(index)) {
@@ -530,15 +619,23 @@ impl World<'_> {
         Ok([address, pages, access])
     }
 
-    /// Returns how many Pages count for a program. Asking changes nothing, so this checks no
-    /// notes.
+    /// Returns how many Pages count for a program and the others in its pot.
     pub fn used(&mut self, index: usize) -> u64 {
+        self.usage(index)[0]
+    }
+
+    /// Returns the three words of `usage`: what counts for the pot, its limit, and what counts
+    /// for the programs that its programs have created. Asking changes nothing, so this checks
+    /// no notes.
+    pub fn usage(&mut self, index: usize) -> [u64; 3] {
         let actions = self.fake.actions();
         let is_checked = std::mem::replace(&mut self.is_checked, false);
         let answer = self.ask(index, protocol::memory::USAGE, [0; 4]);
         self.is_checked = is_checked;
         assert_eq!(self.fake.actions(), actions);
-        answer.unwrap()[0]
+        let [used, limit, given, zero] = answer.unwrap();
+        assert_eq!(zero, 0);
+        [used, limit, given]
     }
 
     /// Copies Pages into a new program.

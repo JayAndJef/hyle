@@ -251,6 +251,7 @@ pub fn reason(failure: Failure) -> &'static str {
         Error::LimitReached => "too many programs or files are in use",
         Error::OutOfMemory => "no RAM is left",
         Error::Gone => "the server has ended",
+        Error::NotYet => "there is nothing yet",
         NOT_A_FOLDER => "not a folder",
         IS_A_FOLDER => "is a folder",
         NOT_EMPTY => "the folder is not empty",

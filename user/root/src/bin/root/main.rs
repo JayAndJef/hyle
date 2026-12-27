@@ -171,6 +171,7 @@ fn prepare(info: &BootInfo, places: usize) -> Prepared {
         Notes::pages::<memory::Program>(places),
         Notes::pages::<programs::Program>(lists.programs),
         Notes::pages::<u64>(lists.numbers),
+        Notes::pages::<u64>(lists.groups),
         Notes::pages::<u16>(lists.services),
         Notes::pages::<u16>(lists.waiting),
         Notes::pages::<Option<Kept>>(places),
@@ -211,6 +212,7 @@ fn prepare(info: &BootInfo, places: usize) -> Prepared {
     let programs = programs::Storage {
         programs: notes.copies(supply_ref, lists.programs, &NO_PROGRAM),
         numbers: notes.copies(supply_ref, lists.numbers, &0),
+        groups: notes.copies(supply_ref, lists.groups, &0),
         services: notes.copies(supply_ref, lists.services, &0),
         waiting: notes.copies(supply_ref, lists.waiting, &0),
     };

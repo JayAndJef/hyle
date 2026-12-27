@@ -235,6 +235,9 @@ fn finish(ending: Ending) -> ! {
     let reason = match ending {
         Ending::Exited { code } => Reason::new(format_args!("init ended with code {code}")),
         Ending::Stopped => Reason::new(format_args!("init ended: it was stopped")),
+        Ending::Signalled(signal) => {
+            Reason::new(format_args!("init ended by the signal {}", signal.get()))
+        }
         Ending::Crashed(crash) => {
             let (fault, instruction) = (crash.fault(), crash.instruction());
             let address = crash.address().unwrap_or(0);

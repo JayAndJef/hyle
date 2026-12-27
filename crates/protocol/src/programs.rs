@@ -1,11 +1,13 @@
 //! Protocol 2: starts and ends programs, and connects them with each other. The root
 //! program serves it.
 //!
-//! `docs/spec/process-server.md` specifies it.
+//! `docs/spec/process-server.md` specifies it, and `docs/spec/copies.md` the operations from
+//! 57 on.
 
 mod arguments;
 mod ending;
 mod looking;
+mod signals;
 
 use core::num::{NonZeroU16, NonZeroU64};
 
@@ -19,6 +21,7 @@ pub use ending::{Crash, Ending};
 pub use looking::{
     ClockRate, Colour, Overview, PciArea, PowerOff, ProgramNote, ProgramState, Screen, TimeNote,
 };
+pub use signals::{Recipients, Signal, SignalSet};
 
 use crate::badge::ProgramNumber;
 use crate::common::{DESCRIBE, Description};
@@ -34,7 +37,7 @@ use crate::pci;
 pub const NUMBER: NonZeroU16 = NonZeroU16::new(2).unwrap();
 
 /// The version that this module describes.
-pub const VERSION: NonZeroU64 = NonZeroU64::new(9).unwrap();
+pub const VERSION: NonZeroU64 = NonZeroU64::new(10).unwrap();
 
 /// The number of [`Request::Create`].
 pub const CREATE: u16 = 16;
@@ -153,6 +156,36 @@ pub const BOOT_DISK: u16 = 55;
 /// The number of [`Request::MayConnect`].
 pub const MAY_CONNECT: u16 = 56;
 
+/// The number of [`Request::AllowCopies`].
+pub const ALLOW_COPIES: u16 = 57;
+
+/// The number of [`Request::CreateHere`].
+pub const CREATE_HERE: u16 = 58;
+
+/// The number of [`Request::Copy`].
+pub const COPY: u16 = 59;
+
+/// The number of [`Request::Become`].
+pub const BECOME: u16 = 60;
+
+/// The number of [`Request::WaitNow`].
+pub const WAIT_NOW: u16 = 61;
+
+/// The number of [`Request::Handle`].
+pub const HANDLE: u16 = 62;
+
+/// The number of [`Request::SendSignal`].
+pub const SEND_SIGNAL: u16 = 63;
+
+/// The number of [`Request::NextSignal`].
+pub const NEXT_SIGNAL: u16 = 64;
+
+/// The number of [`Request::SetGroup`].
+pub const SET_GROUP: u16 = 65;
+
+/// The number of [`Request::GroupOf`].
+pub const GROUP_OF: u16 = 66;
+
 /// How much of the processor's time the root program has for itself.
 pub const ROOT_TIME: Amount = Amount::new(50).unwrap();
 
@@ -226,7 +259,13 @@ pub const MAX_CONNECTIONS: u64 = 32;
 
 /// The most programs that a program can watch, together with those that have ended and
 /// that it has not asked for yet.
-pub const MAX_WATCHED: u64 = 128;
+pub const MAX_WATCHED: u64 = 256;
+
+/// The most programs in one pot, in all states.
+pub const MAX_POT: u64 = 64;
+
+/// The most Pages that one [`Request::Copy`] copies, with the PageTables for them.
+pub const MAX_COPY_PAGES: u64 = 256;
 
 /// The most interrupts that a program can have: one for each of [`INTERRUPT_SLOTS`].
 pub const MAX_INTERRUPTS: u64 = 4;
@@ -484,6 +523,109 @@ pub enum Request {
         /// The name.
         name: Name,
     },
+    /// Lets a new program copy and replace itself.
+    AllowCopies {
+        /// The number of the new program.
+        program: u64,
+    },
+    /// Makes a new program in the pot of the caller, which does not run yet.
+    CreateHere {
+        /// Its priority.
+        priority: Priority,
+        /// Whether its Thread can use AVX-512.
+        avx512: bool,
+    },
+    /// Begins a copy of the caller, or goes on with one.
+    Copy {
+        /// The copy, and the address from the last answer. `None` to begin.
+        begun: Option<(NonZeroU64, u64)>,
+    },
+    /// Puts the contents of a new program in the place of the caller. There is no [`Answer`]
+    /// for it, because the caller has nothing left that could get one.
+    Become {
+        /// The number of the new program.
+        program: u64,
+        /// Where the first instruction is.
+        start: StartAddress,
+        /// What `rdi` holds at the start.
+        argument: u64,
+        /// Which signals the new contents handle.
+        signals: SignalSet,
+    },
+    /// Returns how a program of the caller has ended, if one has.
+    WaitNow {
+        /// The number of the program. `None` is for whichever has ended first.
+        program: Option<NonZeroU64>,
+        /// Whether the result stays, so that the next request finds it again.
+        keep: bool,
+    },
+    /// Says which signals a program handles.
+    Handle {
+        /// The signals.
+        signals: SignalSet,
+        /// A new program of the caller, or `None` for the caller itself.
+        program: Option<NonZeroU64>,
+    },
+    /// Sends a signal.
+    SendSignal {
+        /// Who gets it.
+        to: Recipients,
+        /// The signal, or `None` to find out only whether somebody is there.
+        signal: Option<Signal>,
+    },
+    /// Fetches a signal that waits.
+    NextSignal {
+        /// Which signals to fetch.
+        of: SignalSet,
+    },
+    /// Puts a program into a group.
+    SetGroup {
+        /// A program of the caller, or `None` for the caller itself.
+        program: Option<NonZeroU64>,
+        /// The group, or `None` for one with the number of the program.
+        group: Option<NonZeroU64>,
+    },
+    /// Asks in which group and pot a program is.
+    GroupOf {
+        /// The program, or `None` for the caller itself.
+        program: Option<NonZeroU64>,
+    },
+}
+
+/// Reads the arguments of [`Request::Copy`].
+fn decode_copy([program, address]: [u64; 2]) -> Result<Request, Error> {
+    match NonZeroU64::new(program) {
+        Some(program) => Ok(Request::Copy {
+            begun: Some((program, address)),
+        }),
+        None if address == 0 => Ok(Request::Copy { begun: None }),
+        None => Err(Error::InvalidArgument(Argument::Word2)),
+    }
+}
+
+/// Reads the arguments of [`Request::SendSignal`].
+fn decode_signal([number, signal, kind]: [u64; 3]) -> Result<Request, Error> {
+    let signal = match signal {
+        0 => None,
+        _ => Some(Signal::new(signal).ok_or(Error::InvalidArgument(Argument::Word2))?),
+    };
+    let to = match kind {
+        0 => Recipients::Program(number),
+        1 => Recipients::Group(number),
+        2 if number == 0 => Recipients::Pot,
+        2 => return Err(Error::InvalidArgument(Argument::Word1)),
+        _ => return Err(Error::InvalidArgument(Argument::Word3)),
+    };
+    Ok(Request::SendSignal { to, signal })
+}
+
+/// Reads an argument that is 1 for yes and 0 for no.
+fn decode_choice(word: u64, argument: Argument) -> Result<bool, Error> {
+    match word {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Error::InvalidArgument(argument)),
+    }
 }
 
 /// Reads the arguments of [`Request::GivePorts`] and [`Request::GiveMorePorts`].
@@ -641,6 +783,46 @@ impl TypedRequest for Request {
                 let [first, second, third] = name.words();
                 (MAY_CONNECT, [*program, first, second, third])
             }
+            Self::AllowCopies { program } => (ALLOW_COPIES, [*program, 0, 0, 0]),
+            Self::CreateHere { priority, avx512 } => {
+                (CREATE_HERE, [priority.get(), u64::from(*avx512), 0, 0])
+            }
+            Self::Copy { begun } => {
+                let (program, address) = begun.map_or((0, 0), |(copy, next)| (copy.get(), next));
+                (COPY, [program, address, 0, 0])
+            }
+            Self::Become {
+                program,
+                start,
+                argument,
+                signals,
+            } => (BECOME, [*program, start.get(), *argument, signals.0]),
+            Self::WaitNow { program, keep } => {
+                let program = program.map_or(0, NonZeroU64::get);
+                (WAIT_NOW, [program, u64::from(*keep), 0, 0])
+            }
+            Self::Handle { signals, program } => {
+                let program = program.map_or(0, NonZeroU64::get);
+                (HANDLE, [signals.0, program, 0, 0])
+            }
+            Self::SendSignal { to, signal } => {
+                let (number, kind) = match to {
+                    Recipients::Program(number) => (*number, 0),
+                    Recipients::Group(number) => (*number, 1),
+                    Recipients::Pot => (0, 2),
+                };
+                let signal = signal.map_or(0, Signal::get);
+                (SEND_SIGNAL, [number, signal, kind, 0])
+            }
+            Self::NextSignal { of } => (NEXT_SIGNAL, [of.0, 0, 0, 0]),
+            Self::SetGroup { program, group } => {
+                let [program, group] = [program, group].map(|n| n.map_or(0, NonZeroU64::get));
+                (SET_GROUP, [program, group, 0, 0])
+            }
+            Self::GroupOf { program } => {
+                let program = program.map_or(0, NonZeroU64::get);
+                (GROUP_OF, [program, 0, 0, 0])
+            }
         };
         Message::request(NUMBER, operation, words)
     }
@@ -656,11 +838,7 @@ impl TypedRequest for Request {
                 let limit = Limit::new(limit).ok_or(Error::InvalidArgument(Argument::Word1))?;
                 let priority =
                     Priority::new(priority).ok_or(Error::InvalidArgument(Argument::Word2))?;
-                let avx512 = match avx512 {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(Error::InvalidArgument(Argument::Word3)),
-                };
+                let avx512 = decode_choice(avx512, Argument::Word3)?;
                 Ok(Self::Create {
                     limit,
                     priority,
@@ -842,13 +1020,70 @@ impl TypedRequest for Request {
                 let (program, name) = decode_program_and_name(message)?;
                 Ok(Self::MayConnect { program, name })
             }
+            ALLOW_COPIES => {
+                let [program] = message.arguments()?;
+                Ok(Self::AllowCopies { program })
+            }
+            CREATE_HERE => {
+                let [priority, avx512] = message.arguments()?;
+                let priority =
+                    Priority::new(priority).ok_or(Error::InvalidArgument(Argument::Word1))?;
+                let avx512 = decode_choice(avx512, Argument::Word2)?;
+                Ok(Self::CreateHere { priority, avx512 })
+            }
+            COPY => decode_copy(message.arguments()?),
+            BECOME => {
+                let [program, start, argument, signals] = message.arguments()?;
+                let start =
+                    StartAddress::new(start).ok_or(Error::InvalidArgument(Argument::Word2))?;
+                Ok(Self::Become {
+                    program,
+                    start,
+                    argument,
+                    signals: SignalSet(signals),
+                })
+            }
+            WAIT_NOW => {
+                let [program, keep] = message.arguments()?;
+                Ok(Self::WaitNow {
+                    program: NonZeroU64::new(program),
+                    keep: decode_choice(keep, Argument::Word2)?,
+                })
+            }
+            HANDLE => {
+                let [signals, program] = message.arguments()?;
+                Ok(Self::Handle {
+                    signals: SignalSet(signals),
+                    program: NonZeroU64::new(program),
+                })
+            }
+            SEND_SIGNAL => decode_signal(message.arguments()?),
+            NEXT_SIGNAL => {
+                let [signals] = message.arguments()?;
+                Ok(Self::NextSignal {
+                    of: SignalSet(signals),
+                })
+            }
+            SET_GROUP => {
+                let [program, group] = message.arguments()?;
+                Ok(Self::SetGroup {
+                    program: NonZeroU64::new(program),
+                    group: NonZeroU64::new(group),
+                })
+            }
+            GROUP_OF => {
+                let [program] = message.arguments()?;
+                Ok(Self::GroupOf {
+                    program: NonZeroU64::new(program),
+                })
+            }
             _ => Err(Error::UnknownOperation),
         }
     }
 }
 
 /// What the server answers on success, with one variant for each [`Request`] but
-/// [`Request::Exit`].
+/// [`Request::Exit`] and [`Request::Become`].
 ///
 /// If an answer has to bring a capability and none has arrived, decoding fails with
 /// [`Failure::Malformed`]. This also happens if the client has named no empty slot for it.
@@ -1025,6 +1260,53 @@ pub enum Answer {
         /// The answer. It never changes for this client.
         is_allowed: bool,
     },
+    /// The new program can copy and replace itself.
+    AllowCopies,
+    /// The program is new.
+    CreateHere {
+        /// Its number.
+        program: ProgramNumber,
+    },
+    /// A part of the copy is there.
+    Copy {
+        /// Its number.
+        program: ProgramNumber,
+        /// The address for the next request, or `None` if the copy is complete.
+        next: Option<NonZeroU64>,
+    },
+    /// A program has ended.
+    WaitNow {
+        /// Its number, which is the one that the client has asked for, if any.
+        program: ProgramNumber,
+        /// How it has ended.
+        ending: Ending,
+    },
+    /// The program handles these signals.
+    Handle {
+        /// Which ones it has handled before.
+        before: SignalSet,
+    },
+    /// The signal is sent.
+    SendSignal {
+        /// How many programs have been found.
+        programs: u64,
+    },
+    /// What waits.
+    NextSignal {
+        /// The signal that has been fetched, if there was one.
+        signal: Option<Signal>,
+        /// All others that wait.
+        others: SignalSet,
+    },
+    /// The program is in the group.
+    SetGroup,
+    /// Where the program belongs.
+    GroupOf {
+        /// Its group.
+        group: ProgramNumber,
+        /// The first program of its pot.
+        first: ProgramNumber,
+    },
 }
 
 /// Puts a part of the kernel's text into the words behind its length.
@@ -1062,6 +1344,20 @@ fn decode_flag(message: &Message) -> Result<bool, Failure> {
     }
 }
 
+/// Reads the answer to [`Request::Wait`] and [`Request::WaitNow`].
+fn decode_result(
+    message: &Message,
+    wanted: Option<NonZeroU64>,
+) -> Result<(ProgramNumber, Ending), Failure> {
+    let [program, how, third, fourth] = message.results()?;
+    if wanted.is_some_and(|wanted| wanted.get() != program) {
+        return Err(Failure::Malformed);
+    }
+    let program = decode_program(program)?;
+    let ending = Ending::from_words([how, third, fourth]).ok_or(Failure::Malformed)?;
+    Ok((program, ending))
+}
+
 /// Reads the number of a program that can end while others go on. That is never `init`.
 fn decode_program(number: u64) -> Result<ProgramNumber, Failure> {
     ProgramNumber::new(number)
@@ -1087,8 +1383,10 @@ impl TypedAnswer for Answer {
                 version: *version,
             }
             .encode(),
-            Self::Create { program } => Message::success([program.get(), 0, 0, 0]),
-            Self::Wait { program, ending } => {
+            Self::Create { program } | Self::CreateHere { program } => {
+                Message::success([program.get(), 0, 0, 0])
+            }
+            Self::Wait { program, ending } | Self::WaitNow { program, ending } => {
                 let [how, third, fourth] = ending.words();
                 Message::success([program.get(), how, third, fourth])
             }
@@ -1136,6 +1434,16 @@ impl TypedAnswer for Answer {
                 id: [first, second],
             } => Message::success([*first, *second, 0, 0]),
             Self::MayConnect { is_allowed } => Message::success([u64::from(*is_allowed), 0, 0, 0]),
+            Self::Copy { program, next } => {
+                let next = next.map_or(0, NonZeroU64::get);
+                Message::success([program.get(), next, 0, 0])
+            }
+            Self::Handle { before } => Message::success([before.0, 0, 0, 0]),
+            Self::SendSignal { programs } => Message::success([*programs, 0, 0, 0]),
+            Self::NextSignal { signal, others } => {
+                Message::success([signal.map_or(0, Signal::get), others.0, 0, 0])
+            }
+            Self::GroupOf { group, first } => Message::success([group.get(), first.get(), 0, 0]),
             Self::Fill
             | Self::Allow
             | Self::Begin
@@ -1150,7 +1458,9 @@ impl TypedAnswer for Answer {
             | Self::AllowInspect
             | Self::GiveShare
             | Self::MarkUntrusted
-            | Self::GiveMorePorts => Message::success([0; 4]),
+            | Self::GiveMorePorts
+            | Self::AllowCopies
+            | Self::SetGroup => Message::success([0; 4]),
         }
     }
 
@@ -1173,19 +1483,14 @@ impl TypedAnswer for Answer {
             Request::Fill { .. } => done(Self::Fill),
             Request::Allow { .. } => done(Self::Allow),
             Request::Begin { .. } => done(Self::Begin),
-            Request::Exit { .. } => {
+            Request::Exit { .. } | Request::Become { .. } => {
                 // An error can come, but nothing that reports success.
                 let [_, _, _, _] = message.results()?;
                 Err(Failure::Malformed)
             }
             Request::Stop { .. } => done(Self::Stop),
             Request::Wait { program: wanted } => {
-                let [program, how, third, fourth] = message.results()?;
-                if wanted.is_some_and(|wanted| wanted.get() != program) {
-                    return Err(Failure::Malformed);
-                }
-                let program = decode_program(program)?;
-                let ending = Ending::from_words([how, third, fourth]).ok_or(Failure::Malformed)?;
+                let (program, ending) = decode_result(message, *wanted)?;
                 Ok(Self::Wait { program, ending })
             }
             Request::Make { .. } => {
@@ -1325,6 +1630,67 @@ impl TypedAnswer for Answer {
             Request::MayConnect { .. } => {
                 let is_allowed = decode_flag(message)?;
                 Ok(Self::MayConnect { is_allowed })
+            }
+            Request::AllowCopies { .. } => done(Self::AllowCopies),
+            Request::CreateHere { .. } => {
+                let [program] = message.results()?;
+                let program = decode_program(program)?;
+                Ok(Self::CreateHere { program })
+            }
+            Request::Copy { begun } => {
+                let [program, next] = message.results()?;
+                if begun.is_some_and(|(copy, _)| copy.get() != program) {
+                    return Err(Failure::Malformed);
+                }
+                Ok(Self::Copy {
+                    program: decode_program(program)?,
+                    next: NonZeroU64::new(next),
+                })
+            }
+            Request::WaitNow {
+                program: wanted, ..
+            } => {
+                let (program, ending) = decode_result(message, *wanted)?;
+                Ok(Self::WaitNow { program, ending })
+            }
+            Request::Handle { .. } => {
+                let [before] = message.results()?;
+                let before = SignalSet(before);
+                // Nobody can handle that one.
+                if before.has(Signal::KILL) {
+                    return Err(Failure::Malformed);
+                }
+                Ok(Self::Handle { before })
+            }
+            Request::SendSignal { .. } => {
+                let [programs] = message.results()?;
+                Ok(Self::SendSignal { programs })
+            }
+            Request::NextSignal { of } => {
+                let [signal, others]: [u64; 2] = message.results()?;
+                let signal = match signal {
+                    0 => None,
+                    _ => Some(Signal::new(signal).ok_or(Failure::Malformed)?),
+                };
+                let others = SignalSet(others);
+                // It is the lowest one of the set, and is not among the others.
+                let next = others.common(*of).lowest();
+                let is_right = match signal {
+                    Some(signal) => of.has(signal) && next.is_none_or(|next| next > signal),
+                    None => next.is_none(),
+                };
+                if !is_right {
+                    return Err(Failure::Malformed);
+                }
+                Ok(Self::NextSignal { signal, others })
+            }
+            Request::SetGroup { .. } => done(Self::SetGroup),
+            Request::GroupOf { .. } => {
+                let [group, first] = message.results()?;
+                Ok(Self::GroupOf {
+                    group: ProgramNumber::new(group).ok_or(Failure::Malformed)?,
+                    first: ProgramNumber::new(first).ok_or(Failure::Malformed)?,
+                })
             }
         }
     }

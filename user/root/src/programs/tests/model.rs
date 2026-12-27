@@ -115,6 +115,8 @@ pub(super) struct Program {
     pub(super) rest: Rest,
     /// Its whole family is gone for certain, and only the result is left.
     is_ended: bool,
+    /// Whether it is Ended, or is about to be, so that its creator gets a signal.
+    has_told: bool,
     /// When the last memory of its family was free.
     cleared: u64,
     own: Own,
@@ -309,6 +311,7 @@ impl Model {
             ending: None,
             rest: Rest::All,
             is_ended: false,
+            has_told: false,
             cleared: 0,
             rooms: 0,
             own: Own {
@@ -467,7 +470,7 @@ impl Model {
         server.map(|(number, _)| *number)
     }
 
-    /// Whether `who` may watch `other` and share memory with it, if that one runs.
+    /// Whether `who` may share memory with `other` and watch it, if that one runs.
     fn is_partner(&self, who: u64, other: u64) -> bool {
         self.programs.get(&other).is_some_and(|program| {
             program.creator == who
@@ -476,11 +479,21 @@ impl Model {
         })
     }
 
-    /// Whether `who` may watch `other`, and share memory with it.
+    /// Whether `who` may share memory with `other`. It may watch it too.
     pub(super) fn knows(&self, who: u64, other: u64) -> bool {
         self.programs.contains_key(&who)
             && self.is_partner(who, other)
             && self.programs[&other].is_running()
+    }
+
+    /// Whether `who` may watch `other`. That can also be a program of a client, from its
+    /// `create` on.
+    pub(super) fn may_watch(&self, who: u64, other: u64) -> bool {
+        let of_client = self.programs.get(&other).is_some_and(|program| {
+            let creator = self.programs.get(&program.creator);
+            program.rest == Rest::All && creator.is_some_and(|own| own.servers.contains(&who))
+        });
+        self.knows(who, other) || (of_client && self.programs.contains_key(&who))
     }
 
     /// Checks a fact: a program at which `who` asks for something is new.
@@ -749,7 +762,7 @@ impl Model {
         let fails = |error| Some(Err(error));
         let done = Some(NOTHING);
         match request {
-            Request::Describe => Self::check(reply, &[Some(Ok(([2, 9, 0, 0], None)))]),
+            Request::Describe => Self::check(reply, &[Some(Ok(([2, 10, 0, 0], None)))]),
             Request::Create {
                 limit,
                 priority,
@@ -904,6 +917,12 @@ impl Model {
                     let is_new =
                         |gone: &&u64| self.gone.get(gone).is_some_and(|gone| *gone > self.settled);
                     let news = self.programs[&who].watched.iter().filter(is_new).count();
+                    // The same goes for a program of its own that is about to be Ended.
+                    let children = self.children(who).into_iter();
+                    let ends = children
+                        .filter(|child| self.programs[child].has_told)
+                        .count();
+                    let news = news + ends;
                     let program = self.program(who);
                     program.notification = Some(number);
                     let older = program.signals.0 + program.signals.1;
@@ -913,8 +932,8 @@ impl Model {
             },
             Request::Watch { program } => {
                 let own = &self.programs[&who];
-                let is_full = own.watched.len() >= 128 && !own.watched.contains(&program);
-                let expected = if !self.knows(who, program) {
+                let is_full = own.watched.len() >= 256 && !own.watched.contains(&program);
+                let expected = if !self.may_watch(who, program) {
                     fails(Error::NotFound)
                 } else if is_full {
                     fails(Error::LimitReached)
@@ -1033,6 +1052,16 @@ impl Model {
                     "there are {least}..={most}"
                 );
             }
+            Request::AllowCopies { .. }
+            | Request::CreateHere { .. }
+            | Request::Copy { .. }
+            | Request::Become { .. }
+            | Request::WaitNow { .. }
+            | Request::Handle { .. }
+            | Request::SendSignal { .. }
+            | Request::NextSignal { .. }
+            | Request::SetGroup { .. }
+            | Request::GroupOf { .. } => panic!("no test here sends {request:?}"),
             Request::ClockRate => {
                 let clock = self.computer.clock;
                 let words = [clock.per_second, clock.is_steady.into(), 0, 0];
@@ -1892,6 +1921,7 @@ impl Model {
         for (number, _, rest) in changed {
             self.lose(number, rest);
         }
+        self.tell_creators();
         assert!(answers.len() <= STEP_PROGRAMS, "one step answers too many");
         for (who, reply) in answers {
             self.late_answer(*who, *reply);
@@ -1911,6 +1941,38 @@ impl Model {
         let pages = seen.devices.values().flatten();
         let pieces = pages.map(|(_, physical, _)| physical / (PIECE_PAGES * PAGE_SIZE));
         self.device_pieces = pieces.collect();
+    }
+
+    /// The creator of a program gets a signal when that is Ended. This comes with or soon after
+    /// the step that frees the last memory of the family.
+    fn tell_creators(&mut self) {
+        for number in self.programs.keys().copied().collect::<Vec<_>>() {
+            let program = &self.programs[&number];
+            let is_first = program.ending.is_some() && !program.has_told && number != 1;
+            if !is_first || !self.is_clear(number) {
+                continue;
+            }
+            let creator = program.creator;
+            self.program(number).has_told = true;
+            let creator = self.program(creator);
+            let runs = creator.rest == Rest::All;
+            if runs && creator.notification.is_some() {
+                creator.signals.0 += 1;
+            }
+        }
+        self.forget_revoked();
+    }
+
+    /// Nobody can signal those any more whose owner is gone.
+    fn forget_revoked(&mut self) {
+        for program in self.programs.values_mut() {
+            if program
+                .notification
+                .is_some_and(|kept| self.revoked.contains(&kept))
+            {
+                program.signals = (0, 0);
+            }
+        }
     }
 
     /// How much of a program the kernel has.
@@ -1993,7 +2055,8 @@ impl Model {
             assert!(rank >= last, "the wrong order: {events:?}");
             last = rank;
         }
-        assert!(signals <= STEP_PROGRAMS, "one step tells too many");
+        // The one more is for the creator, if the program is Ended with this step.
+        assert!(signals <= STEP_PROGRAMS + 1, "one step tells too many");
     }
 
     /// Notes what a program has lost.
@@ -2033,15 +2096,7 @@ impl Model {
                 }
             }
         }
-        // Nobody can signal those any more.
-        for program in self.programs.values_mut() {
-            if program
-                .notification
-                .is_some_and(|kept| self.revoked.contains(&kept))
-            {
-                program.signals = (0, 0);
-            }
-        }
+        self.forget_revoked();
     }
 
     /// Checks an answer to a request that was kept.

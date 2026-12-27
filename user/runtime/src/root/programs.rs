@@ -18,7 +18,7 @@ use crate::kernel;
 use crate::slots::FreeSlots;
 
 /// An answer to another request than the one that was sent. Decoding never lets one through.
-const OTHER_ANSWER: Failure = Failure::Malformed;
+pub(super) const OTHER_ANSWER: Failure = Failure::Malformed;
 
 /// Why a new program is not [marked](Root::mark_untrusted) as untrusted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,7 +201,8 @@ impl<C: RootCalls> Root<C> {
     ///
     /// # Errors
     /// - [`Error::NotFound`] if this program has not created the other one.
-    /// - [`Error::NotAllowed`] if that one is not new any more.
+    /// - [`Error::NotAllowed`] if that one is not new any more, or is a copy that is not
+    ///   complete.
     ///
     /// # Examples
     /// See [`create`](Self::create).
@@ -449,6 +450,9 @@ impl<C: RootCalls> Root<C> {
     /// signals the Notification once now, and again whenever a program ends that this one
     /// [watches](Self::watch). A second Notification replaces the first.
     ///
+    /// The Notification is also signalled for a [signal](Self::next_signal) that this program
+    /// handles, and when a program that it has created has ended.
+    ///
     /// A server does not need this: [`Clients`](crate::clients::Clients) does it.
     ///
     /// # Errors
@@ -486,7 +490,7 @@ impl<C: RootCalls> Root<C> {
     /// In this order:
     /// - [`Error::NotFound`] if the program does not run, or is neither a client nor a server
     ///   of this one, nor created by it.
-    /// - [`Error::LimitReached`] if this program watches 128 others, with those that have ended
+    /// - [`Error::LimitReached`] if this program watches 256 others, with those that have ended
     ///   and that [`next_gone`](Self::next_gone) has not returned yet.
     ///
     /// # Examples
@@ -1026,7 +1030,7 @@ impl<C: RootCalls> Root<C> {
     ///
     /// # Errors
     /// Whatever the root program answers.
-    fn done(&self, request: &Request) -> Result<(), Failure> {
+    pub(super) fn done(&self, request: &Request) -> Result<(), Failure> {
         self.connection.ask(request).map(drop)
     }
 

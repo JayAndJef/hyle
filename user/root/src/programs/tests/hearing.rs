@@ -12,14 +12,22 @@ fn listen_signals_once_at_the_start() {
     let child = world.spawn(1, &[]);
     let notification = world.listen_with(child, child);
     assert_eq!(world.signals(), [notification]);
-    // Every event gives a signal, and other programs get none.
+    // Every event gives a signal, and other programs get none. `init` hears twice: because it
+    // watches the program, and because it has created it.
     let others = [world.spawn(1, &[]), world.spawn(1, &[])];
     let own = world.listen_with(1, 1);
     for other in others {
         world.ok(1, watch(other));
         world.ok(1, stop(other));
-        assert_eq!(world.signals(), [own]);
+        assert_eq!(world.signals(), [own, own]);
     }
+    // Whoever only watches hears once.
+    let server = world.server("echo");
+    let client = world.client("echo");
+    let theirs = world.listen_with(server, server);
+    world.ok(server, watch(client));
+    world.ok(1, stop(client));
+    assert_eq!(world.signals(), [theirs, own]);
 }
 
 #[test]
@@ -41,12 +49,12 @@ fn a_second_listen_replaces_the_first_only_if_it_works() {
     assert_eq!(world.listen(1, Some(Arrived::Useless)), Err(USELESS));
     assert_eq!(world.listen(1, None), Err(USELESS));
     world.ok(1, stop(children[0]));
-    assert_eq!(world.signals(), [first]);
+    assert_eq!(world.signals(), [first, first]);
 
     let second = world.listen_with(1, 1);
     assert_eq!(world.signals(), [second]);
     world.ok(1, stop(children[1]));
-    assert_eq!(world.signals(), [second]);
+    assert_eq!(world.signals(), [second, second]);
 }
 
 #[test]
@@ -65,7 +73,7 @@ fn a_notification_can_be_taken_back() {
     // The programs that it watches stay.
     let notification = world.listen_with(1, 1);
     world.ok(1, stop(children[2]));
-    assert_eq!(world.signals(), [notification]);
+    assert_eq!(world.signals(), [notification, notification]);
     assert_eq!(world.news(1), children);
 }
 
@@ -198,11 +206,12 @@ fn unwatch_before_the_end_leaves_nothing_to_hear() {
     }
     assert_eq!(world.ok(1, unwatch(children[0])), Answer::Unwatch);
     world.ok(1, stop(children[0]));
-    assert!(world.signals().is_empty());
+    // Only the signal for the creator.
+    assert_eq!(world.signals(), [own]);
     assert_eq!(world.news(1), []);
     // The other one is still watched.
     world.ok(1, stop(children[1]));
-    assert_eq!(world.signals(), [own]);
+    assert_eq!(world.signals(), [own, own]);
     assert_eq!(world.news(1), [children[1]]);
 }
 
@@ -256,8 +265,8 @@ fn unwatch_makes_room_and_can_be_undone() {
     let mut world = World::new();
     let first = world.spawn(1, &[]);
     world.ok(1, watch(first));
-    // 127 others: some that run, and some that have ended.
-    let others: Vec<u64> = (0..127)
+    // 255 others: some that run, and some that have ended.
+    let others: Vec<u64> = (0..255)
         .map(|index| {
             let child = world.spawn_with(1, 80);
             world.ok(1, watch(child));
@@ -269,7 +278,7 @@ fn unwatch_makes_room_and_can_be_undone() {
         })
         .collect();
     let more = world.spawn(1, &[]);
-    for gone in [first, others[0], others[126]] {
+    for gone in [first, others[0], others[254]] {
         assert_eq!(world.refused(1, watch(more)), Error::LimitReached);
         world.ok(1, unwatch(gone));
         world.ok(1, watch(more));
@@ -297,10 +306,11 @@ fn unwatch_ends_a_watch_before_and_after_the_end() {
     assert_eq!(world.ok(1, unwatch(first)), Answer::Unwatch);
     let own = world.listen_with(1, 1);
     world.ok(1, stop(first));
-    assert!(world.signals().is_empty());
+    // Only the signal for the creator.
+    assert_eq!(world.signals(), [own]);
     for child in [second, third, fourth] {
         world.ok(1, stop(child));
-        assert_eq!(world.signals(), [own]);
+        assert_eq!(world.signals(), [own, own]);
     }
     // One in the middle of the news.
     world.ok(1, unwatch(third));

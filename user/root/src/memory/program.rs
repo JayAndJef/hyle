@@ -1,6 +1,8 @@
 //! What the memory server knows about one program.
 
-use protocol::memory::{MAX_BORROWED, MAX_PAGES, MAX_SHARES, SHARED_PAGES_PER_TABLE, SharedAccess};
+use protocol::memory::{
+    MAX_BORROWED, MAX_PAGES, MAX_SHARES, PROGRAM_PAGES, SHARED_PAGES_PER_TABLE, SharedAccess,
+};
 
 use super::ObjectFrames;
 use super::index::Tree;
@@ -136,14 +138,55 @@ pub(crate) struct Core {
     pub(crate) objects: ObjectFrames,
 }
 
+/// What counts for all programs that share one limit, as `docs/spec/copies.md` describes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Pot {
+    /// How many Pages they may have together.
+    pub(crate) limit: u64,
+    /// How many count at the moment: the sum of [`share_of`] for each of them, and
+    /// [`PROGRAM_PAGES`] for each one that is `gone`.
+    pub(crate) used: u64,
+    /// How many of them count for programs with a pot of their own.
+    pub(crate) given: u64,
+    /// How many programs of the pot have no memory any more, but still count.
+    pub(crate) gone: u64,
+}
+
+impl Pot {
+    /// Nobody is in it.
+    pub(crate) const EMPTY: Self = Self {
+        limit: 0,
+        used: 0,
+        given: 0,
+        gone: 0,
+    };
+
+    /// Returns whether so many more Pages can count for it.
+    pub(crate) const fn has_left(&self, more: u64) -> bool {
+        self.used.saturating_add(more) <= self.limit
+    }
+}
+
+/// Returns what a program with so many Pages counts for its pot. While it is ending, that is
+/// never less than what its result will count.
+pub(crate) const fn share_of(used: u64) -> u64 {
+    if used > PROGRAM_PAGES {
+        used
+    } else {
+        PROGRAM_PAGES
+    }
+}
+
 /// What the memory server knows about one program. It takes about 10 KiB.
 #[derive(Clone, Copy, Debug)]
 pub struct Program {
     /// Its own blocks, or `None` if there is no program at this place.
     pub(crate) core: Option<Core>,
-    /// How many Pages it may have.
-    pub(crate) limit: u64,
-    /// How many Pages count at the moment.
+    /// The first program of its pot, which is often itself.
+    pub(crate) first: Place,
+    /// What the whole pot has. Only the first program uses this.
+    pub(crate) pot: Pot,
+    /// How many Pages count for this program at the moment.
     pub(crate) used: u64,
     /// How many of them count for the programs that it has created.
     pub(crate) given: u64,
@@ -167,7 +210,8 @@ impl Program {
     /// A value to fill new space with: no program.
     pub const EMPTY: Self = Self {
         core: None,
-        limit: 0,
+        first: Place::FIRST,
+        pot: Pot::EMPTY,
         used: 0,
         given: 0,
         tree: Tree::EMPTY,
@@ -182,7 +226,8 @@ impl Program {
     /// stack.
     pub(crate) fn reset(&mut self) {
         self.core = None;
-        self.limit = 0;
+        self.first = Place::FIRST;
+        self.pot = Pot::EMPTY;
         self.used = 0;
         self.given = 0;
         self.tree = Tree::EMPTY;

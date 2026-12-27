@@ -798,6 +798,41 @@ impl Machine for Fake {
         }
     }
 
+    fn move_kept_table(&mut self, from: Place, to: Place) {
+        if !self.is_empty(to) {
+            refuse(&format!("something is left at {to:?}"));
+        }
+        self.needs_kept_table(from);
+        let space = std::mem::take(self.space_mut(from));
+        *self.space_mut(to) = space;
+        for object in self.objects.values_mut() {
+            match object {
+                Object::KeptTable(place)
+                | Object::AddressSpace(place)
+                | Object::PageTable(place)
+                | Object::BorrowedRoom { place, .. }
+                    if *place == from =>
+                {
+                    *place = to;
+                }
+                _ => {}
+            }
+        }
+        for chunk in &mut self.chunks {
+            if *chunk == ChunkState::CapTable(from) {
+                *chunk = ChunkState::CapTable(to);
+            }
+        }
+        for slot in self.device_pages.values_mut() {
+            if let Some((place, ..)) = &mut slot.mapped
+                && *place == from
+            {
+                *place = to;
+            }
+        }
+        self.actions += 1;
+    }
+
     fn make_cap_table(&mut self, chunk: Chunk, place: Place) {
         self.needs_kept_table(place);
         let state = self.chunk(chunk);

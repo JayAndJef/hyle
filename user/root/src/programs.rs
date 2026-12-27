@@ -18,7 +18,10 @@
 //! - `give_memory` looks at all programs that may use device memory. Only `init` can use it, and
 //!   only `init` can make that list longer.
 //!
-//! `exit`, `stop` and a crash only destroy one Thread. Everything else that an end costs is
+//! - `send_signal` looks at up to 64 programs in a pot, and destroys the Threads of those that end
+//!   by the signal.
+//!
+//! `exit`, `stop`, `become` and a crash only destroy one Thread. Everything else that an end costs is
 //! left to [`Programs::step`], which does it in small steps between the messages.
 #![cfg_attr(
     not(test),
@@ -33,10 +36,12 @@
 #[cfg(test)]
 mod check;
 mod cleaning;
+mod copies;
 mod endings;
 mod looking;
 pub mod memory;
 mod services;
+mod signals;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -52,8 +57,10 @@ use crate::chain::Chain;
 use crate::machine::Place;
 use crate::program_machine::{Capability, NewThread, ProgramMachine, ShareNumber};
 use cleaning::Priorities;
+use copies::Contents;
 pub use looking::Computer;
 use memory::{Fill, MemoryServer, Outcome};
+use signals::fatal;
 pub use table::{Program, Sizes, Storage};
 use table::{State, Table};
 use time::Shares;
@@ -240,6 +247,7 @@ impl<'a> Programs<'a> {
         let init = self.table.caller_mut(place)?;
         init.name = Name::new(INIT_NAME);
         init.may_inspect = true;
+        init.may_copy = true;
         init.share = Some(ShareNumber::INIT);
         outside.machine.set_share(ShareNumber::INIT, INIT_TIME);
         let added = outside.memory.add_archive(outside.machine, place, pages);
@@ -321,6 +329,14 @@ impl<'a> Programs<'a> {
         }
     }
 
+    /// Returns where the program with this number is, if it runs and nothing is about to take its
+    /// place. Only then does the root program do something in its name.
+    fn running(&self, number: ProgramNumber) -> Option<Place> {
+        let place = self.table.running(number.get())?;
+        let is_replaced = self.table.get(place)?.replacement.is_some();
+        (!is_replaced).then_some(place)
+    }
+
     /// Handles a fault. Its words are the number of the fault, the address, the code of the
     /// processor, and the address of the instruction.
     fn fault(
@@ -329,7 +345,7 @@ impl<'a> Programs<'a> {
         number: ProgramNumber,
         message: &Message,
     ) {
-        let Some(place) = self.table.running(number.get()) else {
+        let Some(place) = self.running(number) else {
             return;
         };
         let [fault, address, code, instruction] = message.words;
@@ -364,7 +380,7 @@ impl<'a> Programs<'a> {
         number: ProgramNumber,
         message: &Message,
     ) -> Result<Now, Error> {
-        let caller = self.table.running(number.get());
+        let caller = self.running(number);
         // The loop has ended the kept request of this program.
         if let Some(place) = caller {
             self.table.drop_kept(place);
@@ -637,6 +653,51 @@ impl<'a> Programs<'a> {
             Request::IsUntrusted { program } => Answer::IsUntrusted {
                 is_untrusted: self.is_untrusted(caller, program)?,
             },
+            Request::AllowCopies { program } => {
+                let place = self.table.new_child(caller, program)?;
+                self.needs_copies(caller)?;
+                self.table.caller_mut(place)?.may_copy = true;
+                Answer::AllowCopies
+            }
+            Request::CreateHere { priority, avx512 } => {
+                self.can_copy(outside.memory, caller)?;
+                if priority > self.table.caller(caller)?.priority {
+                    return Err(Error::NotAllowed);
+                }
+                if avx512 && !outside.machine.has_avx512() {
+                    return Err(Error::NotFound);
+                }
+                Answer::CreateHere {
+                    program: self.create_here(outside, caller, priority, avx512)?,
+                }
+            }
+            Request::Copy { begun } => self.copy(outside, caller, begun)?,
+            Request::Become {
+                program,
+                start,
+                argument,
+                signals,
+            } => {
+                let contents = Contents {
+                    program,
+                    start,
+                    argument,
+                    signals,
+                };
+                self.replace(outside, caller, contents)?;
+                // As for `exit`.
+                return Err(Error::Gone);
+            }
+            Request::WaitNow { program, keep } => {
+                self.wait_now(outside.memory, caller, program, keep)?
+            }
+            Request::Handle { signals, program } => {
+                self.handle_signals(outside, caller, signals, program)?
+            }
+            Request::SendSignal { to, signal } => self.send_signal(outside, caller, to, signal)?,
+            Request::NextSignal { of } => self.next_signal(caller, of)?,
+            Request::SetGroup { program, group } => self.set_group(caller, program, group)?,
+            Request::GroupOf { program } => self.group_of(caller, program)?,
         };
         Ok(Some(answer.into()))
     }
@@ -658,39 +719,69 @@ impl<'a> Programs<'a> {
         priority: Priority,
         avx512: bool,
     ) -> Result<ProgramNumber, Error> {
-        let place = self.table.free().ok_or(Error::LimitReached)?;
-        // The numbers are enough for 89 years with 100,000 new programs per second.
-        let number = ProgramNumber::new(self.next_number).filter(|number| *number != CLEANER);
-        let number = number.ok_or(Error::LimitReached)?;
+        let (place, number) = self.next_free()?;
         let memory = &mut *outside.memory;
         memory.create(outside.machine, place, limit, creator)?;
-        let Some(frames) = outside.memory.object_frames(place) else {
-            // This cannot happen, because `create` has succeeded.
-            while !outside.memory.end(outside.machine, place) {}
-            if let Some(creator) = creator {
-                outside.memory.count_less(creator, limit.get());
-            }
-            return Err(Error::OutOfMemory);
-        };
         let thread = NewThread {
             number,
             priority,
             avx512,
         };
+        self.make_objects(outside, place, creator, Some(limit), thread)
+    }
+
+    /// Returns the place and the number of the next program.
+    ///
+    /// # Errors
+    /// [`Error::LimitReached`] if there is no free place, or no number any more.
+    fn next_free(&self) -> Result<(Place, ProgramNumber), Error> {
+        let place = self.table.free().ok_or(Error::LimitReached)?;
+        // The numbers are enough for 89 years with 100,000 new programs per second.
+        let number = ProgramNumber::new(self.next_number).filter(|number| *number != CLEANER);
+        Ok((place, number.ok_or(Error::LimitReached)?))
+    }
+
+    /// Makes the objects of a new program whose memory is ready, and notes the program. Without a
+    /// limit, it has joined the pot of its creator.
+    ///
+    /// # Errors
+    /// [`Error::OutOfMemory`] if it has no memory, which does not happen.
+    fn make_objects(
+        &mut self,
+        outside: &mut Outside<impl MemoryServer, impl ProgramMachine, impl Answers>,
+        place: Place,
+        creator: Option<Place>,
+        limit: Option<Limit>,
+        thread: NewThread,
+    ) -> Result<ProgramNumber, Error> {
+        let NewThread {
+            number, priority, ..
+        } = thread;
+        let frames = outside.memory.object_frames(place);
+        let frames = frames.ok_or(Error::OutOfMemory)?;
+        let added = match (limit, creator) {
+            (None, Some(creator)) => self.table.add_here(number, creator, priority),
+            (limit, _) => limit.and_then(|limit| self.table.add(number, creator, limit, priority)),
+        };
+        debug_assert_eq!(added, Some(()), "{place:?} is not free");
         outside.machine.make_thread(frames.thread, place, thread);
         outside.machine.make_endpoint(frames.objects, place);
         outside.machine.give_root(place, number);
-        let added = self.table.add(number, creator, limit, priority);
-        debug_assert_eq!(added, Some(()), "{place:?} is not free");
-        let program = self.table.get(place);
-        if program.is_some_and(|program| program.is_untrusted) {
-            outside.machine.distrust(place);
+        if let Some(program) = self.table.get_mut(place) {
+            program.avx512 = thread.avx512;
+            if program.is_untrusted {
+                outside.machine.distrust(place);
+            }
         }
         self.next_number = self.next_number.saturating_add(1);
         Ok(number)
     }
 
-    /// Starts a program. The caller has checked that it is new.
+    /// Starts a program. The caller has checked that it is new. If a signal waits that it does not
+    /// handle, it ends at once instead.
+    ///
+    /// It gets the mark as untrusted if its creator has it by now. That one could have prepared it
+    /// before, and filled it afterwards.
     ///
     /// # Errors
     /// [`Error::Gone`] if there is no program at this place, or if it has no share.
@@ -704,10 +795,26 @@ impl<'a> Programs<'a> {
         let program = self.table.caller_mut(place)?;
         // It has one from the moment when it was made.
         let share = program.share.ok_or(Error::Gone)?;
+        if let Some(signal) = fatal(program.pending, program.handled) {
+            self.end(outside, place, Ending::Signalled(signal));
+            return Ok(());
+        }
+        program.pending = program.pending.common(program.handled);
         program.state = State::Running;
         let creator = program.creator;
-        if let Some(creator) = creator.and_then(|creator| self.table.get_mut(creator)) {
+        let creator = creator.and_then(|creator| self.table.get_mut(creator));
+        let is_untrusted = creator.is_some_and(|creator| {
             creator.begun = creator.begun.saturating_add(1);
+            creator.is_untrusted
+        });
+        let program = self.table.caller_mut(place)?;
+        #[cfg(test)]
+        {
+            program.has_begun_in_trust = !is_untrusted;
+        }
+        if is_untrusted && !program.is_untrusted {
+            program.is_untrusted = true;
+            outside.machine.distrust(place);
         }
         outside.machine.use_share(place, share);
         outside.machine.start(place, start, STACK_END, argument);

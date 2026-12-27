@@ -74,6 +74,8 @@ const fn reason(failure: Failure) -> &'static str {
         Error::LimitReached => "a limit is reached",
         Error::OutOfMemory => "there is not enough memory",
         Error::Gone => "the server has ended",
+        // The shell only asks for this where it has an answer for it.
+        Error::NotYet => "there is nothing yet",
         Error::InvalidArgument(_) => "not a valid name",
         Error::UnknownOperation => "the server cannot do this",
         Error::Other(_) => own_reason(error),

@@ -4,13 +4,43 @@ use std::collections::BTreeSet;
 use std::vec::Vec;
 
 use protocol::ProgramNumber;
+use protocol::programs::{Signal, SignalSet};
 
 use super::cleaning::Priorities;
-use super::table::{Phase, State};
+use super::table::{Phase, Program, State};
 use super::{Priority, Programs};
 use crate::machine::Place;
 
 impl Programs<'_> {
+    /// Checks what is known about signals, copies and replacements of one program.
+    fn check_replacement(&self, place: Place, program: &Program) {
+        assert!(!program.handled.has(Signal::KILL), "{place:?} handles 9");
+        if program.state == State::Running {
+            let unhandled = program.pending.minus(program.handled);
+            assert_eq!(unhandled, SignalSet::EMPTY, "what waits for {place:?}");
+            assert_eq!(program.copying, None, "{place:?} runs, but is not complete");
+        }
+        let creator = program.creator.and_then(|creator| self.table.get(creator));
+        if program.copying.is_some() {
+            assert_eq!(creator.unwrap().first, program.first);
+        }
+        if program.is_hidden {
+            let creator = creator.unwrap();
+            let is_next = creator.replacement.is_some_and(|new| new.new == place);
+            let is_ending = matches!(creator.state, State::Ending(_));
+            assert!(is_next || is_ending, "nobody knows {place:?}");
+            assert!(is_ending || program.state == State::New, "{place:?}");
+        }
+        if let Some(replacement) = program.replacement {
+            assert_eq!(program.state, State::Running, "{place:?} is replaced");
+            assert_eq!(program.kept, None, "{place:?} waits and is replaced");
+            assert!(!program.is_fixed(), "{place:?} cannot be replaced");
+            let new = self.table.get(replacement.new).unwrap();
+            assert!(new.is_hidden && new.first == program.first);
+            assert_eq!(new.creator, Some(place));
+        }
+    }
+
     /// Checks all lists and counts. This holds after every message and after every step.
     ///
     /// # Panics
@@ -41,8 +71,9 @@ impl Programs<'_> {
                     assert!(has_none, "{place:?} is cleaned before its own programs");
                     (false, true)
                 }
-                _ => (false, false),
+                _ => (false, program.replacement.is_some()),
             };
+            self.check_replacement(place, program);
             assert_eq!(stopping.contains(&place), stops, "{place:?}");
             assert_eq!(cleaning.contains(&place), cleans, "{place:?}");
 
@@ -55,7 +86,13 @@ impl Programs<'_> {
             let may_get = creator.is_none_or(|creator| creator.may_inspect);
             assert!(may_get || !program.may_inspect, "nobody let {place:?} look");
             let has_mark = creator.is_some_and(|creator| creator.is_untrusted);
-            assert!(program.is_untrusted || !has_mark, "{place:?} is trusted");
+            if program.state == State::Running && has_mark {
+                let may_lack_it = program.has_begun_in_trust;
+                assert!(program.is_untrusted || may_lack_it, "{place:?} is trusted");
+            }
+            if program.replacement.is_some() {
+                priorities.add(program.priority);
+            }
             if creator.is_none() {
                 let name = program.name.map(|name| name.words());
                 assert_eq!(name, Some([0x7469_6e69, 0, 0]), "the name of `init`");

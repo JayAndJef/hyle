@@ -35,6 +35,14 @@ impl Span {
         Self::between(range.address().get(), range.end())
     }
 
+    /// Returns all Pages from the one with this number on.
+    pub(crate) const fn from_page(first: u64) -> Self {
+        Self {
+            first,
+            count: u64::MAX.saturating_sub(first),
+        }
+    }
+
     /// Returns the number after the last Page.
     pub(crate) const fn end(self) -> u64 {
         self.first.saturating_add(self.count)

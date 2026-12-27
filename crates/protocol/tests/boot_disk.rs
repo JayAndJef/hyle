@@ -29,8 +29,8 @@ fn the_request_uses_no_word() {
             assert_eq!(decoded, Err(Error::InvalidArgument(Argument::Unused)));
         }
     }
-    // Only `may_connect` comes after it.
-    let decoded = Request::decode(&message(BOOT_DISK + 2, [0; 4]));
+    // `group_of`, 66, is the last operation, so none comes after it.
+    let decoded = Request::decode(&message(0x2_0043, [0; 4]));
     assert_eq!(decoded, Err(Error::UnknownOperation));
 }
 

@@ -61,6 +61,12 @@ pub(super) enum Mistake {
     NewsAreBackwards,
     /// The Notification is not signalled.
     DoesNotSignal,
+    /// The creator is not signalled when one of its programs is Ended.
+    DoesNotSignalCreator,
+    /// The creator is signalled as soon as its program is stopped.
+    SignalsCreatorEarly,
+    /// The creator of the creator is signalled too.
+    SignalsAllAbove,
     /// `unwatch` leaves what has ended already.
     UnwatchLeavesNews,
     /// `unwatch` leaves what has not ended yet.
@@ -133,6 +139,12 @@ pub(super) enum Mistake {
     FirstStopsLate,
     /// A kept request gets its answer only when the Endpoint is destroyed.
     GoneComesLate,
+    /// The programs of a client can only be watched after their `begin`.
+    NewIsNotWatched,
+    /// The programs of a client cannot be watched.
+    ClientsAreAlone,
+    /// The caller can watch its own programs that are new.
+    WatchesOwnNew,
     /// Nobody can watch a program any more as soon as one above it has ended.
     EndingIsSeen,
     /// The services of a program end with its Thread.
@@ -354,7 +366,7 @@ pub(super) enum Mistake {
 }
 
 impl Mistake {
-    pub(super) const ALL: [Self; 165] = [
+    pub(super) const ALL: [Self; 171] = [
         Self::GivesTooMuch,
         Self::GivesTooLittle,
         Self::LimitComesBackEarly,
@@ -375,6 +387,12 @@ impl Mistake {
         Self::TellsOnlyOfTheFirst,
         Self::NewsAreBackwards,
         Self::DoesNotSignal,
+        Self::DoesNotSignalCreator,
+        Self::SignalsCreatorEarly,
+        Self::SignalsAllAbove,
+        Self::NewIsNotWatched,
+        Self::ClientsAreAlone,
+        Self::WatchesOwnNew,
         Self::UnwatchLeavesNews,
         Self::UnwatchLeavesWatch,
         Self::LosesRam,
@@ -943,7 +961,25 @@ impl Tiny {
         server.map(|(number, _)| *number)
     }
 
-    /// Whether `who` may watch `other` and share memory with it.
+    /// Whether `who` may watch `other`.
+    fn may_watch(&self, who: u64, other: u64) -> bool {
+        let Some(program) = self.programs.get(&other) else {
+            return false;
+        };
+        let is_new = program.state == State::New;
+        let of_client = self
+            .programs
+            .get(&program.creator)
+            .is_some_and(|creator| creator.servers.contains(&who));
+        let is_there =
+            program.state == State::Running || (is_new && !self.does(Mistake::NewIsNotWatched));
+        let is_own_new = is_new && program.creator == who && self.does(Mistake::WatchesOwnNew);
+        self.knows(who, other)
+            || (of_client && is_there && !self.does(Mistake::ClientsAreAlone))
+            || is_own_new
+    }
+
+    /// Whether `who` may share memory with `other`.
     fn knows(&self, who: u64, other: u64) -> bool {
         let is_hidden = self.does(Mistake::EndingIsSeen) && self.has_ended_above(other);
         self.programs.get(&other).is_some_and(|program| {
@@ -1020,6 +1056,10 @@ impl Tiny {
         program.ending = Some(ending);
         if number == 1 {
             self.init_ending = Some(ending);
+        }
+        let creator = self.programs[&number].creator;
+        if self.does(Mistake::SignalsCreatorEarly) && self.programs.contains_key(&creator) {
+            self.signal(creator);
         }
         if self.does(Mistake::FirstStopsLate) {
             self.stopping.push_front(number);
@@ -1299,6 +1339,14 @@ impl Tiny {
             if above.is_some_and(|above| above.thread.is_some()) && is_first {
                 self.at(number).state = State::Ended;
                 self.ended.push(number);
+                let is_early = self.does(Mistake::SignalsCreatorEarly);
+                if !self.does(Mistake::DoesNotSignalCreator) && !is_early {
+                    self.signal(creator);
+                }
+                let above = self.programs[&creator].creator;
+                if self.does(Mistake::SignalsAllAbove) && self.programs.contains_key(&above) {
+                    self.signal(above);
+                }
                 if self.does(Mistake::WaitByTheStop) {
                     let order = |ended: &u64| self.stopped.iter().position(|other| other == ended);
                     let mut ended = self.ended.clone();
@@ -1376,7 +1424,7 @@ impl Tiny {
     ) -> Result<Option<Words>, Error> {
         let nothing = Ok(Some(([0; 4], None)));
         match request {
-            Request::Describe => Ok(Some(([2, 9, 0, 0], None))),
+            Request::Describe => Ok(Some(([2, 10, 0, 0], None))),
             Request::Create {
                 limit,
                 priority,
@@ -1627,11 +1675,11 @@ impl Tiny {
                 _ => Err(Error::InvalidArgument(Argument::Capability)),
             },
             Request::Watch { program } => {
-                if !self.knows(who, program) {
+                if !self.may_watch(who, program) {
                     return Err(Error::NotFound);
                 }
                 let own = self.at(who);
-                if !own.watched.contains(&program) && own.watched.len() + own.news.len() == 128 {
+                if !own.watched.contains(&program) && own.watched.len() + own.news.len() == 256 {
                     return Err(Error::LimitReached);
                 }
                 own.watched.insert(program);
@@ -1727,6 +1775,16 @@ impl Tiny {
                 let (given, places) = (self.computer.given, self.computer.places);
                 Ok(Some(([given, self.free(), count, places], None)))
             }
+            Request::AllowCopies { .. }
+            | Request::CreateHere { .. }
+            | Request::Copy { .. }
+            | Request::Become { .. }
+            | Request::WaitNow { .. }
+            | Request::Handle { .. }
+            | Request::SendSignal { .. }
+            | Request::NextSignal { .. }
+            | Request::SetGroup { .. }
+            | Request::GroupOf { .. } => panic!("no test here sends {request:?}"),
             Request::ClockRate => {
                 let clock = self.computer.clock;
                 let words = [clock.per_second, clock.is_steady.into(), 0, 0];
