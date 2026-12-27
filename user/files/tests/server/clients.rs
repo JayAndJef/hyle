@@ -133,7 +133,7 @@ fn a_long_folder_is_listed_completely() {
     with_files(3_000, |files, world| {
         world.clock.set(2_000);
         assert_eq!(files.list("/home"), Ok(vec![]));
-        // Three times what fits into the buffer.
+        // More than twice what fits into the buffer, so it takes three requests.
         let name = |number: usize| format!("{number:04}{}", "n".repeat(248));
         for number in 0..2_100 {
             files

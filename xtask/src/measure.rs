@@ -166,7 +166,8 @@ const WAITS: [(&str, &str); 8] = [
 
 /// Measures how long somebody at the screen waits: from power on to the prompt, from a key to its
 /// character, and for some usual lines. Each time includes that between two pictures of the screen,
-/// a few milliseconds, or 40 for the one from power on.
+/// a few milliseconds. The one from power on is about 50 to 140 ms too long, because the screen is
+/// looked at less often there, and reading a picture takes time too.
 ///
 /// The last column says how often the disk had to store everything for certain, in the last of the
 /// runs. That takes most of the time of a change.
