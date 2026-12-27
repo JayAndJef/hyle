@@ -37,7 +37,7 @@ Both names lead to the same server, so a program connects to the one that it has
 
 | What | At most | Above that |
 |---|---|---|
-| Programs that are clients at the same time | 32 | `buffer` fails with `LimitReached`, and so does every operation of a program without a buffer, also `describe` |
+| Programs that are clients at the same time | 32 | `buffer` fails with `LimitReached`, and so does every operation of a program without a buffer, also `describe`. The driver of a card does not count |
 | Programs that wait for an answer at the same time | 30 | `LimitReached`. Of these, 8 can wait for a name and 8 for a `ping` |
 | Connections of one program | 16 | `connect` fails with `LimitReached`. From outside, more are refused for this program |
 | Connections together | 32 | The same |
@@ -46,7 +46,7 @@ Both names lead to the same server, so a program connects to the one that it has
 | Listeners together | 4 | `LimitReached` |
 | Connections that wait for one listener | 4 | More are refused |
 | Bytes that wait in one connection, in each direction | 65,535 | `write` waits, and the other computer too |
-| Bytes of one program that have arrived, and that it has not read after the end of the connection | 1,048,560 | `connect` fails with `LimitReached`, and connections from outside are refused, until it reads them or closes a stream |
+| Bytes of one program that have arrived, and that it has not read after the end of the connection | 1,048,560 | `connect` fails with `LimitReached`, and connections from outside are refused, until it reads them or closes a stream. What counts is how many there are at this moment |
 | The same, together | 2,097,120 | The same, for all programs |
 
 **A connection counts until both sides have ended it,** for the program that has opened or accepted it. That includes those that wait for an `accept`, those that are not open yet, those that have ended before somebody has accepted them, and those that nobody uses any more, but whose [last bytes or end](#time-limits) are still on the way. After that, TCP keeps the memory of it for 10 more seconds, in case of late packets. This does not count, and the oldest such memory goes first if there is no room.
@@ -67,7 +67,7 @@ An address is a number of 32 bits, with the first part in the highest byte: 10.0
 
 ## Names
 
-`net` asks one name server after the other, for 2 seconds each, and begins again with the first one. After 10 seconds together, `look_up` fails with `TimedOut`.
+`net` asks one name server after the other, for 2 seconds each, and begins again with the first one. After 10 seconds together, `look_up` fails with `TimedOut`, also if some have refused and only one was silent. Only the one that was asked last can answer: each question has a number and a port of its own.
 
 | Answer of a name server | `net` |
 |---|---|
@@ -77,6 +77,10 @@ An address is a number of 32 bits, with the first part in the highest byte: 10.0
 | Anything else, such as another number, another question, or from another computer or port | Drops it, and goes on waiting. Capital and small letters count as equal |
 
 If the answer says that the name stands for another one, the addresses of that one count, if they are in the same answer. `net` keeps no names for later.
+
+## The own address
+
+It comes from DHCP, for a limited time. After half of it, `net` asks the same DHCP server to go on, and after 7/8 of it any other one. **If an answer names another address, `net` drops it,** because all connections would end. If the time is over without a fitting answer, there is no network any more, and `net` begins again from the start.
 
 ## Safety
 
@@ -94,6 +98,8 @@ If the answer says that the name stands for another one, the addresses of that o
 | A connection from outside that is only half open | 5 seconds: `net` forgets it |
 | Bytes or [the end](#finish) wait for the other computer to confirm them, and nothing at all comes from it | 60 seconds: the connection ends with `TimedOut` |
 | A connection that nobody uses any more, but whose last bytes are still on the way | 60 seconds in all: `net` breaks it off |
+
+**A computer that can take only very small packets** still gets up to 48 bytes in each. Otherwise a stranger could make `net` send thousands of packets for one page.
 
 **A connection on which nobody sends anything has no limit.** Neither has one whose other computer answers, but takes no more bytes at the moment: it can be busy.
 
@@ -139,11 +145,11 @@ Errors, in order: [an address that `net` does not use](#addresses), or one above
 
 | Request | At a connection |
 |---|---|
-| `read` | Waits until there is at least one byte. 0 means that the other computer has said that nothing more comes |
+| `read` | Waits until there is at least one byte. 0 means that the other computer has said that nothing more comes. If it sends more all the same, `net` drops that and does not confirm it, so 0 stays 0 |
 | `write` | Waits until there is room for at least one byte. It has worked when `net` has the bytes, and not when they have arrived |
 | `kind` | 4 in word 1, for a connection, and 3 in word 2, for both directions. Word 3 is 0 |
 
-**After an error,** `read` first returns what had arrived before it. That also goes for `NoNetwork`. Then it fails with this error, each time. If the other computer had said before the error that nothing more comes, it returns 0 instead. `write` fails with the error at once. A `write` after `finish` fails with `NotAllowed`, also after an error.
+**After an error,** `read` first returns what had arrived before it. That also goes for `NoNetwork`. Then it fails with this error, each time. If the other computer had said before the error that nothing more comes, it returns 0 instead. `write` fails with the error at once, also one that waits. A `write` after `finish` fails with `NotAllowed`, also after an error, and so does one that waits while another program calls `finish`.
 
 **When the last user is gone,** `net` still sends what it has taken, and ends the connection in the proper way. If there are bytes that nobody has read, or if more arrive later, it breaks the connection off instead, so that the other computer knows that they are lost.
 
@@ -174,7 +180,7 @@ Errors, in order: no port: `InvalidArgument` with 1. The caller may not: `NotAll
 | Request | The listener | 0 | 0 | 0 |
 | Answer | The stream | The address of the other computer | Its port | 0 |
 
-It returns the oldest connection, also one that the other computer has ended in between. It waits without a limit. Errors, in order: the caller has no such listener: `NotFound`. It is a user of 32 streams, or 30 programs wait: `LimitReached`. A connection that waits counts already, so none can be too many here.
+It returns the oldest connection, also one that has ended in between, for whatever reason. `read` then says what has happened. It waits without a limit. Errors, in order: the caller has no such listener: `NotFound`. It is a user of 32 streams, or 30 programs wait: `LimitReached`. A connection that waits counts already, so none can be too many here.
 
 ## stop_listening
 
@@ -223,7 +229,7 @@ Errors, in order: the length is 0 or above 254: `InvalidArgument` with 1. The ca
 | Request | 0 | 0 | 0 | 0 |
 | Answer | 0: no card. 1: no cable. 2: no address yet. 3: ready | The own address, and from bit 32 on how many of its bits name the network | The address of the router, or 0 | That of the first name server, or 0 |
 
-The words 2 to 4 are 0, unless word 1 is 3. During the 5 seconds after the cable is pulled out, word 1 is still 3. It has no other errors.
+The words 2 to 4 are 0, unless word 1 is 3. During the 5 seconds after the cable is pulled out, word 1 is still 3. If it was 2 before, it is 1 at once. It has no other errors.
 
 ## card
 
@@ -244,7 +250,7 @@ None. `init` starts `net` with an empty [start page](start-page.md#settings-for-
 |---|---|
 | `net` | All connections and listeners are gone, and its clients get [`Gone`](protocol.md#errors). `init` starts it again, and they can go on with new ones |
 | The driver of the card | [The card is gone](network-cards.md#gone). When it comes back, DHCP begins from the start |
-| `clock` | `net` sets its alarms again at the new one, for the full time. Without a clock, no time limit works, and nothing is sent again that got lost. `net` looks for a new one with the next message or signal |
+| `clock` | `net` sets its alarms again at the new one, for the full time. A `connect` that waits gets 30 new seconds, however long there was no clock. Without a clock, no time limit works, and nothing is sent again that got lost. `net` looks for a new one with the next message or signal |
 | `random` | `net` connects to the new one at the next request that needs it. Until then, `connect` and `look_up` fail, and connections from outside are refused. If there is no good source any more, `init` [ends the network](init.md#network-cards), with all connections |
 
 **At the start, `net` takes no card before `random` is there.** It tries to connect each time a driver offers one, which is once each second. Until then, `state` returns 0. `net` itself never waits, and serves everybody meanwhile.
