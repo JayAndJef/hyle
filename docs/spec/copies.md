@@ -89,11 +89,13 @@ If it fails, nothing has changed, and both programs are as before.
 2. The root program frees the old memory, at most 256 Pages at a time, as for [a program that ends](process-server.md#how-a-program-ends). It counts until it is gone.
 3. Only then does the new contents begin to run.
 
-For all others, the program is Running all the time. Requests in its name, which another program can send with a borrowed capability, get `Gone` until the third step. `stop` ends it in between too, and so does a signal that is not in the new set.
+If a signal that waits ends the program instead, the number of the new one disappears too. Whoever [watches](process-server.md#watch) the new one hears of its end.
+
+For all others, the program is Running all the time. [`next_program`](process-server.md#next_program) counts the old and the new memory for it, and [`is_untrusted`](process-server.md#is_untrusted) shows the mark from the first step on. Requests in its name, which another program can send with a borrowed capability, get `Gone` until the third step. `stop` ends it in between too, and so does a signal that is not in the new set.
 
 ### The mark of new programs
 
-**A program that is New gets the mark at its `begin`, if its creator has it then.** The same goes for `become`. Otherwise a trusted program could prepare a new one, become untrusted, and fill the new one afterwards. A program that has begun before its creator got the mark keeps running without it, because the creator cannot change it any more.
+**A program that is New gets the mark at its `begin`, if its creator has it then.** The same goes for `become`. [`is_untrusted`](process-server.md#is_untrusted) shows it only from then on. Otherwise a trusted program could prepare a new one, become untrusted, and fill the new one afterwards. A program that has begun before its creator got the mark keeps running without it, because the creator cannot change it any more.
 
 ## Signals
 
@@ -103,7 +105,7 @@ A signal is a number from 1 to 64 that one program sends to another. The root pr
 
 | The signal | What happens |
 |---|---|
-| Is handled | It waits, and the program gets a signal at the Notification from [`listen`](process-server.md#listen). It fetches it with [`next_signal`](#next_signal). If the same number waits already, nothing is added |
+| Is handled | It waits, and the program gets a signal at the Notification from [`listen`](process-server.md#listen). It fetches it with [`next_signal`](#next_signal). If the same number waits already, nothing is added, but the Notification is signalled again |
 | Is not handled | The program [ends](process-server.md#how-a-program-ends), and its family with it. `how` is 3 + 256 × the number |
 | Is 9 | The program always ends, whatever it handles |
 

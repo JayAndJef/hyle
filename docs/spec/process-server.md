@@ -662,7 +662,7 @@ Errors, in order: the number is not from 128 to 175: `InvalidArgument` with 1. T
 
 The new program is [untrusted](untrusted-programs.md) from now on. The processor then forgets what it has learned whenever this program enters the kernel, and before it runs after others. So it runs more slowly, above all if it asks others often. Nothing takes the mark away, and doing it twice changes nothing.
 
-**Each program that an untrusted one creates is untrusted from the start.** If a program gets the mark [while it runs](copies.md#the-mark-of-new-programs), those that it has created and not begun yet get it too.
+**Each program that an untrusted one creates is untrusted from the start.** If a program gets the mark [while it runs](copies.md#the-mark-of-new-programs), those that it has created and not begun yet get it when they begin.
 
 Errors, in order:
 
