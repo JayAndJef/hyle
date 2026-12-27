@@ -10,7 +10,7 @@ use protocol::memory::Pages;
 use runtime::root::{DevicePages, Root, RootCalls};
 
 /// How many Pages a piece has.
-const PIECE: u16 = 4;
+pub(crate) const PIECE: u16 = 4;
 /// The same as a type.
 const PAGES: Pages = match Pages::new(4) {
     Some(pages) => pages,

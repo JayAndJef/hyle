@@ -16,7 +16,7 @@ use runtime::calls::SystemCalls;
 use runtime::root::{Root, RootCalls};
 
 use crate::controller::{Controller, Look, Tables};
-use crate::descriptors::Names;
+use crate::descriptors::{MOST, Names};
 use crate::device::{Device, Doubt, Preparing, State};
 use crate::hardware::{Hardware, Service, Signals};
 use crate::keys::{Keys, REPORT, modifier_bit};
@@ -28,7 +28,7 @@ use crate::outcome::End;
 use crate::path::{LAST_PORT, Path};
 use crate::pipe::{Clearing, Flow, Halt, check, code};
 use crate::place::{Input, Order, Place, Side, Use, Work};
-use crate::ram::{Frame, Ram};
+use crate::ram::{Frame, PAGE, PIECE, Ram};
 use crate::request::Request;
 use crate::ring::{Event, Events, Ring, entry};
 use crate::settings::Settings;
@@ -59,8 +59,14 @@ const INPUT: Frame = Frame::new(1);
 const EVENTS: Frame = Frame::new(2);
 /// The first Page for a device.
 const FIRST_PLACE: u16 = 3;
+/// The first of 4 Pages for one configuration of a device. Only one device at a time is made ready, so
+/// all share them.
+pub(crate) const CONFIGURATIONS: Frame = Frame::new(FIRST_CONFIGURATION);
+/// Its number. The Pages must lie in one piece.
+const FIRST_CONFIGURATION: u16 = FIRST_PLACE + PLACES as u16;
+const _: () = assert!(FIRST_CONFIGURATION.is_multiple_of(PIECE) && MOST == PIECE * PAGE);
 /// The first Page for the data of `usb-devices`.
-const FIRST_DATA: u16 = FIRST_PLACE + PLACES as u16;
+const FIRST_DATA: u16 = FIRST_CONFIGURATION + PIECE;
 /// Behind that, the first one for the data of `usb-disks`. Without the setting `disks`, nobody pays
 /// for these Pages.
 const FIRST_DISK_DATA: u16 = FIRST_DATA + DATA_PAGES;
@@ -257,7 +263,7 @@ pub fn start<H: Hardware, C: RootCalls>(
         commands,
         events,
     } = ready.ok_or(End::Done)?;
-    let frames = FIRST_PLACE..FIRST_DATA;
+    let frames = FIRST_PLACE..FIRST_CONFIGURATION;
     let places = frames.map(|frame| Place::new(&ram, Frame::new(frame)));
     let ports = controller.all_ports().into_iter();
     let ports = ports.filter(|port| controller.is_usb3(*port));
@@ -872,6 +878,11 @@ impl<H: Hardware, C> Usb<H, C> {
                     return Ok(self.switch_root_port_off(device, now));
                 }
             }
+            // It hangs because of a further configuration. The next attempt does not ask for it.
+            State::Preparing(preparing) if is_broken && preparing.is_forgiven => {
+                self.fail(path, Fault::Stuck);
+                return Ok(true);
+            }
             State::Preparing(_) | State::Keyboard(_) | State::Hub(_) | State::Stick(_)
                 if is_stuck =>
             {
@@ -957,10 +968,35 @@ impl<H: Hardware, C> Usb<H, C> {
 
     /// The same, with this time for the answer.
     pub(crate) fn send_request_until(&mut self, number: usize, request: Request, timer: Timer) {
+        if let Some(place) = self.places.get(number) {
+            let buffer = place.answers(&self.ram);
+            self.send_request_to(number, request, buffer, timer);
+        }
+    }
+
+    /// Returns how many of these bytes of a configuration can come at once. If the Pages for it lie so
+    /// that one entry cannot name all of them, those are fewer.
+    pub(crate) fn room_for(&self, size: u16) -> u16 {
+        let (_, room) = self.ram.run(CONFIGURATIONS, 0, size.into());
+        u16::try_from(room).unwrap_or(size)
+    }
+
+    /// Asks the device with this place for a configuration. No other device uses the RAM for that.
+    pub(crate) fn ask_for_configuration(&mut self, number: usize, request: Request) {
+        let buffer = self.ram.address(CONFIGURATIONS, 0);
+        let timer = self.begin(COMMAND_TIME);
+        self.send_request_to(number, request, buffer, timer);
+        if let Some(place) = self.places.get_mut(number) {
+            place.has_shared_answer = true;
+        }
+    }
+
+    /// Sends a request whose answer goes to this address.
+    fn send_request_to(&mut self, number: usize, request: Request, buffer: u64, timer: Timer) {
         let Some(place) = self.places.get_mut(number) else {
             return;
         };
-        let buffer = place.answers(&self.ram);
+        place.has_shared_answer = false;
         place.control.ask(&self.ram, request, buffer, timer);
         if place.resuming.is_none() {
             place.work = Work::Request;
@@ -1120,6 +1156,7 @@ impl<H: Hardware, C> Usb<H, C> {
                 server_ends: 0,
                 skips_disks: false,
                 doubt: Some(Doubt::Silent),
+                skips_rest: false,
             });
             return;
         };
@@ -1258,7 +1295,15 @@ impl<H: Hardware, C> Usb<H, C> {
     pub(crate) fn fail(&mut self, path: Path, fault: Fault) {
         let mut failures = 0;
         self.change(path, |device| {
-            device.failures += 1;
+            // An error at a further configuration does not count, whatever comes of it. And whatever
+            // fails after them may have failed because of them, so the next attempt leaves them out.
+            let is_forgiven = if let State::Preparing(preparing) = device.state {
+                device.skips_rest |= preparing.first.is_some();
+                preparing.is_forgiven || preparing.step.is_further()
+            } else {
+                false
+            };
+            device.failures += u8::from(!is_forgiven);
             failures = device.failures;
         });
         if failures < MOST_FAILURES {
@@ -1493,8 +1538,11 @@ impl<H: Hardware, C> Usb<H, C> {
         let is_full = used.count() >= usize::from(self.controller.slots.min(PLACES));
         let has_place = self.places.iter().any(|place| place.usage == Use::Free)
             && !(is_full && self.places.iter().any(Place::is_leaving));
-        if !self.has_clock || !has_place || is_addressing || self.devices.iter().any(is_in_the_way)
-        {
+        // The last device can have been too slow with a configuration, and still write it. Its
+        // commands go first today, so this is only a second lock.
+        let is_read = self.places.iter().any(Place::uses_shared_answer);
+        let is_blocked = !has_place || is_addressing || is_read;
+        if !self.has_clock || is_blocked || self.devices.iter().any(is_in_the_way) {
             return false;
         }
         let waiting = self.devices.iter_mut();

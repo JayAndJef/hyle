@@ -2,7 +2,7 @@
 
 This page follows a pressed key from a USB keyboard to the call of [`key`](../spec/keyboard.md#key), and after that [an order for a stick](#orders-for-a-stick). [From the disk into a program](disk.md) explains registers, shared RAM and interrupts, and is worth reading first. [From an NVMe disk into a program](nvme.md) has a device of a similar kind. [USB](../spec/usb.md) says what the program `usb` promises.
 
-**Not done:** nobody has tried the driver with a real controller. Its tests use controllers on paper, which follow the specifications and not the habits of real ones. The driver saves no power, and reads only the first configuration of a device. **Without an [IOMMU](../spec/device-spaces.md), nothing limits where the controller writes in RAM.**
+**Not done:** nobody has tried the driver with a real controller. Its tests use controllers on paper, which follow the specifications and not the habits of real ones. The driver saves no power, and uses only the first configuration of a device. **Without an [IOMMU](../spec/device-spaces.md), nothing limits where the controller writes in RAM.**
 
 ## Three parties
 
@@ -16,7 +16,7 @@ So the driver never sees the cable. It puts a job into a queue, and the controll
 
 ## The RAM
 
-The driver has 36 Pages, 16 more with the setting [`disks=yes`](../spec/usb.md#settings), and up to 128 more if the controller wants some for itself:
+The driver has 40 Pages, 16 more with the setting [`disks=yes`](../spec/usb.md#settings), and up to 128 more if the controller wants some for itself:
 
 | Page | Holds |
 |---|---|
@@ -24,8 +24,9 @@ The driver has 36 Pages, 16 more with the setting [`disks=yes`](../spec/usb.md#s
 | 1 | What a command says about a device |
 | 2 | The queue for events, with 256 entries |
 | 3 to 19 | One for each device: 16 that are in use, and one that is being made ready |
-| 20 to 35 | The data of one order from `usb-devices` |
-| 36 to 51 | The data of one order from `usb-disks`. Only with `disks=yes`. Without it, the Pages of the controller begin here |
+| 20 to 23 | [One configuration](#long-descriptions) of the device that is being made ready |
+| 24 to 39 | The data of one order from `usb-devices` |
+| 40 to 55 | The data of one order from `usb-disks`. Only with `disks=yes`. Without it, the Pages of the controller begin here |
 
 The Page of a device has these parts:
 
@@ -34,7 +35,8 @@ The Page of a device has these parts:
 | 0 | What the controller knows about the device. The driver only reads it |
 | 2,048 | The queue for requests |
 | 2,304 | The queue for reports |
-| 2,560 | The last answer, with up to 1,024 bytes, and behind it the last report |
+| 2,560 | The last answer, apart from a configuration |
+| 3,584 | The last report |
 | 3,648 | The queue for what a stick sends |
 | 3,872 | The queue for what a stick gets |
 
@@ -51,6 +53,16 @@ Only getting the controller itself ready may wait, before there is a device. Aft
 - **`advance` looks at all of them,** again and again until nothing changes any more.
 
 A device that never answers is therefore a device whose time ends. All others go on meanwhile.
+
+## Long descriptions
+
+A device can have several configurations, and each can have up to 65,535 bytes. The driver uses the first one, but reads up to 8 with up to 16,384 bytes each: [storage in any of them](#has-the-driver-looked-at-everything) matters for `looked`.
+
+**All devices share the Pages 20 to 23 for that,** because only one at a time is made ready. The four lie in one piece, so one entry of a queue names all of them. The driver then copies the bytes to its heap, and looks only at this copy. So the device cannot change them while the driver reads.
+
+**A device that is too slow can still write there** after the driver has given it up. So the next one begins only when the controller has stopped the request, or has forgotten the slow device. Keyboards and sticks in use never need these Pages, so they go on.
+
+**An error at a further configuration is no failed attempt.** The driver asks for no more of them, and goes on with the first one. Some devices need a reset after such an error, or use up the 5 seconds of the attempt. Then the attempt fails without being counted, and the next one asks only for the first configuration. That happens at most once for each device, so its attempts still end.
 
 ## Times
 
@@ -154,7 +166,7 @@ The keyboard calls its endpoint 1. For the controller, number 1 is the endpoint 
 
 `usb` moves the bytes of a stick, and [`stick`](stick.md) knows what they mean. The two work together as [Devices on USB for other programs](../spec/usb-devices.md) says. `src/sticks.rs` remembers the order in progress, and each event brings it one step further. So a transfer of 65,536 bytes is not one long function, and a key can arrive between any two steps.
 
-**The data is copied once more than necessary.** The buffer of `stick` is memory that two programs share. But a limited controller [reaches only RAM](../spec/process-server.md#give_device) that the driver has got for it, and nobody can share this RAM. So the controller uses the Pages 20 to 35, and the driver copies between them and the buffer. `stick` has only one order at a time, so 8 sticks need no more RAM than one.
+**The data is copied once more than necessary.** The buffer of `stick` is memory that two programs share. But a limited controller [reaches only RAM](../spec/process-server.md#give_device) that the driver has got for it, and nobody can share this RAM. So the controller uses the Pages 24 to 39, and the driver copies between them and the buffer. `stick` has only one order at a time, so 8 sticks need no more RAM than one.
 
 **An order moves in parts, one after the other.** The driver gets its RAM in pieces of 4 Pages, and one part has 16,384 bytes at most. The controller could take several of them at once, as a chain. But if a stick sends less than expected, a chain can end in its middle, and controllers do not agree on how they report that. With one part at a time, a packet that is not full always ends the whole job.
 
@@ -166,10 +178,10 @@ A stick for USB 2 is the only device. It has the first place, the number 1 from 
 |---|---|---|
 | 1 | `stick` | Signals that there is an order |
 | 2 | Driver | Calls `next`, and gets order 2 for device 1: `0x50_0002`. That is the kind 2, receive, and 20,480 bytes. The time of the order begins |
-| 3 | Driver | Writes the first part into entry 0 of the queue, at `0x1000_3e40`: 16,384 bytes to `0x1001_4000`. Then it writes the number 3 into the doorbell of device 1 |
+| 3 | Driver | Writes the first part into entry 0 of the queue, at `0x1000_3e40`: 16,384 bytes to `0x1001_8000`. Then it writes the number 3 into the doorbell of device 1 |
 | 4 | Controller | Fetches 32 packets with 512 bytes each. Keys, hubs and other devices go on meanwhile |
 | 5 | Controller | Writes an event for the entry `0x1000_3e40`: success, and nothing is missing |
-| 6 | Driver | Writes the second part into entry 1, at `0x1000_3e50`: 4,096 bytes to `0x1001_8000` |
+| 6 | Driver | Writes the second part into entry 1, at `0x1000_3e50`: 4,096 bytes to `0x1001_c000` |
 | 7 | Controller | Fetches 8 packets, and writes an event for the entry `0x1000_3e50` |
 | 8 | Driver | Copies the 20,480 bytes into the buffer of `stick` |
 | 9 | Driver | Calls `done(2, 0, 20480)`, and asks for the next order |
@@ -224,7 +236,7 @@ A stick can be in the middle of a command then, and wait for data. The next comm
 - a port of USB 3 has failed after three quick resets, or its connection is not broken any more. The device then tries the half for USB 2,
 - a device disappears that is still open, or a hub does. It can come back at once, also at the other half.
 
-**A device is open until it was offered, or has said that it is neither a hub nor a device with storage.** For that, the driver looks at every interface in its configuration, also behind the one that it uses. After that, the device may fail as often as it likes. A port of USB 3 is open while its connection is trained, and if that fails, until 1 second after its third reset.
+**A device is open until it was offered, or has said that it is neither a hub nor a device with storage.** For that, the driver looks at every interface in [all configurations](#long-descriptions), also behind the one that it uses. After that, the device may fail as often as it likes. A port of USB 3 is open while its connection is trained, and if that fails, until 1 second after its third reset.
 
 **What counts is how a port was at the last look, and not how it is now.** A connection can be ready while the driver has not read the event for it yet. Then the port is not in training any more, and the driver does not know the device either.
 
@@ -237,12 +249,34 @@ A stick can be in the middle of a command then, and wait for data. The next comm
 - a sixth hub in a row, or a hub whose configuration is of no use,
 - a hub of USB 3 whose half for USB 2 does not come. The driver switches its port on again every second, and finds it again. The log says so once for each hub. If the controller has a hub inside, nobody knows which halves belong together. Then there must be as many hubs of USB 2 as ports that are off,
 - one with storage that the driver does not use, such as a keyboard with a reader for cards, or a disk that speaks only UAS. The keyboard still works,
-- one whose description the driver has not read to its end, because it is longer than 1,024 bytes or has several configurations. The rest can be storage,
+- one whose description the driver has not read to its end. A configuration is longer than 16,384 bytes or makes no sense from some place on, there are more than 8, or a further one could not be read. The rest can be storage, and a keyboard still works,
 - one that the controller could not let go of before it was offered.
 
 Nobody knows what is on them or behind them, and a copy could be at another port. So the driver does not call `looked` before they are gone.
 
-15 seconds after the start, the log has one line for each device that is still open, with its port and the reason: `WARN usb/1: port 3: keeps Hyle from choosing a stick, because it has storage that Hyle cannot use`. `stick-disk` gives up a little later. A hub without its other half has its own line already.
+**The log says why.** A hub of USB 3 without its other half has a line as soon as the driver knows it:
+
+```text
+WARN usb/1: port 2: a hub of USB 3, but its half for USB 2 does not come
+```
+
+15 seconds after the start, each other device that is still open gets one line with its port and the reason. `stick-disk` gives up a little later.
+
+```text
+WARN usb/1: port 3: keeps Hyle from choosing a stick, because it has storage that Hyle cannot use
+```
+
+| Reason | When |
+|---|---|
+| `it has not said what it is` | It has failed three times, or is not ready yet |
+| `it is a stick that does not work yet` | It has said that it is a stick, and was not offered |
+| `it is a hub, and something behind it can be missing` | The hub fails, or its configuration is of no use |
+| `it has storage that Hyle cannot use` | A part in any configuration is for storage |
+| `its description is too long or wrong, and the rest can be storage` | A configuration has more than 16,384 bytes, or makes no sense from some place on |
+| `it has more than 8 configurations, and the others can have storage` | The driver reads only 8 |
+| `a further configuration was not readable, and can have storage` | There was an error at one behind the first |
+| `there is no room for it` | 16 keyboards, hubs and sticks are in use |
+| `its connection is not ready` | A port of USB 3 is still training its connection |
 
 ## After an error
 

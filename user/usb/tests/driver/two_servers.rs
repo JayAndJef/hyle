@@ -18,7 +18,7 @@ use crate::world::{Computer, SETTINGS, World, try_start};
 const LIMIT: u32 = 2_000;
 
 /// A stick with this model, so that the tests can tell several apart.
-fn stick(model: u16) -> Device {
+pub fn stick(model: u16) -> Device {
     stick_with(Speed::High, model)
 }
 
@@ -46,7 +46,7 @@ impl Computer {
     }
 
     /// The models of the sticks that `usb-disks` has, in their order.
-    fn models(&self) -> Vec<u16> {
+    pub fn models(&self) -> Vec<u16> {
         let known = self.at(Service::Disks);
         let mut models: Vec<u16> = known.iter().map(|known| known.1).collect();
         models.sort_unstable();
@@ -67,7 +67,7 @@ impl Computer {
 
     /// Checks that a stick works in both directions.
     #[track_caller]
-    fn try_at(&mut self, service: Service, way: &[u8], model: u16) {
+    pub fn try_at(&mut self, service: Service, way: &[u8], model: u16) {
         self.take_done(service);
         let data = bytes(model.into(), 700);
         self.stick(way, |stick| {
@@ -93,14 +93,14 @@ impl Computer {
     }
 
     /// When the driver has called `looked`.
-    fn looked(&self) -> Vec<u64> {
+    pub fn looked(&self) -> Vec<u64> {
         self.world.get().disks.looked.clone()
     }
 
     /// Waits until the driver has called `looked`, and returns after how many milliseconds since the
     /// start of the computer.
     #[track_caller]
-    fn time_until_looked(&mut self) -> u64 {
+    pub fn time_until_looked(&mut self) -> u64 {
         for _ in 0..3_000 {
             if let [time] = self.looked()[..] {
                 return time / 1_000;
@@ -676,7 +676,7 @@ fn the_second_area_costs_nothing_without_the_setting() {
                 matches!(request, Either::First(Request::DevicePages { .. }))
             };
             let count = requests.filter(|(_, request)| is_ram(request)).count();
-            let pages = own as usize + if disks { 52 } else { 36 };
+            let pages = own as usize + if disks { 56 } else { 40 };
             assert_eq!(4 * count, pages.next_multiple_of(4));
         }
     }
@@ -785,7 +785,7 @@ fn failing(mut device: Device, from: usize, trick: &Trick) -> Device {
 }
 
 /// A computer with this device at port 5, and with another stick, which could be a copy.
-fn with_copy(device: Device) -> Computer {
+pub fn with_copy(device: Device) -> Computer {
     Computer::with_disks(Build::default(), |world| {
         let is_hub = device.hub.is_some();
         world.paper.plug(&[5], Some(device));
@@ -798,7 +798,7 @@ fn with_copy(device: Device) -> Computer {
 
 /// Checks that the device at port 5 keeps the driver from calling `looked`, until it is pulled out.
 #[track_caller]
-fn check_unknown(mut computer: Computer) {
+pub fn check_unknown(mut computer: Computer) {
     computer.wait(20_000);
     assert_eq!(computer.looked(), [0; 0]);
     assert_eq!(computer.models(), [7]);
@@ -814,7 +814,7 @@ fn check_unknown(mut computer: Computer) {
 }
 
 /// How the line begins that says why the device at port 5 keeps the driver from calling `looked`.
-const DOUBT: &str = "WARN usb/1: port 5: keeps Hyle from choosing a stick, because ";
+pub const DOUBT: &str = "WARN usb/1: port 5: keeps Hyle from choosing a stick, because ";
 
 /// "A device that has failed all 3 attempts keeps the driver from calling it […]. It could be the
 /// right stick, or a hub with this stick behind it, and a copy could be at another port. The log says
@@ -1280,32 +1280,6 @@ fn storage_that_is_not_used_can_be_the_right_stick() {
         };
         assert!(computer.log().iter().any(|other| other == line));
         computer.wait(13_000);
-        assert_eq!(computer.world.get().log.last().unwrap().1, reason);
-        check_unknown(computer);
-    }
-}
-
-/// The driver reads 1,024 bytes of the first configuration. What it has not read can be storage.
-#[test]
-fn an_unread_part_can_have_storage() {
-    let reason = format!("{DOUBT}it can have storage in a part that Hyle does not read");
-    let mut long = Device::printer();
-    for number in 1..=112 {
-        long.configuration
-            .extend([9, 4, number, 0, 0, 0xff, 0, 0, 0]);
-    }
-    assert_eq!(long.configuration.len(), 1_033);
-    let mut fits = long.clone();
-    long.count_configuration();
-    fits.configuration.truncate(1_024 - 7);
-    fits.configuration.extend([7, 0xff, 0, 0, 0, 0, 0]);
-    fits.count_configuration();
-    with_copy(fits).time_until_looked();
-    let mut several = Device::printer();
-    several.description[17] = 2;
-    for device in [long, several] {
-        let mut computer = with_copy(device);
-        computer.wait(16_000);
         assert_eq!(computer.world.get().log.last().unwrap().1, reason);
         check_unknown(computer);
     }

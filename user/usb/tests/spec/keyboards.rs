@@ -207,7 +207,7 @@ fn keyboards_with_several_parts() {
     }
 }
 
-/// "Of a long one, it looks only at the first 1,024 bytes."
+/// "Up to 16,384 bytes of it count, because cameras can have long ones."
 #[test]
 fn long_descriptions() {
     let filler = |length: usize| {
@@ -227,8 +227,11 @@ fn long_descriptions() {
         (990, 0, true),
         (990, 2_000, true),
         (300, 60_000, true),
-        (1_020, 0, false),
-        (3_000, 0, false),
+        (1_020, 0, true),
+        (3_000, 0, true),
+        (16_300, 0, true),
+        (16_384, 0, false),
+        (20_000, 0, false),
     ] {
         let mut parts = vec![filler(before), keys.clone()];
         for _ in 0..after / 250 {
@@ -246,7 +249,7 @@ fn long_descriptions() {
         let keyboard = computer.get();
         let keyboard = &keyboard.controller.bus.devices[&vec![3]];
         let longest = keyboard.requests.iter().map(|setup| setup.length).max();
-        assert!(longest <= Some(1_024));
+        assert!(longest <= Some(16_384));
     }
 }
 

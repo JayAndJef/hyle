@@ -1,13 +1,16 @@
 //! Getting one device ready, step by step ("A new device" in `docs/spec/usb.md`, and section 4.3
 //! of xHCI 1.2).
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use crate::controller::Look;
 use crate::descriptors::{
-    CONFIGURATION, Configuration, DEVICE, DEVICE_SIZE, Endpoint, HEAD_SIZE, HubFacts, MOST, Names,
-    START_SIZE, Use, packet_size, total_size,
+    CONFIGURATION, Configuration, DEVICE, DEVICE_SIZE, Endpoint, HEAD_SIZE, HubFacts, MOST,
+    MOST_CONFIGURATIONS, Names, START_SIZE, Use, packet_size, total_size,
 };
 use crate::device::{Device, Doubt, Hub, Keyboard, Kind, Plan, Preparing, State, Step, Stick};
-use crate::driver::{MOST_IN_USE, Usb};
+use crate::driver::{CONFIGURATIONS, MOST_IN_USE, Usb};
 use crate::hardware::Hardware;
 use crate::keys::Keys;
 use crate::path::{LAST_PORT, Path};
@@ -25,6 +28,10 @@ const RESET_TIME: u32 = 1_000;
 const REST_AFTER_RESET: u32 = 50;
 /// How long a device rests after it has got an address. Section 9.2.6.3 of USB 2.0 asks for 2 ms.
 const REST_AFTER_ADDRESS: u32 = 10;
+
+/// How many bytes an answer has at most, apart from a configuration. A hub describes itself with up to
+/// 71.
+const LONGEST_ANSWER: usize = 128;
 
 /// The packets that a device has until it has said more (section 4.3 of xHCI 1.2).
 const fn first_packet(speed: Speed) -> u16 {
@@ -57,6 +64,9 @@ impl<H: Hardware, C> Usb<H, C> {
             return Ok(false);
         }
         if self.is_over(preparing.timer, now) {
+            // Without the further configurations, the time would perhaps have been enough.
+            let is_forgiven = preparing.first.is_some();
+            self.change_preparing(path, |preparing| preparing.is_forgiven |= is_forgiven);
             self.fail(path, Fault::Late);
             return Ok(true);
         }
@@ -256,10 +266,12 @@ impl<H: Hardware, C> Usb<H, C> {
                 }
                 return self.order(&device, Order::AddEndpoints);
             }
-            Step::ReadStart => Request::describe(DEVICE, START_SIZE),
-            Step::ReadDevice => Request::describe(DEVICE, DEVICE_SIZE),
-            Step::ReadHead => Request::describe(CONFIGURATION, HEAD_SIZE),
-            Step::ReadConfiguration(size) => Request::describe(CONFIGURATION, size),
+            Step::ReadStart => Request::describe(DEVICE, 0, START_SIZE),
+            Step::ReadDevice => Request::describe(DEVICE, 0, DEVICE_SIZE),
+            Step::ReadHead(index) => Request::describe(CONFIGURATION, index, HEAD_SIZE),
+            Step::ReadConfiguration(index, size) => {
+                Request::describe(CONFIGURATION, index, self.room_for(size))
+            }
             Step::Choose => Request::choose(configuration),
             Step::ReadHub => Request::describe_hub(),
             Step::BootProtocol => Request::boot_protocol(interface),
@@ -278,7 +290,11 @@ impl<H: Hardware, C> Usb<H, C> {
         if let Some(number) = device.place
             && is_idle
         {
-            self.send_request(number, request);
+            if let Step::ReadConfiguration(..) = step {
+                self.ask_for_configuration(number, request);
+            } else {
+                self.send_request(number, request);
+            }
             return true;
         }
         false
@@ -325,6 +341,10 @@ impl<H: Hardware, C> Usb<H, C> {
         let length = match (step, result) {
             // A keyboard may refuse that.
             (Step::OnlyChanges, Err(Fault::Refused)) => 0,
+            (step, Err(_)) if step.is_further() => {
+                self.skip_rest(device.path);
+                return;
+            }
             (_, Err(fault)) => {
                 self.fail(device.path, fault);
                 return;
@@ -334,8 +354,34 @@ impl<H: Hardware, C> Usb<H, C> {
         match self.read_step(device, preparing, step, length) {
             Some(Next::Step(step)) => self.set_step(device.path, step),
             Some(Next::Over) => {}
+            None if step.is_further() => self.skip_rest(device.path),
             None => self.fail(device.path, Fault::Senseless),
         }
+    }
+
+    /// Goes on without the further configurations of a device, because one of them could not be read.
+    fn skip_rest(&mut self, path: Path) {
+        self.change(path, |device| device.skips_rest = true);
+        self.change_preparing(path, |preparing| preparing.is_forgiven = true);
+        let Some(device) = self.device(path).copied() else {
+            return;
+        };
+        let State::Preparing(Preparing {
+            first: Some(first), ..
+        }) = device.state
+        else {
+            return;
+        };
+        if let Some(Next::Step(step)) = self.plan(&device, first) {
+            self.set_step(path, step);
+        }
+    }
+
+    /// Copies the configuration that has come, which has so many bytes.
+    fn configuration(&self, length: usize) -> Vec<u8> {
+        let mut bytes = vec![0; length.min(MOST.into())];
+        self.ram.copy(CONFIGURATIONS, 0, &mut bytes);
+        bytes
     }
 
     /// Reads what a step has brought. Returns `None` if that makes no sense.
@@ -347,8 +393,25 @@ impl<H: Hardware, C> Usb<H, C> {
         length: u32,
     ) -> Option<Next> {
         let path = device.path;
-        let mut answer = [0; MOST as usize];
-        let (answer, _) = answer.split_at_mut_checked(length as usize)?;
+        let length = usize::try_from(length).ok()?;
+        if let Step::ReadConfiguration(index, _) = step {
+            let bytes = self.configuration(length);
+            let new = Configuration::read(&bytes, device.names.class, device.speed)?;
+            // The first one says how the device is used. The others only say what else it can be.
+            let first = preparing.first.map_or(new, |first| Configuration {
+                doubt: first.doubt.max(new.doubt),
+                ..first
+            });
+            let next = index.saturating_add(1);
+            let count = device.names.configurations.min(MOST_CONFIGURATIONS);
+            if next < count && !device.skips_rest {
+                self.change_preparing(path, |preparing| preparing.first = Some(first));
+                return Some(Next::Step(Step::ReadHead(next)));
+            }
+            return self.plan(&device, first);
+        }
+        let mut answer = [0; LONGEST_ANSWER];
+        let (answer, _) = answer.split_at_mut_checked(length)?;
         self.place_of(&device)?.answer(&self.ram, answer);
         Some(Next::Step(match step {
             Step::LookAgain
@@ -377,14 +440,11 @@ impl<H: Hardware, C> Usb<H, C> {
                     return Some(Next::Over);
                 }
                 self.change(path, |device| device.names = names);
-                Step::ReadHead
+                Step::ReadHead(0)
             }
-            Step::ReadHead => Step::ReadConfiguration(total_size(answer)?),
-            Step::ReadConfiguration(_) => {
-                let class = device.names.class;
-                let configuration = Configuration::read(answer, class, device.speed)?;
-                return self.plan(&device, configuration);
-            }
+            Step::ReadHead(index) => Step::ReadConfiguration(index, total_size(answer)?),
+            // This was read above.
+            Step::ReadConfiguration(..) => return None,
             Step::AddEndpoints => Step::Choose,
             Step::Choose => match preparing.plan?.kind {
                 Kind::Keyboard(..) => Step::BootProtocol,
@@ -466,9 +526,18 @@ impl<H: Hardware, C> Usb<H, C> {
             Use::Stick(_) => Some(Doubt::Stick),
             // A hub is one even if its configuration is of no use.
             _ if names.is_hub() => Some(Doubt::Hub),
-            _ if configuration.doubt.is_some() => configuration.doubt,
-            _ if names.configurations > 1 => Some(Doubt::Unread),
-            _ => None,
+            _ if names.configurations > 1 && device.skips_rest => {
+                // What the driver has found out in an earlier attempt still counts.
+                let known = match device.doubt {
+                    Some(Doubt::Silent) => Some(Doubt::Failed),
+                    known => known,
+                };
+                configuration.doubt.max(known)
+            }
+            _ if names.configurations > MOST_CONFIGURATIONS => {
+                configuration.doubt.max(Some(Doubt::Many))
+            }
+            _ => configuration.doubt,
         };
         self.change(path, |device| device.doubt = doubt);
         let kind = match configuration.usage {

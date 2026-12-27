@@ -547,7 +547,7 @@ impl Device {
         match (setup.kind, setup.request) {
             (0x80, 6) if setup.value == 0x0100 => cut(&self.description),
             (0x80, 6) if setup.value == 0x0200 => {
-                self.is_read |= wanted >= self.configuration.len().min(1_024);
+                self.is_read |= wanted >= self.configuration.len().min(16_384);
                 Reply::Data(self.configuration[..self.configuration.len().min(wanted)].to_vec())
             }
             (0x00, 9) if setup.length == 0 && setup.index == 0 => {

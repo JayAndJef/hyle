@@ -2189,8 +2189,8 @@ impl Paper {
         let owners = entries.map(|(_, [low, high, ..])| {
             // The list of devices is the first Page of the driver, and the pieces follow each other.
             match (long(*low, *high) - self.devices) / 4_096 {
-                20..36 => Service::Devices,
-                36..52 if has_disks => Service::Disks,
+                24..40 => Service::Devices,
+                40..56 if has_disks => Service::Disks,
                 page => panic!("the Page {page} is not for data"),
             }
         });

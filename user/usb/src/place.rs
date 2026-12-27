@@ -4,7 +4,7 @@
 //! A place outlives its device: it is free again only when the controller has forgotten the
 //! device, because it can use the RAM until then.
 
-use crate::descriptors::{Bulk, Endpoint, HubFacts, MOST, Pair};
+use crate::descriptors::{Bulk, Endpoint, HubFacts, Pair};
 use crate::hardware::Service;
 use crate::path::Path;
 use crate::pipe::{Clearing, Flow, Halt, Pipe};
@@ -20,10 +20,10 @@ const CONTEXT_WORDS: usize = 32 * 64 / 4;
 const CONTROL_RING: (u16, u16) = (2_048, 15);
 /// The same for reports.
 const REPORT_RING: (u16, u16) = (2_304, 15);
-/// Where the answers to requests go.
+/// Where the answers to requests go, apart from configurations.
 const ANSWERS: u16 = 2_560;
 /// Where the reports go.
-const REPORTS: u16 = ANSWERS + MOST;
+const REPORTS: u16 = 3_584;
 /// The ring for what a stick sends, behind the 64 bytes of a report. It ends before a new Page.
 const RECEIVE_RING: (u16, u16) = (3_648, 13);
 /// The ring for what goes to a stick.
@@ -144,6 +144,9 @@ pub(crate) struct Place {
     pub(crate) data: Option<Service>,
     /// The endpoint whose halt the device is asked to end.
     pub(crate) resuming: Option<Side>,
+    /// Whether the last request has asked for a configuration. Its answer goes to RAM that all devices
+    /// share.
+    pub(crate) has_shared_answer: bool,
     /// Whether an endpoint cannot be used any more.
     pub(crate) is_broken: bool,
     /// Whether that is so because the controller did not stop an endpoint.
@@ -175,6 +178,7 @@ impl Place {
             pair: None,
             data: None,
             resuming: None,
+            has_shared_answer: false,
             is_broken: false,
             is_stuck: false,
             translator: None,
@@ -196,6 +200,7 @@ impl Place {
         self.pair = None;
         self.data = None;
         self.resuming = None;
+        self.has_shared_answer = false;
         self.is_broken = false;
         self.is_stuck = false;
         self.translator = translator;
@@ -222,6 +227,13 @@ impl Place {
         self.usage != Use::Free
             && self.data == Some(service)
             && (is_unknown || self.receive.uses_ram() || self.send.uses_ram())
+    }
+
+    /// Returns whether the controller can still write a configuration into the RAM for that, because
+    /// of this device.
+    pub(crate) fn uses_shared_answer(&self) -> bool {
+        let is_unknown = self.is_broken && self.slot != 0;
+        self.usage != Use::Free && self.has_shared_answer && (is_unknown || self.control.uses_ram())
     }
 
     /// Returns whether the device can take a request that no step has asked for.

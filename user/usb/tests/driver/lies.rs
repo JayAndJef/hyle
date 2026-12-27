@@ -78,20 +78,18 @@ fn strange_descriptions() {
         &[other, &[7, 5, 0x82, 3, 8, 0, 10], interface, out, endpoint],
         3
     ));
-    // Longer than the driver looks at, with the keyboard at the start and at the end.
+    // A long one, with the keyboard at the start and at the end. Behind 16,384 bytes, the driver does
+    // not look.
     let long = vec![200, 0x24]
         .into_iter()
         .chain([0; 198])
         .collect::<Vec<u8>>();
-    let filling = [&long[..]; 6];
-    assert!(works(
-        &[&[interface, endpoint][..], &filling[..]].concat(),
-        3
-    ));
-    assert!(!works(
-        &[&filling[..], &[interface, endpoint][..]].concat(),
-        3
-    ));
+    for (count, is_read) in [(6, true), (81, true), (82, false)] {
+        let filling = vec![&long[..]; count];
+        let keyboard = [interface, endpoint];
+        assert!(works(&[&keyboard[..], &filling[..]].concat(), 3));
+        assert_eq!(works(&[&filling[..], &keyboard[..]].concat(), 3), is_read);
+    }
     // Lengths that lie.
     assert!(!works(&[&[0, 0], interface, endpoint], 3));
     assert!(!works(&[&[1, 4], interface, endpoint], 3));
@@ -184,7 +182,7 @@ proptest! {
         steps in vec(
             (
                 // Mostly the places of real jobs.
-                (0..22_u64, prop_oneof![Just(3_584_u64), Just(2_048), Just(2_304)], 0..32_u64),
+                (0..26_u64, prop_oneof![Just(3_584_u64), Just(2_048), Just(2_304)], 0..32_u64),
                 prop_oneof![4 => Just(1_u8), 1 => Just(6), 1 => Just(13), 1 => Just(19), 1 => Just(24), 2 => any::<u8>()],
                 prop_oneof![4 => 0..20_u32, 1 => any::<u32>()],
                 prop_oneof![6 => Just(32_u32), 6 => Just(33), 3 => Just(34), 1 => 0..64_u32],

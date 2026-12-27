@@ -726,6 +726,9 @@ enum Guest {
     Printer,
     /// A keyboard with storage, or storage that the driver does not know.
     Storage(bool),
+    /// A keyboard or another device with so many configurations more. The last one has so many bytes.
+    /// The request with this number hangs or fails.
+    Phone(bool, usize, usize, Option<(usize, bool)>),
     /// A hub of USB 2 with a stick, which comes after so many milliseconds.
     Hub(u64),
     /// A hub of USB 3. Its other half comes after so many milliseconds, or never.
@@ -745,6 +748,15 @@ fn guest() -> impl Strategy<Value = Guest> {
         1 => Just(Guest::Keyboard),
         1 => Just(Guest::Printer),
         1 => any::<bool>().prop_map(Guest::Storage),
+        3 => (
+            any::<bool>(),
+            0..10_usize,
+            prop_oneof![4 => Just(25_usize), 2 => 27..16_385_usize, 1 => Just(16_385)],
+            prop::option::weighted(0.3, (5..20_usize, any::<bool>())),
+        )
+            .prop_map(|(is_keyboard, count, size, trick)| {
+                Guest::Phone(is_keyboard, count, size, trick)
+            }),
         2 => time.clone().prop_map(Guest::Hub),
         2 => prop::option::weighted(0.8, time).prop_map(Guest::FastHub),
         9 => Just(Guest::Nothing),
@@ -787,6 +799,26 @@ fn welcome(world: &mut World, hole: u8, model: u16, guest: Guest) {
         Guest::Printer => Device::printer(),
         Guest::Storage(true) => Device::keyboard_with_storage([8, 6, 0x50]),
         Guest::Storage(false) => Device::new_storage(),
+        Guest::Phone(is_keyboard, count, size, trick) => {
+            let mut last = Device::printer();
+            last.stretch(size);
+            let mut device = if is_keyboard {
+                Device::keyboard()
+            } else {
+                Device::printer()
+            };
+            for _ in 0..count {
+                device.add_configuration(&[&[9, 4, 0, 0, 0, 0xff, 0, 0, 0]]);
+            }
+            if let Some(more) = device.more.last_mut() {
+                *more = last.configuration;
+            }
+            if let Some((request, hangs)) = trick {
+                let trick = if hangs { Trick::Never } else { Trick::Stall };
+                device.tricks.insert(request, trick);
+            }
+            device
+        }
         Guest::Hub(time) => {
             let stick = stick(false);
             world.after(1_000 * time, move |world| {
@@ -833,7 +865,7 @@ fn riddles(world: &mut World) -> Vec<u8> {
         }
         let model = u16::from_le_bytes([device.description[10], device.description[11]]);
         if device.stick.is_none() {
-            return device.has_storage();
+            return device.can_have_storage();
         }
         let is_fast = device.speed.is_usb3();
         // A connection that fails has no event, so the driver need not know of the device.
