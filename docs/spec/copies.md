@@ -73,7 +73,7 @@ The caller makes a new program in its own pot with [`create_here`](#create_here)
 | Programs that the caller has created, and results that wait | They stay |
 | Names, `copies`, `inspect` | Those of the caller. What the new program was allowed is forgotten |
 | Files and streams at servers | They stay, because servers know the caller by its number |
-| Signals that wait | They stay, if the new one [handles](#signals) them. Otherwise the program ends by the lowest one |
+| Signals that wait | They stay, if the new one [handles](#signals) them. Otherwise the program ends by the lowest one. Those that wait at the new program are lost |
 | Connections to servers | Gone. The program connects again. Until then, it is no client of anybody |
 | Capabilities with its number, also those that it has lent to others | Taken back. A request that was under way already still counts for the program |
 | Its shares for others, its objects from [`make`](process-server.md#make), `listen`, and what it [watches](process-server.md#watch) | Gone |
@@ -109,7 +109,7 @@ A signal is a number from 1 to 64 that one program sends to another. The root pr
 
 So a program that only computes, or that hangs, can still be ended by every signal that it does not handle, and by 9.
 
-**Signals for a program that is New wait** until its `begin`. If it does not handle one of them then, it ends by the lowest one, and never runs. Only 9 ends it at once. So no signal for a group gets lost while a copy is being made.
+**Signals for a program that is New wait** until its `begin`. If it does not handle one of them then, it ends by the lowest one, and never runs. The `begin` succeeds all the same, and the end is found like any other. Only 9 ends it at once. So no signal for a group gets lost while a copy is being made.
 
 **The root program itself sends 17** to the creator when a program that it has created is Ended. **17 never ends a program,** whoever has sent it: if it is not handled, it is lost. That holds for `handle` and `become` too. The Notification of the creator is signalled in both cases. So a program that listens can wait for the end of its programs and for signals at the same time, and then ask with [`wait_now`](#wait_now).
 
