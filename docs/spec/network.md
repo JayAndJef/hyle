@@ -51,7 +51,7 @@ Both names lead to the same server, so a program connects to the one that it has
 
 **A connection counts until both sides have ended it,** for the program that has opened or accepted it. That includes those that wait for an `accept`, those that are not open yet, those that have ended before somebody has accepted them, and those that nobody uses any more, but whose [last bytes or end](#time-limits) are still on the way. After that, TCP keeps the memory of it for 10 more seconds, in case of late packets. This does not count, and the oldest such memory goes first if there is no room.
 
-**A half-open connection makes room at once.** If somebody wants to connect and a limit is reached, `net` forgets the oldest connection from outside that is only half open, if there is one that counts towards the same limit. Otherwise it refuses. So a stranger who only begins connections cannot keep others out. One who opens them all and then stays silent still can.
+**A half-open connection makes room at once.** If somebody wants to connect and a limit is reached, `net` forgets the oldest connection from outside that is only half open, if there is one that counts towards the same limit. Otherwise it refuses. So a stranger who begins a few connections and leaves them half open keeps nobody out. **One who begins very many still can:** four new ones push out an honest one whose answer is still on its way. With a way of 50 ms there and back, about 80 in each second are enough. One who opens them all and then stays silent can too. Both only harm programs that [listen](#listen).
 
 **All connections take turns:** each one that has something to send may send one packet, before the first one may send again. What a server cannot promise is in [Processor time](processor-time.md): a program that sends without end can use up the share of `net`, and the others then wait longer, usually less than 100 ms.
 
@@ -85,6 +85,7 @@ It comes from DHCP, for a limited time. After half of it, `net` asks the same DH
 ## Safety
 
 - **`net` believes nothing that comes from outside.** Every packet can have been made by somebody who means harm. A wrong one is dropped. If one makes `net` crash all the same, that is a mistake in Hyle. `init` then starts it again, but after 5 crashes within a minute, the network stays off.
+- **An answer to `ping` proves little.** Its number counts up, so somebody who can send packets to this computer can forge one.
 - **Nobody can guess the next connection.** The first number of each connection, also of those from outside, the own port, and the number and port of each question for a name come from [`random`](random.md), separately each time. Otherwise somebody who sees one connection could work out the next one, and send forged packets into it. Own ports lie from 49,152 to 65,535, and no two connections have the same one.
 - **It listens to DHCP only while it has asked something,** and drops every such packet whose sender is not the address of a single computer. Still, **everybody in the same network can answer DHCP,** and so become the router and the name server. That is so for nearly all systems. Only encryption helps.
 - **It answers a stranger only** to ARP, to `ping` at its own address, at a port at which somebody listens, and to say that it does not take a packet: at every other port except that of DHCP (68), and for unknown protocols. It answers nothing that was sent to all computers, apart from ARP.
@@ -253,7 +254,7 @@ None. `init` starts `net` with an empty [start page](start-page.md#settings-for-
 | `clock` | `net` sets its alarms again at the new one, for the full time. A `connect` that waits gets 30 new seconds, however long there was no clock. Without a clock, no time limit works, and nothing is sent again that got lost. `net` looks for a new one with the next message or signal |
 | `random` | `net` connects to the new one at the next request that needs it. Until then, `connect` and `look_up` fail, and connections from outside are refused. If there is no good source any more, `init` [ends the network](init.md#network-cards), with all connections |
 
-**At the start, `net` takes no card before `random` is there.** It tries to connect each time a driver offers one, which is once each second. Until then, `state` returns 0. `net` itself never waits, and serves everybody meanwhile.
+**At the start, `net` takes no card before `random` is there.** It tries to connect each time a driver offers one, which is once each second. Until then, `state` returns 0. `net` itself never waits for a server to appear, and serves everybody meanwhile. It does call `random` and waits for the answer. If `random` hangs there, `net` hangs too.
 
 ## Example
 
