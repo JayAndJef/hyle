@@ -80,6 +80,21 @@ extern "C" fn _start() -> ! {
     naked_asm!("call {start}", "ud2", start = sym start)
 }
 
+/// Rust's finished libraries name this function and the next one for the case that a panic goes
+/// through them. Here a panic ends the program at once, so nobody calls them.
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+extern "C" fn _Unwind_Resume() -> ! {
+    naked_asm!("ud2")
+}
+
+/// See above.
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+extern "C" fn rust_eh_personality() -> ! {
+    naked_asm!("ud2")
+}
+
 /// Answers a request of the library.
 ///
 /// # Safety

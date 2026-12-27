@@ -5,6 +5,10 @@
 //! Each request here is a function that tries, and returns a [`Step`]: done, or not yet. In the
 //! second case, [`call`] waits for the one Notification of the program, and tries again.
 //!
+//! **No signal may get lost between the two.** Before [`call`] waits, it looks for signals to
+//! handle, and that uses up what the Notification has got, also from a server. Then it tries again
+//! instead of waiting ([`Layer::was_signalled`]).
+//!
 //! # Handlers
 //! A handler for a signal can use the library itself, and can jump out of it with `longjmp`. So
 //! [`call`] runs it only at places where nobody uses the [`Layer`], and where nothing that must
@@ -164,6 +168,9 @@ pub struct Layer<C: 'static, M> {
     pub own_signals: SignalSet,
     /// Whether a signal can wait at the root program.
     pub must_look: bool,
+    /// Whether [`Machine::has_signal`] has used up a signal of the Notification since the last try
+    /// of a request. It can have been that of a server, for which the request wants to wait.
+    pub was_signalled: bool,
     /// What the root program thinks that this program handles.
     pub told: SignalSet,
     /// The stack for handlers.
@@ -220,6 +227,7 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
             signals,
             own_signals: SignalSet::EMPTY,
             must_look: true,
+            was_signalled: false,
             told,
             handler_stack: HandlerStack {
                 flags: NO_STACK,
@@ -366,6 +374,7 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
         }
         if self.machine.has_signal(self.notification, self.mark) {
             self.must_look = true;
+            self.was_signalled = true;
         }
         if !self.must_look {
             return None;
@@ -414,12 +423,17 @@ pub fn call<C: RootCalls, M: Machine>(
         run_handlers(layer);
         return answer;
     }
+    // As if the signal had come before the request, so it does not interrupt it.
+    if fetches_children(number) {
+        run_handlers(layer);
+    }
     let mut progress = Progress::default();
     let answer = loop {
         let step = {
-            layer
-                .borrow_mut()
-                .attempt(caller, number, arguments, &mut progress)
+            let mut layer = layer.borrow_mut();
+            // The try looks at everything, so older signals do not matter.
+            layer.was_signalled = false;
+            layer.attempt(caller, number, arguments, &mut progress)
         };
         let deadline = match step {
             Step::Done(answer) => break answer,
@@ -432,12 +446,21 @@ pub fn call<C: RootCalls, M: Machine>(
         }
         let (machine, notification) = {
             let mut layer = layer.borrow_mut();
+            if layer.was_signalled {
+                continue;
+            }
             layer.set_alarm(deadline);
             (layer.machine, layer.notification)
         };
         machine.wait(notification);
         // What has signalled is not known, so everything is looked at again.
         layer.borrow_mut().must_look = true;
+        if fetches_children(number) {
+            match run_handlers(layer) {
+                Ran::Interrupt => break interrupted(&progress),
+                Ran::None | Ran::Restart => {}
+            }
+        }
     };
     if looks(number) {
         run_handlers(layer);
@@ -474,28 +497,38 @@ const fn goes_on(number: u64) -> bool {
     )
 }
 
+/// Returns whether a request fetches the results of children.
+///
+/// For these, handlers run before the first try, and not at the end. **A handler that jumps away
+/// at the end would lose the result for good,** because nobody can ask for it again. `bash` does
+/// that in `wait`, and then waits for ever. Linux has the same gap, but there it is far smaller.
+const fn fetches_children(number: u64) -> bool {
+    matches!(number, request::WAIT4 | request::WAITID)
+}
+
 /// Returns whether handlers can run at the end of a request. The others are so short that
 /// looking would take longer than the request, or the library does not expect it there.
 const fn looks(number: u64) -> bool {
-    !matches!(
-        number,
-        request::GETPID
-            | request::GETTID
-            | request::GETUID
-            | request::GETEUID
-            | request::GETGID
-            | request::GETEGID
-            | request::UMASK
-            | request::MMAP
-            | request::MUNMAP
-            | request::MPROTECT
-            | request::MADVISE
-            | request::MREMAP
-            | request::BRK
-            | request::FUTEX
-            | request::SET_TID_ADDRESS
-            | request::HYLE_ZONE
-    )
+    !fetches_children(number)
+        && !matches!(
+            number,
+            request::GETPID
+                | request::GETTID
+                | request::GETUID
+                | request::GETEUID
+                | request::GETGID
+                | request::GETEGID
+                | request::UMASK
+                | request::MMAP
+                | request::MUNMAP
+                | request::MPROTECT
+                | request::MADVISE
+                | request::MREMAP
+                | request::BRK
+                | request::FUTEX
+                | request::SET_TID_ADDRESS
+                | request::HYLE_ZONE
+        )
 }
 
 /// Runs the handlers of all signals that have come and are not blocked. Ends the program if one
