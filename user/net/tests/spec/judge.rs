@@ -144,6 +144,12 @@ impl Track {
         1 + long(self.bytes.len()) + i64::from(self.has_ended)
     }
 
+    /// Returns the number that `net` expects next, as far as it has said so.
+    pub fn confirmed_number(&self) -> Option<u32> {
+        let ack = u32::try_from(self.ack).unwrap();
+        self.other_first.map(|first| first.wrapping_add(ack))
+    }
+
     /// Returns whether nothing is left of the connection: one side has broken it off, or both have
     /// ended it.
     fn is_over(&self) -> bool {
