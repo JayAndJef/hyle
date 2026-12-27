@@ -103,12 +103,16 @@ impl Kind {
             ]);
             // Something small goes wrong before the decision.
             if stick.cache == Cache::Works && random.one_in(3) {
+                let format = random.pick(&[0x71, 0x73]);
                 let trouble = random.pick(&[
                     Trouble::Fail(RESTARTED),
                     Trouble::Fail(OTHER_ATTENTION),
                     Trouble::Hang(Part::Status),
                     Trouble::Slow(Part::Status, 2_500),
                     Trouble::Slow(Part::Status, 3_500),
+                    Trouble::RefuseCommand,
+                    Trouble::Line(Part::Status),
+                    Trouble::Deferred(format, (3, 0x0c)),
                 ]);
                 stick.fail(SYNCHRONIZE, 0, 1, trouble);
             }
@@ -285,6 +289,7 @@ fn fail_somewhere(home: &Handle, random: &mut Random) {
         SYNCHRONIZE,
         SYNCHRONIZE,
         READ_TABLE,
+        REQUEST_SENSE,
     ]);
     let part = random.pick(&[Part::Command, Part::Data, Part::Status]);
     let sense = random.pick(&[
@@ -544,7 +549,7 @@ async fn main_part(
 fn everything_together() {
     let number = |name: &str| std::env::var(name).ok().and_then(|text| text.parse().ok());
     let first: u64 = number("STICK_DISK_FIRST").unwrap_or(0);
-    let count: u64 = number("STICK_DISK_SEEDS").unwrap_or(400);
+    let count: u64 = number("STICK_DISK_SEEDS").unwrap_or(1_000);
     let threads: Vec<_> = (0..4)
         .map(|part| {
             std::thread::spawn(move || {

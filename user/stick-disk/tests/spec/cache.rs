@@ -73,15 +73,89 @@ fn it_always_asks_first() {
     }
 }
 
-/// "Says that it does not know it, or refuses it in a way that needs a reset."
+/// "Says that it does not know it: never gets it again. Refuses it in a way that needs a reset,
+/// without saying why: recovers, reads the table again, and tries once more."
 #[test]
 fn a_stick_that_does_not_know_the_command() {
-    for (cache, resets) in [(Cache::Unknown, 0), (Cache::Refuses, 1)] {
+    for (cache, attempts, resets) in [(Cache::Unknown, 1, 0), (Cache::Refuses, 2, 2)] {
         for look in [0, 19_800] {
             let (over, stick) = start(look, |stick| stick.cache = cache);
-            assert_eq!(syncs(&over, &stick), (1, 0), "{cache:?}");
+            assert_eq!(syncs(&over, &stick), (attempts, 0), "{cache:?}");
             assert_eq!(stick.borrow().resets.len(), resets, "{cache:?}");
             over.world.assert_line(NEVER_STORED);
+        }
+    }
+}
+
+/// One attempt that is refused shows nothing.
+#[test]
+fn a_stick_that_refuses_the_command_once() {
+    let (over, stick) = start(0, |stick| {
+        stick.fail(SYNCHRONIZE, 0, 1, Trouble::RefuseCommand);
+    });
+    assert_eq!(syncs(&over, &stick), (2, 3));
+    assert_eq!(over.world.count_lines(NEVER_STORED), 0);
+}
+
+/// What can happen to the question for the reason.
+const NO_REASONS: [Trouble; 9] = [
+    Trouble::RefuseCommand,
+    Trouble::Line(Part::Command),
+    Trouble::Line(Part::Data),
+    Trouble::Line(Part::Status),
+    Trouble::Lost(Part::Status),
+    Trouble::Hang(Part::Command),
+    Trouble::Hang(Part::Status),
+    Trouble::WrongNumber,
+    Trouble::Fail((4, 0x44)),
+];
+
+/// "Reports a failure, and then does not say what it was: this shows nothing about the command."
+#[test]
+fn a_question_for_the_reason_that_fails() {
+    for trouble in NO_REASONS {
+        // The stick has a cache, and says something wrong once.
+        let (over, stick) = start(0, |stick| {
+            stick.fail(SYNCHRONIZE, 0, 1, Trouble::Fail(UNKNOWN_COMMAND));
+            stick.fail(REQUEST_SENSE, 0, 1, trouble);
+        });
+        assert_eq!(syncs(&over, &stick), (2, 3), "{trouble:?}");
+        assert_eq!(over.world.count_lines(NEVER_STORED), 0, "{trouble:?}");
+
+        // It really does not know the command, and says so at the second attempt.
+        let (over, stick) = start(0, |stick| {
+            stick.cache = Cache::Unknown;
+            stick.fail(REQUEST_SENSE, 0, 1, trouble);
+        });
+        assert_eq!(syncs(&over, &stick), (2, 0), "{trouble:?}");
+        over.world.assert_line(NEVER_STORED);
+
+        // "If the same comes again, the stick counts as unknown."
+        let (over, stick) = start(0, |stick| {
+            stick.cache = Cache::Unknown;
+            stick.fail(REQUEST_SENSE, 0, 1_000, trouble);
+        });
+        assert_unused(&over, &format!("{trouble:?}"));
+        assert_eq!(over.world.count_lines(NEVER_STORED), 0, "{trouble:?}");
+        assert_eq!(stick.borrow().count(SYNCHRONIZE), 2, "{trouble:?}");
+    }
+}
+
+/// An answer to the question that is too short, or that says nothing, is no reason either.
+#[test]
+fn a_reason_that_says_nothing() {
+    for trouble in [Trouble::Less(18), Trouble::Less(17), Trouble::Less(16)] {
+        for times in [1, 1_000] {
+            let (over, stick) = start(0, |stick| {
+                stick.fail(SYNCHRONIZE, 0, times, Trouble::Fail(UNKNOWN_COMMAND));
+                stick.fail(REQUEST_SENSE, 0, times, trouble);
+            });
+            assert_eq!(over.world.count_lines(NEVER_STORED), 0, "{trouble:?}");
+            let count = stick.borrow().count(SYNCHRONIZE);
+            println!(
+                "{trouble:?} {times} times: {:?}, {count} attempts",
+                over.end
+            );
         }
     }
 }
@@ -147,24 +221,81 @@ fn a_protected_stick_knows_the_command() {
     assert_eq!(stick.borrow().count(WRITE), 0);
 }
 
+/// Every reason for a second attempt. Each one is what a stick says or does at SYNCHRONIZE CACHE,
+/// and perhaps at the question that comes after it.
+type Reason = (&'static str, Trouble, Option<Trouble>);
+
+const REASONS: [Reason; 7] = [
+    ("refused", Trouble::RefuseCommand, None),
+    ("silent", Trouble::Hang(Part::Status), None),
+    ("started again", Trouble::Fail(RESTARTED), None),
+    ("something else", Trouble::Fail(OTHER_ATTENTION), None),
+    ("earlier", Trouble::Deferred(0x71, (3, 0x0c)), None),
+    ("damaged", Trouble::Line(Part::Status), None),
+    (
+        "no reason",
+        Trouble::Fail((3, 0x0c)),
+        Some(Trouble::RefuseCommand),
+    ),
+];
+
+/// Starts with a stick that has a cache, and at which these things happen one after the other.
+fn start_with(reasons: &[Reason]) -> (Over, Handle) {
+    start(0, |stick| {
+        // Two of the reasons can show that it does not know the command. Then it must not have one.
+        let shows = |name: &str| reasons.iter().filter(|reason| reason.0 == name).count() > 1;
+        if shows("refused") || shows("silent") {
+            stick.cache = Cache::Unknown;
+        }
+        let mut questions = 0;
+        for (number, (_, trouble, question)) in reasons.iter().enumerate() {
+            stick.fail(SYNCHRONIZE, number, 1, *trouble);
+            if let Some(question) = question {
+                stick.fail(REQUEST_SENSE, questions, 1, *question);
+            }
+            let asks = matches!(trouble, Trouble::Fail(_) | Trouble::Deferred(..));
+            questions += usize::from(asks);
+        }
+    })
+}
+
 /// "Each of these reasons has a second attempt of its own."
 #[test]
 fn every_reason_has_its_own_second_attempt() {
-    let troubles = [
-        Trouble::Fail(RESTARTED),
-        Trouble::Line(Part::Status),
-        Trouble::Deferred(0x71, (3, 0x0c)),
-    ];
-    let (over, stick) = start(0, |stick| {
-        for (number, trouble) in troubles.into_iter().enumerate() {
-            stick.fail(SYNCHRONIZE, number, 1, trouble);
+    let check = |reasons: &[Reason]| {
+        let (over, stick) = start_with(reasons);
+        let expected = (reasons.len() + 1, 3);
+        assert_eq!(syncs(&over, &stick), expected, "{reasons:?}");
+        assert_eq!(over.world.count_lines(NEVER_STORED), 0, "{reasons:?}");
+    };
+    check(&REASONS);
+    for first in REASONS {
+        check(&[first]);
+        for second in REASONS.into_iter().filter(|second| second.0 != first.0) {
+            check(&[first, second]);
         }
-    });
-    assert_eq!(syncs(&over, &stick), (4, 3));
-    assert_eq!(over.world.count_lines(NEVER_STORED), 0);
-    for trouble in troubles {
-        let (over, stick) = start(0, |stick| stick.fail(SYNCHRONIZE, 0, 1, trouble));
-        assert_eq!(syncs(&over, &stick), (2, 3), "{trouble:?}");
+    }
+}
+
+/// "If the same comes again", there is no third attempt, also not if something else has happened in
+/// between.
+#[test]
+fn the_same_reason_twice_is_enough() {
+    for reason in REASONS {
+        for other in [None, REASONS.into_iter().find(|other| other.0 != reason.0)] {
+            let mut reasons = Vec::from([reason]);
+            reasons.extend(other);
+            reasons.push(reason);
+            let (over, stick) = start_with(&reasons);
+            let attempts = stick.borrow().count(SYNCHRONIZE);
+            assert_eq!(attempts, reasons.len(), "{reasons:?}");
+            if matches!(reason.0, "refused" | "silent") {
+                over.world.assert_line(NEVER_STORED);
+            } else {
+                assert_unused(&over, reason.0);
+                assert_eq!(over.world.count_lines(NEVER_STORED), 0, "{reasons:?}");
+            }
+        }
     }
 }
 

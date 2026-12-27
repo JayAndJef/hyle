@@ -41,9 +41,11 @@ struct State {
     blocks: BTreeMap<u64, Vec<Write>>,
     /// Counts everything that happens to blocks.
     steps: u64,
-    /// Whether a write has succeeded that no `flush` has covered.
+    /// Whether a write has succeeded that nothing has covered.
     uncovered: bool,
-    /// Whether the stick may have lost such a write.
+    /// Whether the stick does not know SYNCHRONIZE CACHE. Then nothing ever covers a write.
+    has_no_cache_command: bool,
+    /// Whether the stick may have lost such a write, or has said that it has lost something.
     is_lost: bool,
     /// Whether a write has failed since the last `flush`, as the stick or the client knows.
     has_failed: bool,
@@ -275,7 +277,9 @@ impl Judge {
                 }
             }
         }
-        state.uncovered = false;
+        // "With a stick that does not know this command, that holds for every write since the last
+        // such failure."
+        state.uncovered &= state.has_no_cache_command && !(state.is_lost && !is_ok);
         state.is_lost = false;
         state.is_unsure = false;
         state.has_failed = false;
@@ -301,6 +305,19 @@ impl Judge {
     pub fn may_lose_cache(&self) {
         let mut state = self.0.borrow_mut();
         state.is_lost |= state.uncovered;
+    }
+
+    /// The server has heard an error about an earlier command. "The `flush` fails in any case,
+    /// because the stick itself says that it has lost something."
+    pub fn has_lost_something(&self) {
+        let mut state = self.0.borrow_mut();
+        // Before the decision, there is nothing to lose, and nobody to tell.
+        state.is_lost |= state.offered.is_some();
+    }
+
+    /// The stick does not know SYNCHRONIZE CACHE.
+    pub fn never_covers(&self) {
+        self.0.borrow_mut().has_no_cache_command = true;
     }
 
     /// Whether a block can hold what this write has put there.
