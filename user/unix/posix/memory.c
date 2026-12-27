@@ -104,6 +104,8 @@ static void files_in_memory(void) {
     // A part of the file, for reading only. The descriptor is not needed any more.
     char *b = mmap(NULL, 100, PROT_READ, MAP_PRIVATE, fd, (off_t)page);
     NEED(b != MAP_FAILED);
+    // Nothing changes, so this works although the layer has written there.
+    CHECK(mprotect(b, page, PROT_READ) == 0);
     char *c = mmap(NULL, LENGTH, PROT_READ, MAP_SHARED, fd, 0);
     NEED(c != MAP_FAILED);
     CHECK_IS(close(fd), 0);

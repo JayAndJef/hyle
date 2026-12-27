@@ -57,7 +57,7 @@ pub mod file {
         NO_LINK = 0o400_000; CLOSE_AT_EXEC = 0o2_000_000; PATH = 0o10_000_000;
         LARGE = 0o100_000;
         AT_FOLDER = 0xffff_ffff_ffff_ff9c; AT_NO_LINK = 0x100; AT_REMOVE_FOLDER = 0x200;
-        AT_FOLLOW = 0x400; AT_EMPTY = 0x1000;
+        AT_FOLLOW = 0x400; AT_EMPTY = 0x1000; AT_NO_MOUNT = 0x800; AT_REAL_USER = 0x200;
         F_DUPFD = 0; F_GETFD = 1; F_SETFD = 2; F_GETFL = 3; F_SETFL = 4; F_GETLK = 5;
         F_SETLK = 6; F_SETLKW = 7; F_SETOWN = 8; F_GETOWN = 9; F_SETOWN_EX = 15;
         F_GETOWN_EX = 16; F_DUPFD_CLOEXEC = 1030;

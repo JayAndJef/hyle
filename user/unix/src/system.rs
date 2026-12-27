@@ -206,6 +206,10 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
                 Ok(u64::from(USER))
             }
             request::GETRESUID | request::GETRESGID => Self::users(caller, [a, b, c]),
+            // −1 does not mean "as it is" here.
+            request::SETUID | request::SETGID if a & 0xffff_ffff == 0xffff_ffff => {
+                Err(Errno::EPERM)
+            }
             request::SETUID | request::SETGID => keep_user(&[a]),
             request::SETREUID | request::SETREGID => keep_user(&[a, b]),
             request::SETRESUID | request::SETRESGID => keep_user(&[a, b, c]),

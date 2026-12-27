@@ -6,7 +6,7 @@ use protocol::files::TOO_FAR;
 use protocol::pipes::{self, NO_READER};
 use protocol::programs::Signal;
 use protocol::start_page::Use;
-use protocol::streams::Direction;
+use protocol::streams::{Direction, MAX_STREAMS};
 use protocol::terminal::{INPUT, OUTPUT};
 use protocol::{Error, Failure, Name};
 use runtime::files::Files;
@@ -21,7 +21,7 @@ use crate::layer::{Layer, Machine, Progress, Step};
 use crate::numbers::{event, file, request};
 use crate::signals;
 use crate::table::{Description, MAX_DESCRIPTORS, Object, Open};
-use crate::time::Timespec;
+use crate::time::{MILLION, Timespec};
 
 /// How often the layer asks again if the file server cannot remember one more request, because
 /// too many others wait for a stick.
@@ -180,6 +180,22 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
         Err(Error::NotYet.into())
     }
 
+    /// Makes sure that the server of an open stream signals when it is ready.
+    ///
+    /// # Errors
+    /// `EIO` if that server has ended. A stream of the next one can have the same number.
+    fn prepare_to_wait(&mut self, service: Name) -> Result<(), Errno> {
+        if self.note_end(service) {
+            return Err(Errno::EIO);
+        }
+        self.listen_to(service)
+    }
+
+    /// Returns how long to wait for a file server that is too busy. It signals nobody.
+    fn wait_for_files(&mut self) -> Result<Step, Errno> {
+        Ok(Step::Wait(Some(self.now()?.saturating_add(MILLION))))
+    }
+
     /// Reads once from a stream. `None` means that there is nothing at the moment.
     fn read_stream(&mut self, open: Open, at: At, to: &mut [u8]) -> Result<Option<usize>, Errno> {
         let open = self.side(open, false);
@@ -188,7 +204,7 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
             if at != At::Position {
                 return Err(Errno::ESPIPE);
             }
-            self.listen_to(open.service)?;
+            self.prepare_to_wait(open.service)?;
             if self.is_terminal_service(open.service) {
                 self.check_front(open.service)?;
             }
@@ -219,7 +235,7 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
             if at != At::Position {
                 return Err(Errno::ESPIPE);
             }
-            self.listen_to(open.service)?;
+            self.prepare_to_wait(open.service)?;
         }
         let write = |layer: &Self| {
             layer.try_stream(open, |stream| match at {
@@ -310,6 +326,7 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
             }
         };
         let is_file = open.service == files::service()?;
+        let is_terminal = self.is_terminal_service(open.service);
         if parts.is_empty() {
             return Ok(Step::Done(Ok(0)));
         }
@@ -320,10 +337,11 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
             };
             let bytes = caller.bytes(part.start, part.size);
             match self.read_stream(open, place, bytes)? {
+                None if is_file && progress.count == 0 => return self.wait_for_files(),
                 None if usage.has(Use::NEVER_WAIT) && progress.count == 0 => {
                     return Err(Errno::EAGAIN);
                 }
-                None if self.is_terminal_service(open.service) => {
+                None if is_terminal && !usage.has(Use::NEVER_WAIT) => {
                     return self.wait_for_keys(open.service, parts, progress);
                 }
                 None if progress.count > 0 => break,
@@ -335,8 +353,12 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
                     progress.has_begun = false;
                 }
             }
-            if self.is_terminal_service(open.service) {
-                return self.wait_for_keys(open.service, parts, progress);
+            if is_terminal {
+                match self.wait_for_keys(open.service, parts, progress)? {
+                    // The terminal signals only after it has said that it has no more keys.
+                    Step::Wait(_) => continue,
+                    done => return Ok(done),
+                }
             }
             // A pipe gives what it has. A file gives all that was asked for.
             if !is_file {
@@ -445,6 +467,7 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
                 At::Byte(first) => At::Byte(first.saturating_add(progress.count)),
             };
             match self.write_stream(open, place, bytes)? {
+                None if open.service == files::service()? => return self.wait_for_files(),
                 None if !usage.has(Use::NEVER_WAIT) => return Ok(Step::Wait(None)),
                 None if progress.count > 0 => break,
                 None => return Err(Errno::EAGAIN),
@@ -559,9 +582,15 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
         // Both numbers must be free before the pipe is made.
         let first = self.table.free_number(0)?;
         self.table.free_number(first.saturating_add(1))?;
-        let service = Name::new("pipes").ok_or(Errno::EIO)?;
+        let service = Name::new(pipes::SERVICE).ok_or(Errno::EIO)?;
+        self.note_end(service);
         let made = self.link(service)?.ask(&pipes::Request::Make);
-        let made = made.map_err(|failure| About::Pipe.errno(failure))?;
+        let made = made.map_err(|failure| match About::Pipe.errno(failure) {
+            // The server has the same error for a program with too many streams and for too many
+            // pipes of all programs.
+            Errno::EMFILE if self.streams_at(service) <= MAX_STREAMS - 2 => Errno::ENFILE,
+            errno => errno,
+        })?;
         let pipes::Answer::Make {
             reading: read,
             writing: write,
@@ -583,6 +612,15 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
         let numbers = [open(read, Use::READ)?, open(write, Use::WRITE)?];
         caller.write(to, numbers.map(|number| u32::try_from(number).unwrap_or(0)));
         Ok(0)
+    }
+
+    /// Returns how many streams of a server this program has open.
+    fn streams_at(&self, service: Name) -> usize {
+        let open = self.table.streams().filter(|open| open.service == service);
+        let mut numbers: Vec<u64> = open.map(|open| open.number).collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        numbers.len()
     }
 
     /// Looks at one descriptor for `poll` and `select`. Returns what is there.
@@ -609,7 +647,7 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
         let Some(direction) = direction(reads, writes && !prints) else {
             return found;
         };
-        if self.listen_to(open.service).is_err() {
+        if self.prepare_to_wait(open.service).is_err() {
             return event::ERROR;
         }
         let Ok((ready, is_gone)) = self.try_stream(open, |stream| stream.ready(direction)) else {

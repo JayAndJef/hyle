@@ -142,8 +142,9 @@ pub struct Layer<C: 'static, M> {
     pub notification: SlotName,
     /// The same Notification, for looking without waiting.
     pub mark: SlotName,
-    /// The servers that signal the Notification when a stream is ready.
-    pub listening: Vec<Name>,
+    /// The servers that signal the Notification when a stream is ready. The next server with the
+    /// same name does not know it yet.
+    pub listening: Vec<(Name, ProgramNumber)>,
     /// The number of the program.
     pub program: ProgramNumber,
     /// The number of its creator.
@@ -168,8 +169,9 @@ pub struct Layer<C: 'static, M> {
     pub own_signals: SignalSet,
     /// Whether a signal can wait at the root program.
     pub must_look: bool,
-    /// Whether [`Machine::has_signal`] has used up a signal of the Notification since the last try
-    /// of a request. It can have been that of a server, for which the request wants to wait.
+    /// Whether something has happened since the last try of a request for which nobody signals the
+    /// Notification again: [`Machine::has_signal`] has used up a signal, which can have been that
+    /// of a server, or the alarm has come.
     pub was_signalled: bool,
     /// What the root program thinks that this program handles.
     pub told: SignalSet,
@@ -322,13 +324,28 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
     /// # Errors
     /// Those of the server.
     pub fn listen_to(&mut self, service: Name) -> Result<(), Errno> {
-        if self.listening.contains(&service) {
+        let link = self.link(service)?;
+        let is_known = |server| self.listening.contains(&(service, server));
+        if link.server().is_some_and(is_known) {
             return Ok(());
         }
-        let listen = self.link(service)?.listen_to_streams(self.notification);
+        let listen = link.listen_to_streams(self.notification);
         listen.map_err(|failure| About::Other.errno(failure))?;
-        self.listening.push(service);
+        let server = link.server().ok_or(Errno::EIO)?;
+        self.listening.retain(|(one, _)| *one != service);
+        self.listening.push((service, server));
         Ok(())
+    }
+
+    /// Looks whether a server has ended. If so, everything that was open there is lost, and the
+    /// next request goes to the next server with this name.
+    pub(crate) fn note_end(&mut self, service: Name) -> bool {
+        let has_ended = self.links.get(service).is_ok_and(Link::has_ended);
+        if has_ended {
+            self.links.reset(service);
+            self.table.lose(service);
+        }
+        has_ended
     }
 
     /// Tells the root program which signals must not end this program, if that has changed.
@@ -360,6 +377,8 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
             && let Some(alarm) = Signal::new(signals::ALARM)
         {
             self.own_signals = self.own_signals.with(alarm);
+            // A request can wait for this signal although it is blocked.
+            self.was_signalled = true;
         }
     }
 
@@ -449,7 +468,11 @@ pub fn call<C: RootCalls, M: Machine>(
             if layer.was_signalled {
                 continue;
             }
-            layer.set_alarm(deadline);
+            if !layer.set_alarm(deadline) {
+                // Without the clock, nobody would wake this program up.
+                layer.machine.pass_time();
+                continue;
+            }
             (layer.machine, layer.notification)
         };
         machine.wait(notification);

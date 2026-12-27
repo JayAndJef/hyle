@@ -23,6 +23,8 @@ pub enum Kind {
     Read,
     /// Reading and writing.
     Write,
+    /// Only reading was asked for, but the layer had to fill it, so writing is possible too.
+    Filled,
     /// Reading and executing.
     Execute,
 }

@@ -8,7 +8,7 @@
 use protocol::clock::{Answer as ClockAnswer, Request};
 use protocol::programs::ClockRate;
 use protocol::start_page::Alarm;
-use protocol::{Failure, Name};
+use protocol::{Failure, Name, ProgramNumber};
 use runtime::root::RootCalls;
 
 use crate::caller::Caller;
@@ -20,7 +20,7 @@ use crate::numbers::request;
 pub const BILLION: u64 = 1_000_000_000;
 
 /// How many billionths a thousandth has.
-const MILLION: u64 = 1_000_000;
+pub const MILLION: u64 = 1_000_000;
 
 /// `CLOCK_REALTIME`.
 const REAL: u64 = 0;
@@ -47,7 +47,7 @@ pub struct Clock {
     /// After which time it comes again, or 0.
     interval: u64,
     /// Whether the server knows the Notification.
-    listens: bool,
+    listens: Option<ProgramNumber>,
     /// For which time the server has been asked.
     asked_for: Option<u64>,
 }
@@ -106,7 +106,7 @@ impl Clock {
             inherited,
             due: None,
             interval,
-            listens: false,
+            listens: None,
             asked_for: None,
         }
     }
@@ -116,7 +116,7 @@ impl Clock {
         self.inherited = None;
         self.due = None;
         self.interval = 0;
-        self.listens = false;
+        self.listens = None;
         self.asked_for = None;
     }
 }
@@ -299,28 +299,40 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
     }
 
     /// Asks the clock for a signal at the alarm or at `deadline`, whichever comes first.
-    pub fn set_alarm(&mut self, deadline: Option<u64>) {
+    /// Returns whether it will come, or none is needed.
+    pub fn set_alarm(&mut self, deadline: Option<u64>) -> bool {
         let due = self.due();
         let Some(next) = [due, deadline].into_iter().flatten().min() else {
-            return;
+            return true;
         };
-        let Ok(now) = self.now() else {
-            return;
-        };
-        if self.clock.asked_for == Some(next) && next > now {
-            return;
-        }
-        if !self.clock.listens {
+        self.ask_for_alarm(next).is_ok()
+    }
+
+    /// Asks the clock for a signal at this time, unless it knows that already.
+    fn ask_for_alarm(&mut self, next: u64) -> Result<(), Errno> {
+        let service = service()?;
+        self.note_end(service);
+        let now = self.now()?;
+        if self.clock.listens.is_none() || self.clock.listens != self.link(service)?.server() {
+            // This server does not know the program yet.
+            self.clock.asked_for = None;
             let notification = self.notification;
-            self.clock.listens = self.ask_clock(&Request::Listen { notification }).is_ok();
+            self.ask_clock(&Request::Listen { notification })?;
+            self.clock.listens = self.link(service)?.server();
+        }
+        if self.clock.asked_for == Some(next) && next > now {
+            return Ok(());
         }
         // It never comes too early, so it is rounded up. The longest pause of the server is 49
         // days. The layer then wakes up for nothing, and asks again.
         let pause = next.saturating_sub(now).div_ceil(MILLION).max(1);
-        let milliseconds = u32::try_from(pause).unwrap_or(u32::MAX);
-        if self.ask_clock(&Request::Alarm { milliseconds }).is_ok() {
-            self.clock.asked_for = Some(next);
-        }
+        let milliseconds = u32::try_from(pause);
+        self.clock.asked_for = None;
+        self.ask_clock(&Request::Alarm {
+            milliseconds: milliseconds.unwrap_or(u32::MAX),
+        })?;
+        self.clock.asked_for = milliseconds.is_ok().then_some(next);
+        Ok(())
     }
 
     /// Returns the alarm as `getitimer` has it: the interval and what is left, in seconds and

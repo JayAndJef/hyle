@@ -74,7 +74,7 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
         let access = match kind {
             Kind::Kept => return Ok(()),
             Kind::Read => Access::Read,
-            Kind::Write => Access::ReadWrite,
+            Kind::Write | Kind::Filled => Access::ReadWrite,
             Kind::Execute => Access::ReadExecute,
         };
         let map = |range| Request::Map {
@@ -184,7 +184,7 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
         let end = start.saturating_add(whole);
         // To fill it, the layer must be able to write, and nobody can take that away later.
         let kind = if open.is_some() && kind == Kind::Read {
-            Kind::Write
+            Kind::Filled
         } else {
             kind
         };
@@ -217,12 +217,16 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
             return Err(Errno::ENOMEM);
         }
         let parts = self.ranges.inside(start, end);
-        let is_possible = |part: &Range| part.kind == new || part.kind == Kind::Kept;
+        let is_possible = |part: &Range| match part.kind {
+            Kind::Kept => true,
+            Kind::Filled => matches!(new, Kind::Read | Kind::Write),
+            kind => kind == new,
+        };
         if !parts.iter().all(is_possible) || new == Kind::Execute {
             return Err(Errno::ENOTSUP);
         }
         for Range { start, end, kind } in parts {
-            if kind != new {
+            if kind == Kind::Kept && new != Kind::Kept {
                 self.get_pages(start, end, new)?;
                 self.ranges.set(Range {
                     start,

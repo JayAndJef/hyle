@@ -1,7 +1,7 @@
 //! Paths, before a server sees them.
 //!
-//! The file server knows nothing of `/dev`, so the layer looks for it first. It only works with
-//! the text: a link that leads to `/dev` from somewhere else is not found.
+//! The file server knows nothing of `/dev`, so the layer looks for it first. This part only works
+//! with the text. [`needs_links`] says when that is not enough.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -70,26 +70,42 @@ fn parts(path: &str) -> Vec<&str> {
     parts
 }
 
-/// Finds out where a path leads. `folder` is where it begins, from the top. `None` means the
-/// current folder, which is never in `/dev`, and which the file server knows.
+/// Returns whether the text of a path alone cannot say if it leads to `/dev`: what is before `..`
+/// can be a link.
+#[must_use]
+pub fn needs_links(folder: Option<&str>, path: &str) -> bool {
+    let has = |name| {
+        let names = folder.unwrap_or_default().split('/').chain(path.split('/'));
+        names.into_iter().any(|one| one == name)
+    };
+    has("..") && has("dev")
+}
+
+/// Checks the text of a path from a program.
 ///
 /// # Errors
 /// - `ENOENT` for an empty path, or one that is not UTF-8, because no such name exists.
 /// - `ENAMETOOLONG` if it or one of its names is too long.
-/// - `ENOTDIR` if it leads through a file of the layer.
-/// - `ENOSYS` for what the library would use as shared memory, or as the end of another terminal.
-pub fn find(folder: Option<&str>, path: &[u8]) -> Result<Target, Errno> {
+pub fn check(path: &[u8]) -> Result<&str, Errno> {
     if path.is_empty() {
         return Err(Errno::ENOENT);
     }
-    if path.len() > MAX_PATH
-        || path
-            .split(|byte| *byte == b'/')
-            .any(|name| name.len() > MAX_NAME)
-    {
+    let mut names = path.split(|byte| *byte == b'/');
+    if path.len() > MAX_PATH || names.any(|name| name.len() > MAX_NAME) {
         return Err(Errno::ENAMETOOLONG);
     }
-    let path = str::from_utf8(path).map_err(|_| Errno::ENOENT)?;
+    str::from_utf8(path).map_err(|_| Errno::ENOENT)
+}
+
+/// Finds out where a path leads. `folder` is where it begins, from the top. `None` means the
+/// current folder, which is never in `/dev`, and which the file server knows.
+///
+/// # Errors
+/// - Those of [`check`].
+/// - `ENOTDIR` if it leads through a file of the layer.
+/// - `ENOSYS` for what the library would use as shared memory, or as the end of another terminal.
+pub fn find(folder: Option<&str>, path: &[u8]) -> Result<Target, Errno> {
+    let path = check(path)?;
     let whole = match folder {
         Some(folder) => join(folder, path),
         None => String::from(path),
