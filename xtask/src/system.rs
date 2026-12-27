@@ -37,7 +37,7 @@ const REACTION: Duration = Duration::from_secs(1);
 const PAUSE: Duration = Duration::from_millis(40);
 
 /// What the shell prints in `/home` when it waits for a line, without the space at its end.
-const PROMPT: &str = "/home$";
+pub const PROMPT: &str = "/home$";
 
 /// Somebody at the keyboard, who looks at the screen.
 pub struct Person {
@@ -85,7 +85,10 @@ impl Person {
     }
 
     /// Takes the keyboard and the screen of a computer that is on. QEMU listens at `socket`.
-    fn sit_down(machine: Machine, iommu: Iommu, disks: &[Disk], socket: &Path) -> Result<Self> {
+    ///
+    /// # Errors
+    /// Fails if QEMU does not answer.
+    pub fn sit_down(machine: Machine, iommu: Iommu, disks: &[Disk], socket: &Path) -> Result<Self> {
         let has = |fits: fn(Kind) -> bool| disks.iter().any(|disk| fits(disk.kind));
         Ok(Self {
             machine,
@@ -108,10 +111,25 @@ impl Person {
     /// # Errors
     /// Fails if QEMU takes no picture, or if it shows something other than text.
     pub fn look(&mut self) -> Result<Vec<String>> {
+        let picture = self.glance()?;
+        self.read(&picture)
+    }
+
+    /// Takes a picture of the screen. That is much quicker than reading it.
+    ///
+    /// # Errors
+    /// Fails if QEMU takes no picture.
+    pub fn glance(&mut self) -> Result<Vec<u8>> {
         self.control.take_picture(&self.picture)?;
-        let picture = fs::read(&self.picture)
-            .map_err(|e| format!("cannot read {}: {e}", self.picture.display()))?;
-        let mut rows = self.font.read_picture(&picture)?;
+        fs::read(&self.picture).map_err(|e| format!("cannot read {}: {e}", self.picture.display()))
+    }
+
+    /// Returns the rows in such a picture, without the empty ones at the end.
+    ///
+    /// # Errors
+    /// Fails if it shows something other than text.
+    pub fn read(&self, picture: &[u8]) -> Result<Vec<String>> {
+        let mut rows = self.font.read_picture(picture)?;
         while rows.last().is_some_and(String::is_empty) {
             rows.pop();
         }

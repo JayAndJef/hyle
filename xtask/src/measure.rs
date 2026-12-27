@@ -1,19 +1,21 @@
-//! Measures how long system calls take, and which programs use the processor.
+//! Measures how long system calls take, which programs use the processor, and how long somebody at
+//! the screen waits.
 //!
 //! No gate runs this. Nothing here is too slow: the numbers are for people, who compare them
-//! before and after a change. Both need hardware virtualisation, because without it QEMU
+//! before and after a change. All of them need hardware virtualisation, because without it QEMU
 //! translates every instruction, and the times would be those of QEMU.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::Result;
 use crate::disk;
-use crate::qemu::{self, Build, Image, Iommu, Slot};
+use crate::far_end::FarEnd;
+use crate::qemu::{self, Build, Cable, Image, Iommu, Machine, Slot};
 use crate::run::work_dir;
 use crate::samples::{self, Marks, Owner, Sample};
-use crate::system::{Person, is_waiting, virtio};
+use crate::system::{PROMPT, Person, is_waiting, virtio};
 
 /// What the lines of the program `measure` start with.
 const LINE: &str = "measure: ";
@@ -120,6 +122,168 @@ pub fn programs(iommu: Iommu) -> Result {
         print!("{}", table(name, &samples));
     }
     Ok(())
+}
+
+/// How often each line of [`WAITS`] runs. The one in the middle counts.
+const TIMES: usize = 5;
+
+/// How often a key is pressed.
+const KEYS: usize = 20;
+
+/// If the screen stays the same for this long, the last picture is read.
+const STILL: Duration = Duration::from_millis(100);
+
+/// How many pictures are kept, each with a few MiB.
+const PICTURES: usize = 64;
+
+/// The longest wait that makes sense.
+const LONGEST: Duration = Duration::from_secs(120);
+
+/// The size of the large file.
+const LARGE_FILE: usize = 10 << 20;
+
+/// What somebody waits for, and the line for it.
+const WAITS: [(&str, &str); 8] = [
+    ("the shell alone", ""),
+    (
+        "`ls`, 10 times",
+        "ls; ls; ls; ls; ls; ls; ls; ls; ls; ls && ",
+    ),
+    ("`cat` prints 1 MiB", "cat t1 && "),
+    ("`cp` of 10 MiB", "cp large copy && "),
+    ("`cat` of 10 MiB to `wc`", "cat large | wc && "),
+    (
+        "`cp` of 10 files with 64 bytes",
+        "cp s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 d && ",
+    ),
+    (
+        "`fetch` of 4 MiB into a file",
+        "fetch -o page 10.0.2.2/large && ",
+    ),
+    ("`fetch` of 25 bytes", "fetch 10.0.2.2/hello && "),
+];
+
+/// Measures how long somebody at the screen waits: from power on to the prompt, from a key to its
+/// character, and for some usual lines. That includes the time between two pictures of the screen, a few milliseconds.
+///
+/// # Errors
+/// Fails if the system does not start, or a line takes far too long.
+pub fn waiting(iommu: Iommu) -> Result {
+    check_kvm()?;
+    let folder = work_dir()?;
+    let path = folder.join("measure-disk.img");
+    let text = b"This is a line with 64 bytes, as they are usual in a text file.\n";
+    let large: Vec<u8> = text.iter().copied().cycle().take(LARGE_FILE).collect();
+    let small: Vec<String> = (0..10).map(|number| format!("s{number}")).collect();
+    let mut files = vec![("large", &large[..]), ("t1", &large[..FILE_SIZE])];
+    files.extend(small.iter().map(|name| (name.as_str(), &text[..])));
+    disk::make(&path, disk::TEST_SIZE, &files)?;
+    let disk = [virtio(&path, Slot::FirstBus)];
+    let cable = Cable {
+        far: &folder.join("cable-far.sock"),
+        hyle: &folder.join("cable-hyle.sock"),
+    };
+    let _far = FarEnd::start(cable.far, cable.hyle)?;
+    let devices = qemu::cable_arguments(Some(cable), iommu);
+    let devices: Vec<_> = devices.iter().map(String::as_str).collect();
+    let socket = folder.join("qemu.sock");
+    let iso = qemu::build_iso(Image::System, Build::Release)?;
+
+    let start = Instant::now();
+    let machine = Machine::start_from_disc(&iso, &socket, iommu, &disk, &devices)?;
+    let mut person = Person::sit_down(machine, iommu, &disk, &socket)?;
+    person.wait_for_start()?;
+    let mut waits = vec![("from power on to the prompt", vec![start.elapsed()])];
+    // The network and the shells of the other terminals are still busy.
+    thread::sleep(Duration::from_secs(3));
+    person.type_line("mkdir d")?;
+    person.control.press(&["ret"])?;
+
+    let mut keys = Vec::new();
+    for _ in 0..KEYS {
+        empty_screen(&mut person)?;
+        let start = Instant::now();
+        person.control.tap("a")?;
+        let is_there = |rows: &[String]| rows == [format!("{PROMPT} a")];
+        keys.push(wait(&mut person, "a character", start, is_there)?);
+        person.control.press(&["backspace"])?;
+    }
+    waits.push(("from a key to its character", keys));
+    for (name, line) in WAITS {
+        let mut times = Vec::new();
+        for _ in 0..TIMES {
+            empty_screen(&mut person)?;
+            person.type_line(&format!("{line}echo end"))?;
+            let start = Instant::now();
+            person.control.tap("ret")?;
+            let is_done = |rows: &[String]| matches!(rows, [.., end, prompt] if end == "end" && prompt == PROMPT);
+            times.push(wait(&mut person, name, start, is_done)?);
+        }
+        waits.push((name, times));
+    }
+    println!(
+        "{:<34} {:>9} {:>9} {:>9}",
+        "in ms", "middle", "least", "most"
+    );
+    for (name, mut times) in waits {
+        times.sort();
+        let [middle, least, most] =
+            [times.len() / 2, 0, times.len() - 1].map(|index| times[index].as_secs_f64() * 1_000.0);
+        println!("{name:<34} {middle:>9.1} {least:>9.1} {most:>9.1}");
+    }
+    Ok(())
+}
+
+/// Clears the screen, and waits until only the prompt is there.
+fn empty_screen(person: &mut Person) -> Result {
+    person.control.press(&["ctrl", "l"])?;
+    person
+        .wait_for("an empty screen", REACTION, |rows| rows == [PROMPT])
+        .map(drop)
+}
+
+/// Takes pictures of the screen as quickly as possible until one is right, and returns the time from
+/// `start` to the first of these. Reading a picture takes long, so that waits until nothing moves.
+fn wait(
+    person: &mut Person,
+    what: &str,
+    start: Instant,
+    is_right: impl Fn(&[String]) -> bool,
+) -> Result<Duration> {
+    let mut pictures: VecDeque<(Duration, Vec<u8>)> = VecDeque::new();
+    let mut is_read = false;
+    loop {
+        let picture = person.glance()?;
+        let time = start.elapsed();
+        if pictures.back().is_none_or(|(_, last)| *last != picture) {
+            pictures.push_back((time, picture));
+            is_read = false;
+            if pictures.len() > PICTURES {
+                pictures.pop_front();
+            }
+            continue;
+        }
+        let since = pictures.back().map_or(time, |(since, _)| *since);
+        if is_read || time - since < STILL {
+            continue;
+        }
+        is_read = true;
+        let mut first = None;
+        for (time, picture) in pictures.iter().rev() {
+            // In the middle of drawing, there can be half a character.
+            if !person.read(picture).is_ok_and(|rows| is_right(&rows)) {
+                break;
+            }
+            first = Some(*time);
+        }
+        if let Some(first) = first {
+            return Ok(first);
+        }
+        if time > LONGEST {
+            let rows = person.look()?.join("\n");
+            return Err(format!("{what} takes too long. The screen:\n{rows}"));
+        }
+    }
 }
 
 /// Keeps an activity going for as long as `measure` runs in a thread of its own, and returns what
