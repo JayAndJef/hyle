@@ -256,7 +256,7 @@ const FLOOD: [&str; 2] = [
 const FLOOD_LINES: usize = 10;
 
 /// What limits the devices of the virtual computer.
-#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum, Debug)]
 pub enum Iommu {
     /// Nothing, so each can write to all RAM.
     None,
@@ -318,7 +318,7 @@ impl Iommu {
         }
     }
 
-    /// Returns the settings of a disk, so that its accesses go through this.
+    /// Returns the settings of a disk or network card, so that its accesses go through this.
     const fn of_disk(self) -> &'static str {
         match self {
             Self::None => "",
@@ -1078,6 +1078,39 @@ pub enum Kind {
     },
 }
 
+/// The cable between the network card of the virtual computer and a part of the test. Each packet
+/// is one message between two sockets.
+#[derive(Clone, Copy, Debug)]
+pub struct Cable<'a> {
+    /// The socket of the other end.
+    pub far: &'a Path,
+    /// The socket that QEMU makes.
+    pub hyle: &'a Path,
+}
+
+/// Returns the arguments for QEMU that add a network card, or that leave out every card.
+pub fn cable_arguments(cable: Option<Cable>, iommu: Iommu) -> Vec<String> {
+    let Some(Cable { far, hyle }) = cable else {
+        return ["-nic", "none"].map(str::to_owned).into();
+    };
+    // A comma would end the name of the file.
+    let name = |path: &Path| path.display().to_string().replace(',', ",,");
+    vec![
+        "-netdev".to_owned(),
+        format!(
+            "dgram,id=cable,local.type=unix,local.path={},remote.type=unix,remote.path={}",
+            name(hyle),
+            name(far)
+        ),
+        "-device".to_owned(),
+        // Without a file for the firmware, nobody else uses the card first.
+        format!(
+            "virtio-net-pci,id=card,netdev=cable,disable-legacy=on,mac=52:54:00:12:34:56,romfile={}",
+            iommu.of_disk()
+        ),
+    ]
+}
+
 /// Where the disk is in the virtual computer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
@@ -1594,7 +1627,7 @@ pub fn build_files_with(image: Image, build: Build, more_settings: &str) -> Resu
         if image == Image::SystemWithProbe {
             others.args([
                 "--features",
-                "terminal/testing,disk/testing,nvme/testing,usb/testing",
+                "terminal/testing,disk/testing,nvme/testing,usb/testing,net/testing,virtio-net/testing",
             ]);
         }
         // The archive lies in RAM, and names of functions would make up most of it.

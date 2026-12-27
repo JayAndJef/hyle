@@ -14,3 +14,17 @@ clap = { version = "4.6", features = ["derive"] }
 redox_syscall = { version = "0.7", default-features = false }
 redoxfs = { version = "=0.9.0", default-features = false, features = ["std"] }
 spleen-font = { version = "=0.2.0", default-features = false, features = ["s8x16", "s12x24"] }
+
+# The computer at the other end of the network cable in the tests. `net` uses the same library.
+[dependencies.smoltcp]
+version = "=0.14.0"
+default-features = false
+features = [
+    "alloc",
+    "medium-ethernet",
+    "proto-ipv4",
+    "socket-tcp",
+    "socket-tcp-reno",
+    "socket-udp",
+    "auto-icmp-echo-reply",
+]

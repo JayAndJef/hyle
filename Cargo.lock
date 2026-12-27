@@ -1328,6 +1328,7 @@ dependencies = [
  "clap",
  "redox_syscall 0.7.5",
  "redoxfs",
+ "smoltcp",
  "spleen-font",
 ]
 

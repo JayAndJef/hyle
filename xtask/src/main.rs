@@ -7,6 +7,7 @@
 mod control;
 mod disk;
 mod docs;
+mod far_end;
 mod fat_stick;
 mod gates;
 mod laptop;
