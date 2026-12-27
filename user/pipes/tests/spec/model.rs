@@ -70,6 +70,8 @@ pub struct Model {
     streams: BTreeMap<u64, Stream>,
     pipes: BTreeMap<u64, Pipe>,
     pub admissions: BTreeSet<Admission>,
+    /// The programs that have ended.
+    ended: BTreeSet<u64>,
     /// Every number that a stream ever had.
     numbers: BTreeSet<u64>,
     /// How often each case has come.
@@ -141,6 +143,21 @@ impl Model {
         admissions.filter(|one| one.giver == giver).count()
     }
 
+    /// Returns whether this program has ended, and the server has heard of it.
+    pub fn has_ended(&self, program: u64) -> bool {
+        self.ended.contains(&program)
+    }
+
+    /// Returns whether a stream has no other user than an admission for this program.
+    pub fn is_last_user(&self, target: u64) -> bool {
+        let own = self.admissions.iter().filter(|one| one.target == target);
+        let mut streams = own.map(|one| one.stream);
+        streams.any(|stream| {
+            let mut all = self.admissions.iter().filter(|one| one.stream == stream);
+            self.streams[&stream].users.is_empty() && all.all(|one| one.target == target)
+        })
+    }
+
     /// Returns whether an admission waits for this program.
     pub fn is_admitted(&self, target: u64) -> bool {
         self.admissions.iter().any(|one| one.target == target)
@@ -189,7 +206,10 @@ impl Model {
             self.stop_waiting(*program);
             self.creators.remove(program);
             self.with_buffer.remove(program);
-            self.admissions.retain(|one| one.giver != *program);
+            self.ended.insert(*program);
+            // "It ends with that program, and with the one that is admitted."
+            self.admissions
+                .retain(|one| ![one.giver, one.target].contains(program));
             for stream in self.streams.values_mut() {
                 stream.users.remove(program);
             }
@@ -250,14 +270,14 @@ impl Model {
         };
         let answer = match label {
             DESCRIBE => [14, 1, 0, 0],
-            DESCRIBE_STREAMS => [5, 2, 0, 0],
+            DESCRIBE_STREAMS => [5, 3, 0, 0],
             BUFFER | BUFFER_OF_STREAMS => {
                 self.with_buffer.insert(program);
                 [succeeds(own)[0], 16, 0, 0]
             }
             MAKE => {
-                if self.streams_of(program).len() > 30 {
-                    return Outcome::Fails(Error::LimitReached, "make: 31 streams");
+                if self.streams_of(program).len() > 62 {
+                    return Outcome::Fails(Error::LimitReached, "make: 63 streams");
                 }
                 if self.pipes.len() == MAX_PIPES {
                     return Outcome::Fails(Error::LimitReached, "make: 128 pipes");
@@ -284,15 +304,20 @@ impl Model {
                 if !is_user(self) {
                     return Outcome::Fails(Error::NotFound, "admit: not found");
                 }
-                if self.given(program) >= 64 {
-                    return Outcome::Fails(Error::LimitReached, "admit: 64 wait");
+                if self.given(program) >= 256 {
+                    return Outcome::Fails(Error::LimitReached, "admit: 256 wait");
                 }
-                self.admissions.insert(Admission {
-                    giver: program,
-                    target: second,
-                    stream: first,
-                });
-                self.count("admit");
+                if self.ended.contains(&second) {
+                    // "This also succeeds [...]. Then the server keeps nothing."
+                    self.count("admit: a program that has ended");
+                } else {
+                    self.admissions.insert(Admission {
+                        giver: program,
+                        target: second,
+                        stream: first,
+                    });
+                    self.count("admit");
+                }
                 [0; 4]
             }
             TAKE_BACK => {

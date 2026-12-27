@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use abi::SlotName;
 use pipes::{PipeServer, REPLIES};
 use protocol::memory::Limit;
 use protocol::{Argument, Error, Failure, Message, ProgramNumber, TypedAnswer, TypedRequest};
@@ -24,6 +25,10 @@ pub const CLOSE: u64 = 0x5_0012;
 pub const ADMIT: u64 = 0x5_0013;
 pub const TAKE_BACK: u64 = 0x5_0014;
 pub const KIND: u64 = 0x5_0015;
+pub const READ_NOW: u64 = 0x5_0016;
+pub const WRITE_NOW: u64 = 0x5_0017;
+pub const READY: u64 = 0x5_0018;
+pub const LISTEN: u64 = 0x5_0019;
 
 /// How many bytes a pipe holds, and also a buffer.
 pub const SIZE: u64 = 65_536;
@@ -43,6 +48,7 @@ pub fn wrong(word: u64) -> Error {
         0 => Argument::Unused,
         1 => Argument::Word1,
         2 => Argument::Word2,
+        5 => Argument::Capability,
         _ => panic!("no request here has a wrong word {word}"),
     })
 }
@@ -80,6 +86,7 @@ pub fn pattern(seed: u64, count: u64) -> Vec<u8> {
 pub struct Raw {
     pub label: u64,
     pub words: [u64; 4],
+    pub capability: Option<SlotName>,
 }
 
 /// All words of an answer that reports success.
@@ -93,7 +100,7 @@ impl TypedRequest for Raw {
         Message {
             label: self.label,
             words: self.words,
-            capability: None,
+            capability: self.capability,
         }
     }
 
@@ -266,9 +273,23 @@ pub struct Program<'w, 'r> {
 impl<'w, 'r> Program<'w, 'r> {
     /// Sends a request with these words, and zeros behind them.
     pub fn begin(&self, label: u64, words: &[u64]) -> Request<'w, 'r> {
+        self.begin_with(label, words, None)
+    }
+
+    /// Does the same, with a capability.
+    pub fn begin_with(
+        &self,
+        label: u64,
+        words: &[u64],
+        capability: Option<SlotName>,
+    ) -> Request<'w, 'r> {
         let mut all = [0; 4];
         all[..words.len()].copy_from_slice(words);
-        self.client.begin(Raw { label, words: all })
+        self.client.begin(Raw {
+            label,
+            words: all,
+            capability,
+        })
     }
 
     /// Does the same with one that must be answered at once.
@@ -310,6 +331,14 @@ impl<'w, 'r> Program<'w, 'r> {
             Err(Error::NotFound) => false,
             other => panic!("a wrong answer to `kind`: {other:?}"),
         }
+    }
+
+    /// Calls `listen` of the streams with a new Notification, and returns it.
+    pub fn listen(&self) -> SlotName {
+        let notification = self.world.server.notification();
+        let request = self.begin_with(LISTEN, &[], Some(notification));
+        assert_eq!(answer(&request), Some(Ok([0; 4])));
+        notification
     }
 
     /// Returns its buffer, and asks for it the first time.

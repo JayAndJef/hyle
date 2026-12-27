@@ -9,7 +9,7 @@ use crate::common::*;
 /// still is one.
 #[test]
 fn the_first_request_makes_a_program_a_user_whatever_it_asks() {
-    let requests: [(u64, &[u64]); 11] = [
+    let requests: [(u64, &[u64]); 14] = [
         (DESCRIBE_STREAMS, &[]),
         (DESCRIBE, &[]),
         (BUFFER_OF_STREAMS, &[]),
@@ -21,6 +21,9 @@ fn the_first_request_makes_a_program_a_user_whatever_it_asks() {
         (TAKE_BACK, &[50]),
         (READ, &[999, 1]),
         (WRITE, &[999, 1]),
+        (READ_NOW, &[999, 1]),
+        (WRITE_NOW, &[999, 1]),
+        (READY, &[999, 3]),
     ];
     for (label, words) in requests {
         let root = StandIn::root();
@@ -89,9 +92,10 @@ fn an_admission_counts_as_a_user() {
     assert_eq!(late.read_exactly(reading, 6), b"for 23");
 }
 
-/// `sleep 1 | cat`: the first program ends without having asked for anything.
+/// `sleep 1 | cat`: the first program ends without having asked for anything. "When the program
+/// has ended, `take_back` is not needed, but does no harm."
 #[test]
-fn a_program_that_never_asks_keeps_its_admission_until_it_is_taken_back() {
+fn an_admission_ends_with_a_program_that_never_asks() {
     let root = StandIn::root();
     let world = World::new(&root);
     let shell = world.new_program(20, 1);
@@ -101,10 +105,132 @@ fn a_program_that_never_asks_keeps_its_admission_until_it_is_taken_back() {
     shell.close(reading).unwrap();
     shell.close(writing).unwrap();
     let read = cat.begin_read(reading, 10);
+    assert!(read.is_waiting());
     world.end(31);
+    assert_eq!(read.count(), Ok(0));
+    assert_eq!(shell.take_back(31), Ok(()));
+}
+
+/// "If the program never starts [...], the creator calls `take_back`."
+#[test]
+fn a_program_that_never_asks_keeps_its_admission_until_it_is_taken_back() {
+    let root = StandIn::root();
+    let world = World::new(&root);
+    let shell = world.new_program(20, 1);
+    let (reading, writing) = shell.make().unwrap();
+    let cat = world.child(32, &shell, &[reading]);
+    shell.let_in(writing, 31).unwrap();
+    shell.close(writing).unwrap();
+    let read = cat.begin_read(reading, 10);
+    // The end of others changes nothing.
+    world.new_program(33, 20).say_hello();
+    world.end(33);
     assert!(read.is_waiting());
     shell.take_back(31).unwrap();
     assert_eq!(read.count(), Ok(0));
+}
+
+/// "Then the server keeps nothing, because the admission could never count."
+#[test]
+fn nothing_is_kept_for_a_program_that_has_ended() {
+    let root = StandIn::root();
+    let world = World::new(&root);
+    let shell = world.program(20, 1);
+    let streams = world.many_streams(&shell, 8);
+    world.new_program(31, 20);
+    world.end(31);
+    // So these do not count as some of the 256 either.
+    for _ in 0..40 {
+        for stream in &streams {
+            assert_eq!(shell.let_in(*stream, 31), Ok(()));
+        }
+    }
+    shell.close(streams[1]).unwrap();
+    assert_eq!(shell.read(streams[0], 1).unwrap(), b"");
+    // The other errors come before.
+    assert_eq!(shell.let_in(streams[1], 31), Err(Error::NotFound));
+}
+
+/// The server need not hear of a program any more when nothing waits for it. So these take no place,
+/// although all of them go on running.
+#[test]
+fn a_thousand_programs_can_be_taken_back() {
+    let root = StandIn::root();
+    let world = World::new(&root);
+    let shell = world.new_program(20, 1);
+    let (reading, writing) = shell.make().unwrap();
+    for number in 1_000..2_000 {
+        assert_eq!(shell.let_in(reading, number), Ok(()), "{number}");
+        shell.take_back(number).unwrap();
+    }
+    // The same if the program that has admitted them ends.
+    for giver in 3_000..3_020 {
+        let program = world.child(giver, &shell, &[writing]);
+        for number in 0..100 {
+            let number = giver * 100 + number;
+            assert_eq!(program.let_in(writing, number), Ok(()), "{number}");
+        }
+        world.end(giver);
+    }
+}
+
+/// Whoever is a client, or is admitted by somebody else too, still ends for the server.
+#[test]
+fn after_take_back_the_server_still_hears_of_the_others() {
+    let root = StandIn::root();
+    let world = World::new(&root);
+    let maker = world.program(20, 1);
+    let (reading, writing) = maker.make().unwrap();
+    let (other, into_other) = maker.make().unwrap();
+    let friend = world.child(21, &maker, &[into_other]);
+    // Program 22 uses one end, and program 23 never asks anything.
+    let client = world.child(22, &maker, &[writing]);
+    maker.let_in(into_other, 22).unwrap();
+    maker.let_in(writing, 23).unwrap();
+    friend.let_in(into_other, 23).unwrap();
+    friend.close(into_other).unwrap();
+    for program in [22, 23] {
+        maker.take_back(program).unwrap();
+    }
+    maker.close(writing).unwrap();
+    maker.close(into_other).unwrap();
+    assert!(client.uses(writing));
+    let first = world.child(24, &maker, &[reading]);
+    let second = world.child(25, &maker, &[other]);
+    let reads = [first.begin_read(reading, 1), second.begin_read(other, 1)];
+    assert!(reads.iter().all(Waiter::is_waiting));
+    world.end(22);
+    assert_eq!(reads[0].count(), Ok(0));
+    assert!(reads[1].is_waiting());
+    world.end(23);
+    assert_eq!(reads[1].count(), Ok(0));
+}
+
+/// The server watches 256 programs: 246 that others have admitted, and ten clients.
+#[test]
+fn an_admission_can_find_no_place_for_another_program() {
+    let root = StandIn::root();
+    let world = World::new(&root);
+    let clients = [20, 21, 22, 23, 24, 25, 26, 27, 28, 29].map(|number| {
+        let program = world.new_program(number, 1);
+        program.say_hello();
+        (program.make().unwrap(), program)
+    });
+    for number in 100..346 {
+        let ((reading, _), giver) = &clients[usize::try_from(number % 10).unwrap()];
+        assert_eq!(giver.let_in(*reading, number), Ok(()));
+    }
+    let ((reading, writing), giver) = &clients[0];
+    assert_eq!(giver.let_in(*reading, 346), Err(Error::LimitReached));
+    // The refused one is not there.
+    assert_eq!(giver.close(*reading), Ok(()));
+    // Those that it watches already can still be admitted.
+    for number in [21, 100, 101] {
+        assert_eq!(giver.let_in(*writing, number), Ok(()));
+    }
+    world.end(345);
+    assert_eq!(giver.let_in(*writing, 346), Ok(()));
+    assert!(world.new_program(346, 20).uses(*writing));
 }
 
 #[test]
@@ -184,11 +310,16 @@ fn the_same_admission_twice_changes_nothing() {
     for _ in 0..100 {
         creator.let_in(writing, 22).unwrap();
     }
-    // They count as one of the 64.
-    for number in 100..163 {
-        creator.let_in(reading, number).unwrap();
+    // They count as one of the 256.
+    let others = world.many_streams(&creator, 16);
+    for number in 0..255 {
+        let stream = others[number % 16];
+        creator.let_in(stream, 100 + number as u64 / 16).unwrap();
     }
-    assert_eq!(creator.let_in(reading, 163), Err(Error::LimitReached));
+    assert_eq!(creator.let_in(others[15], 115), Err(Error::LimitReached));
+    assert_eq!(creator.let_in(reading, 116), Err(Error::LimitReached));
+    // "Admitting the same program twice changes nothing", so there is no error.
+    assert_eq!(creator.let_in(writing, 22), Ok(()));
     creator.close(writing).unwrap();
     let read = reader.begin_read(reading, 1);
     assert!(read.is_waiting());
@@ -284,49 +415,49 @@ fn take_back_accepts_any_number() {
 }
 
 #[test]
-fn a_program_can_have_64_admissions_waiting_and_not_65() {
+fn a_program_can_have_256_admissions_waiting_and_not_257() {
     let root = StandIn::root();
     let world = World::new(&root);
     let creator = world.new_program(20, 1);
     let (reading, writing) = creator.make().unwrap();
-    for number in 100..132 {
+    for number in 100..228 {
         creator.let_in(reading, number).unwrap();
         creator.let_in(writing, number).unwrap();
     }
-    assert_eq!(creator.let_in(reading, 200), Err(Error::LimitReached));
-    // Another program has 64 of its own.
+    assert_eq!(creator.let_in(reading, 300), Err(Error::LimitReached));
+    // Another program has 256 of its own.
     let other = world.child(21, &world.new_program(20, 1), &[]);
     let (own, _) = other.make().unwrap();
-    other.let_in(own, 200).unwrap();
+    other.let_in(own, 300).unwrap();
 
     // One that is used does not wait any more. Program 100 uses two.
     world.new_program(100, 20).say_hello();
-    creator.let_in(reading, 200).unwrap();
-    creator.let_in(writing, 200).unwrap();
-    assert_eq!(creator.let_in(reading, 201), Err(Error::LimitReached));
+    creator.let_in(reading, 300).unwrap();
+    creator.let_in(writing, 300).unwrap();
+    assert_eq!(creator.let_in(reading, 301), Err(Error::LimitReached));
     // The same for one that is taken back.
-    creator.take_back(131).unwrap();
-    creator.let_in(reading, 201).unwrap();
-    creator.let_in(writing, 201).unwrap();
-    assert_eq!(creator.let_in(reading, 202), Err(Error::LimitReached));
+    creator.take_back(227).unwrap();
+    creator.let_in(reading, 301).unwrap();
+    creator.let_in(writing, 301).unwrap();
+    assert_eq!(creator.let_in(reading, 302), Err(Error::LimitReached));
     // The refused ones are not there.
-    assert!(!world.new_program(202, 20).uses(reading));
-    assert!(world.new_program(201, 20).uses(writing));
+    assert!(!world.new_program(302, 20).uses(reading));
+    assert!(world.new_program(301, 20).uses(writing));
 }
 
 #[test]
-fn a_user_of_31_streams_can_become_one_of_32() {
+fn a_user_of_63_streams_can_become_one_of_64() {
     let root = StandIn::root();
     let world = World::new(&root);
     let creator = world.new_program(20, 1);
     let child = world.new_program(21, 20);
-    let pipes = [(); 16].map(|()| child.make().unwrap());
+    let pipes = [(); 32].map(|()| child.make().unwrap());
     child.close(pipes[0].0).unwrap();
     let (reading, writing) = creator.make().unwrap();
     creator.let_in(reading, 21).unwrap();
     assert!(child.uses(reading));
 
-    // Now there are 32, so the server forgets the next one.
+    // Now there are 64, so the server forgets the next one.
     creator.let_in(writing, 21).unwrap();
     assert!(!child.uses(writing));
     child.close(reading).unwrap();
@@ -341,7 +472,7 @@ fn an_admission_that_is_forgotten_for_lack_of_room_is_no_user() {
     let world = World::new(&root);
     let creator = world.new_program(20, 1);
     let child = world.new_program(21, 20);
-    for _ in 0..16 {
+    for _ in 0..32 {
         child.make().unwrap();
     }
     let (reading, writing) = creator.make().unwrap();

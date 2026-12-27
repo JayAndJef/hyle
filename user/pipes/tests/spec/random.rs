@@ -10,7 +10,7 @@
 //! - Most requests come from programs that can use the stream, and that do not wait. The others
 //!   name any stream and any program.
 //! - Many programs share few pipes. Sizes are very small, or about as large as a pipe.
-//! - Some steps go to a limit: 30 programs that wait, 32 streams, 64 admissions and 128 pipes.
+//! - Some steps go to a limit: 30 programs that wait, 64 streams, 256 admissions and 128 pipes.
 //! - A program ends with all that it has created, as in Hyle. The server hears of it at once
 //!   or some steps later.
 //!
@@ -19,7 +19,7 @@
 //!   the program sends `describe` before. Then the test asks which streams the program has.
 //! - If somebody admits a program to a stream that it uses already, the program sends a request
 //!   at once.
-//! - Nobody repeats an admission while 64 of its own wait.
+//! - Nobody repeats an admission while 256 of its own wait.
 //! - If a program has ended while it waited for room, the server hears of it at once.
 //!
 //! **Which cases come** is part of the test: it fails if one of [`CASES`] never came.
@@ -42,11 +42,14 @@ use crate::model::{Admission, Answers, Model, Seen};
 /// buffers of so many and for 128 pipes.
 const MAX_PROGRAMS: usize = 45;
 
-/// The first number of those that never run, for `admit`.
+/// The first number of those that never ask anything, for `admit`.
 const NOBODY: u64 = 1_000_000;
 
+/// How many of them there are. The server watches them too, and it can watch 256 programs.
+const NOBODIES: u64 = 130;
+
 /// The cases that must come in every run, however rare they are.
-const CASES: [&str; 37] = [
+const CASES: [&str; 40] = [
     "a pipe is gone",
     "a program uses its admissions",
     "a request ends an older one",
@@ -56,21 +59,24 @@ const CASES: [&str; 37] = [
     "a waiting writer hears that there is no reader",
     "a word that is not used",
     "admit",
-    "admit: 64 wait",
+    "admit: 256 wait",
+    "admit: a program that has ended",
     "admit: not found",
     "admit: wrong program",
     "close: not found",
     "ended: a reader that waits",
     "ended: a writer that waits",
     "ended: before its first request, with an admission",
+    "ended: one that never asks, with an admission",
     "ended: after a request, with a new admission",
     "ended: noticed later",
     "ended: noticed later, a reader that waits",
+    "ended: the last user of a stream was an admission",
     "kind: not found",
     "make",
     "make: 128 pipes",
-    "make: 31 streams",
-    "more than 32 streams",
+    "make: 63 streams",
+    "more than 64 streams",
     "no buffer",
     "read or write: not found",
     "read: 30 wait",
@@ -108,6 +114,9 @@ enum Step {
     Junk(u16, u64, [u64; 4]),
     /// A program ends with its family. The server hears of it now, or not.
     End(u16, bool),
+    /// A program ends that has never asked anything, although it was admitted. Most of the
+    /// time, all others have given up one of its streams before.
+    EndNobody(u16),
     /// The server hears of all that have ended.
     Announce,
     /// Everybody asks for the kind of their streams, and of some others.
@@ -121,7 +130,7 @@ enum Step {
     /// A program makes pipes until it cannot any more, closes some streams, and is admitted to
     /// others.
     ManyStreams(u16, usize, usize),
-    /// A program admits others, until 64 admissions wait.
+    /// A program admits others, until 256 admissions wait.
     ManyAdmissions(u16, u16),
 }
 
@@ -141,7 +150,8 @@ fn word() -> impl Strategy<Value = u64> {
 
 fn label() -> impl Strategy<Value = u64> {
     prop_oneof![
-        4 => READ..=KIND + 1,
+        4 => READ..=KIND,
+        1 => Just(LISTEN + 1),
         2 => select(vec![MAKE, DESCRIBE, BUFFER, DESCRIBE_STREAMS, BUFFER_OF_STREAMS]),
         1 => any::<u64>(),
     ]
@@ -166,6 +176,7 @@ fn step() -> impl Strategy<Value = Step> {
         30 => (n(), label(), [word(), word(), word(), word()])
             .prop_map(|(who, label, words)| Step::Junk(who, label, words)),
         60 => (n(), any::<bool>()).prop_map(|(who, now)| Step::End(who, now)),
+        15 => n().prop_map(Step::EndNobody),
         20 => Just(Step::Announce),
         3 => Just(Step::Audit),
         25 => n().prop_map(Step::GiveUp),
@@ -211,6 +222,10 @@ struct Runner<'w, 'a> {
     unnoticed_waiters: usize,
     /// The number of the last program.
     last: u64,
+    /// The numbers of those that never ask anything, and have not ended.
+    nobodies: Vec<u64>,
+    /// The number of the next one of them.
+    next_nobody: u64,
     /// How many times somebody has written.
     writes: u32,
 }
@@ -226,6 +241,8 @@ impl<'w, 'a> Runner<'w, 'a> {
             unnoticed: Vec::new(),
             unnoticed_waiters: 0,
             last: 19,
+            nobodies: (NOBODY..NOBODY + NOBODIES).collect(),
+            next_nobody: NOBODY + NOBODIES,
             writes: 0,
         };
         runner.start(1, 0);
@@ -290,7 +307,7 @@ impl<'w, 'a> Runner<'w, 'a> {
             self.announce();
         }
         let arriving = self.model.arriving(program);
-        if self.model.streams_of(program).len() + arriving.len() > 32 {
+        if self.model.streams_of(program).len() + arriving.len() > 64 {
             self.find_out(program, &arriving);
         }
         if self.model.is_admitted(program) && is_malformed(program, label, all) {
@@ -320,8 +337,8 @@ impl<'w, 'a> Runner<'w, 'a> {
         assert_eq!(own.result, Ok([14, 1, 0, 0]));
         let mut chosen = arriving.clone();
         chosen.retain(|stream| self.programs[&program].uses(*stream));
-        assert_eq!(before + chosen.len(), 32);
-        self.model.count("more than 32 streams");
+        assert_eq!(before + chosen.len(), 64);
+        self.model.count("more than 64 streams");
         self.model.arrive(program, &chosen, &mut answers);
         assert!(answers.is_empty(), "nothing explains {answers:?}");
     }
@@ -357,6 +374,10 @@ impl<'w, 'a> Runner<'w, 'a> {
                 });
             }
             now |= self.model.waits_for_room(*number);
+            if self.model.is_last_user(*number) {
+                self.model
+                    .count("ended: the last user of a stream was an admission");
+            }
         }
         for number in family.iter().rev() {
             self.world.end_silently(*number);
@@ -376,7 +397,8 @@ impl<'w, 'a> Runner<'w, 'a> {
             }
             self.unnoticed.push(*number);
         }
-        if now {
+        // The server watches those too of which it has not heard.
+        if now || self.unnoticed.len() > 40 {
             self.announce();
         } else {
             self.model.count("ended: noticed later");
@@ -404,13 +426,34 @@ impl<'w, 'a> Runner<'w, 'a> {
         choose(&from, number / 16).unwrap_or(999_999)
     }
 
+    /// Ends a program that has never asked anything. Another one takes its place.
+    fn end_nobody(&mut self, program: u64) {
+        self.nobodies.retain(|other| *other != program);
+        self.nobodies.push(self.next_nobody);
+        self.next_nobody += 1;
+        self.model
+            .count("ended: one that never asks, with an admission");
+        if self.model.is_last_user(program) {
+            self.model
+                .count("ended: the last user of a stream was an admission");
+        }
+        self.world.end_silently(program);
+        self.unnoticed.push(program);
+        self.announce();
+    }
+
     /// Returns a program to admit. Most of the time, the giver has created it.
     fn target(&self, giver: u64, number: u16) -> u64 {
         let which = number / 16;
         let from: Vec<u64> = match number % 16 {
             0 => return choose(&[0, giver, LAST_PROGRAM + 1, u64::MAX], which).unwrap(),
-            1 => return choose(&[LAST_PROGRAM, NOBODY + 100, self.last], which).unwrap(),
-            2..5 => self.programs.keys().copied().collect(),
+            1 => return choose(&[LAST_PROGRAM, NOBODY + 1_000, self.last], which).unwrap(),
+            2 => {
+                let ended = (20..=self.last).rev();
+                let ended = ended.filter(|program| self.model.has_ended(*program));
+                ended.take(8).collect()
+            }
+            3..5 => self.programs.keys().copied().collect(),
             _ => {
                 let programs = self.programs.keys().copied();
                 programs
@@ -418,7 +461,8 @@ impl<'w, 'a> Runner<'w, 'a> {
                     .collect()
             }
         };
-        choose(&from, which).unwrap_or(NOBODY)
+        let nobody = choose(&self.nobodies, which);
+        choose(&from, which).or(nobody).unwrap()
     }
 
     /// Reads or writes this many bytes.
@@ -443,7 +487,7 @@ impl<'w, 'a> Runner<'w, 'a> {
             target,
             stream,
         };
-        if self.model.given(giver) >= 64 && self.model.admissions.contains(&admission) {
+        if self.model.given(giver) >= 256 && self.model.admissions.contains(&admission) {
             return;
         }
         self.send(giver, ADMIT, &[stream, target], &[]);
@@ -540,6 +584,24 @@ impl<'w, 'a> Runner<'w, 'a> {
                     self.end(program, now);
                 }
             }
+            Step::EndNobody(which) => {
+                let targets = self.model.admissions.iter().map(|one| one.target);
+                let targets: BTreeSet<_> = targets.collect();
+                let targets: Vec<_> = targets
+                    .into_iter()
+                    .filter(|target| self.nobodies.contains(target))
+                    .collect();
+                if let Some(program) = choose(&targets, which) {
+                    let mut admissions = self.model.admissions.iter();
+                    let last = admissions.rfind(|one| one.target == program);
+                    if let Some(stream) = last.map(|one| one.stream)
+                        && which % 4 > 0
+                    {
+                        self.leave(stream, Some(program));
+                    }
+                    self.end_nobody(program);
+                }
+            }
             Step::Announce => self.announce(),
             Step::Audit => self.audit(),
             Step::GiveUp(which) => self.give_up(which),
@@ -572,14 +634,19 @@ impl<'w, 'a> Runner<'w, 'a> {
             }
             Step::ManyAdmissions(who, stream) => {
                 let giver = self.program(who);
-                let stream = choose(&self.model.streams_of(giver), stream).unwrap_or(0);
-                for number in 0..=64 {
-                    if self.model.given(giver) >= 64 {
-                        break;
+                // One stream is too few, because the server cannot watch 256 other programs.
+                self.send(giver, MAKE, &[], &[]);
+                self.send(giver, MAKE, &[], &[]);
+                let streams = self.model.streams_of(giver);
+                let stream = choose(&streams, stream).unwrap_or(0);
+                for new in streams.into_iter().rev().take(2) {
+                    for target in self.nobodies.clone() {
+                        if self.model.given(giver) < 256 {
+                            self.send(giver, ADMIT, &[new, target], &[]);
+                        }
                     }
-                    self.send(giver, ADMIT, &[stream, NOBODY + number], &[]);
                 }
-                self.let_in(giver, stream, NOBODY + 100);
+                self.let_in(giver, stream, NOBODY + 1_000);
             }
         }
     }
@@ -605,7 +672,12 @@ impl<'w, 'a> Runner<'w, 'a> {
         let Some(program) = choose(&waiting, which) else {
             return;
         };
-        let other = self.model.other_end(program);
+        self.leave(self.model.other_end(program), None);
+    }
+
+    /// Lets everybody who does not wait close a stream, and takes back all admissions to it,
+    /// except those for one program.
+    fn leave(&mut self, other: u64, except: Option<u64>) {
         let programs: Vec<_> = self.programs.keys().copied().collect();
         for program in programs {
             if !self.waiters.contains_key(&program)
@@ -615,7 +687,10 @@ impl<'w, 'a> Runner<'w, 'a> {
             }
         }
         for one in self.model.admissions.clone() {
-            if one.stream == other && self.programs.contains_key(&one.giver) {
+            if one.stream == other
+                && Some(one.target) != except
+                && self.programs.contains_key(&one.giver)
+            {
                 self.send(one.giver, TAKE_BACK, &[one.target], &[]);
             }
         }

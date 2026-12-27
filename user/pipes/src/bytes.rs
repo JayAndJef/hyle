@@ -49,6 +49,11 @@ impl Bytes {
         self.count >= PIPE_SIZE
     }
 
+    /// Returns how many more fit.
+    pub(crate) const fn room(&self) -> usize {
+        PIPE_SIZE.saturating_sub(self.count)
+    }
+
     /// Copies the first bytes to the start of a buffer, at most `most` of them. Returns how many.
     /// They stay here until [`remove`](Self::remove).
     ///
@@ -75,7 +80,7 @@ impl Bytes {
     /// # Errors
     /// [`OutsideBuffer`] if the buffer has fewer than `most` bytes.
     pub(crate) fn copy_in(&self, from: &Mapping, most: usize) -> Result<usize, OutsideBuffer> {
-        let count = most.min(PIPE_SIZE.saturating_sub(self.count));
+        let count = most.min(self.room());
         let end = self.first.saturating_add(self.count) % PIPE_SIZE;
         copy(end, count, |place, done, piece| {
             from.read(done, piece)?;

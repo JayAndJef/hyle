@@ -30,17 +30,20 @@ fn serve() -> Result<core::convert::Infallible, Failure> {
     for reply in &mut replies {
         *reply = root.make_reply(&mut slots)?;
     }
-    let mut server = PipeServer::new(root, notification)?;
+    // Where the capability of a `listen` arrives.
+    let arrived = slots.take().ok_or(Error::LimitReached)?;
+    let server = PipeServer::new(root, notification)?;
 
     // From here on, clients can send requests. So this comes last.
     let name = Name::new(SERVICE).ok_or(Error::NotFound)?;
     let endpoint = root.offer(name, &mut slots)?;
+    // All other slots are for the Notifications of clients.
+    let mut server = server.with_slots(slots);
     let slots = Slots {
         endpoint,
         replies,
         notification: Some(notification),
-        // None of its requests brings a capability.
-        target: None,
+        target: Some(arrived),
     };
     Loop::new(slots).run(&mut server, &mut SystemCalls);
     // The Endpoint is gone, which happens only if the root program takes it back.

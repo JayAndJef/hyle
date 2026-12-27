@@ -187,7 +187,7 @@ fn a_hundred_programs_can_wait_and_end_one_after_the_other() {
 }
 
 #[test]
-fn a_program_that_is_admitted_but_never_starts_keeps_the_pipe_open() {
+fn a_program_that_is_admitted_but_never_starts_keeps_the_pipe_open_until_it_ends() {
     let root = StandIn::root();
     let world = World::new(&root);
     let shell = world.program(20, 1);
@@ -204,9 +204,8 @@ fn a_program_that_is_admitted_but_never_starts_keeps_the_pipe_open() {
     writer.write_all(into_other, &pattern(5, PIPE_SIZE));
     let read = reader.begin_read(reading, 1);
     let write = writer.begin_write(into_other, b"x");
-    world.end(31);
     assert!(read.is_waiting() && write.is_waiting());
-    shell.take_back(31).unwrap();
+    world.end(31);
     assert_eq!(read.count(), Ok(0));
     assert!(is_own(&write.count(), NO_READER));
     assert_eq!(world.free_pipes(100), MAX_PIPES - 2);
@@ -251,9 +250,10 @@ fn an_admission_that_was_used_outlives_its_giver() {
     assert_eq!(child.read_exactly(reading, 2), b"on");
 }
 
-/// An admission for a program that uses others here already stays after its end too.
+/// "It ends with that program, and with the one that is admitted", also if that one uses others
+/// here already.
 #[test]
-fn a_program_that_ends_before_its_next_request_leaves_the_new_admission() {
+fn a_program_that_ends_before_its_next_request_takes_the_new_admission_along() {
     let root = StandIn::root();
     let world = World::new(&root);
     let maker = world.new_program(20, 1);
@@ -263,9 +263,8 @@ fn a_program_that_ends_before_its_next_request_leaves_the_new_admission() {
     maker.let_in(writing, 22).unwrap();
     maker.close(writing).unwrap();
     let read = reader.begin_read(reading, 1);
-    world.end(22);
     assert!(read.is_waiting());
-    maker.take_back(22).unwrap();
+    world.end(22);
     assert_eq!(read.count(), Ok(0));
 }
 
