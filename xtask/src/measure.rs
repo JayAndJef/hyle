@@ -164,7 +164,8 @@ const WAITS: [(&str, &str); 8] = [
 ];
 
 /// Measures how long somebody at the screen waits: from power on to the prompt, from a key to its
-/// character, and for some usual lines. That includes the time between two pictures of the screen, a few milliseconds.
+/// character, and for some usual lines. The last column says how often the disk had to store
+/// everything for certain meanwhile, which takes most of the time of a change. That includes the time between two pictures of the screen, a few milliseconds.
 ///
 /// # Errors
 /// Fails if the system does not start, or a line takes far too long.
@@ -193,7 +194,7 @@ pub fn waiting(iommu: Iommu) -> Result {
     let machine = Machine::start_from_disc(&iso, &socket, iommu, &disk, &devices)?;
     let mut person = Person::sit_down(machine, iommu, &disk, &socket)?;
     person.wait_for_start()?;
-    let mut waits = vec![("from power on to the prompt", vec![start.elapsed()])];
+    let mut waits = vec![("from power on to the prompt", vec![start.elapsed()], 0)];
     // The network and the shells of the other terminals are still busy.
     thread::sleep(Duration::from_secs(3));
     person.type_line("mkdir d")?;
@@ -208,30 +209,48 @@ pub fn waiting(iommu: Iommu) -> Result {
         keys.push(wait(&mut person, "a character", start, is_there)?);
         person.control.press(&["backspace"])?;
     }
-    waits.push(("from a key to its character", keys));
+    waits.push(("from a key to its character", keys, 0));
     for (name, line) in WAITS {
         let mut times = Vec::new();
+        let mut stored = 0;
         for _ in 0..TIMES {
+            let before = flushes(&mut person)?;
             empty_screen(&mut person)?;
             person.type_line(&format!("{line}echo end"))?;
             let start = Instant::now();
             person.control.tap("ret")?;
             let is_done = |rows: &[String]| matches!(rows, [.., end, prompt] if end == "end" && prompt == PROMPT);
             times.push(wait(&mut person, name, start, is_done)?);
+            // The first time can be another one, because it makes the files.
+            stored = flushes(&mut person)?.saturating_sub(before);
         }
-        waits.push((name, times));
+        waits.push((name, times, stored));
     }
     println!(
-        "{:<34} {:>9} {:>9} {:>9}",
-        "in ms", "middle", "least", "most"
+        "{:<34} {:>9} {:>9} {:>9} {:>9}",
+        "in ms", "middle", "least", "most", "flushes"
     );
-    for (name, mut times) in waits {
+    for (name, mut times, stored) in waits {
         times.sort();
         let [middle, least, most] =
             [times.len() / 2, 0, times.len() - 1].map(|index| times[index].as_secs_f64() * 1_000.0);
-        println!("{name:<34} {middle:>9.1} {least:>9.1} {most:>9.1}");
+        println!("{name:<34} {middle:>9.1} {least:>9.1} {most:>9.1} {stored:>9}");
     }
     Ok(())
+}
+
+/// Returns how often the disk has been told to store everything for certain.
+fn flushes(person: &mut Person) -> Result<u64> {
+    let answer = person.control.monitor("info blockstats")?;
+    // One table for each disk, with a row such as "Flush:  6  4978705": how many, and how long.
+    let counts = answer.split("Flush:").skip(1);
+    let counts = counts.map(|row| {
+        row.split_whitespace()
+            .next()
+            .and_then(|n| n.parse::<u64>().ok())
+    });
+    let sum = counts.sum::<Option<u64>>();
+    sum.ok_or_else(|| format!("no number of flushes in {answer}"))
 }
 
 /// Clears the screen, and waits until only the prompt is there.
