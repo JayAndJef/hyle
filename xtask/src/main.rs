@@ -117,6 +117,10 @@ enum Command {
         /// Plug in a USB stick with the contents of this file. What Hyle writes goes into it
         #[arg(long, value_name = "FILE")]
         stick: Option<PathBuf>,
+        /// Add a network card. QEMU connects it with the network of this computer, and also with the
+        /// internet. Nobody can connect to Hyle from outside
+        #[arg(long)]
+        network: bool,
         /// What limits the devices, such as the disk
         #[arg(long, value_enum, default_value_t = Iommu::Amd)]
         iommu: Iommu,
@@ -203,6 +207,7 @@ fn run(command: &Command) -> Result {
             nvme,
             usb,
             stick,
+            network,
             iommu,
         } => {
             let firmware = if *uefi {
@@ -227,6 +232,7 @@ fn run(command: &Command) -> Result {
                 is_nvme: *nvme,
                 usb_keyboard: *usb,
                 stick: stick.as_deref(),
+                has_network: *network,
             };
             qemu::open_window(firmware, build, *iommu, devices)
         }

@@ -2,7 +2,8 @@
 //! the cable. Nothing here ever reaches a real network.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -24,6 +25,12 @@ const NETWORK: Duration = Duration::from_secs(15);
 
 /// How long the large file may take, also if packets get lost.
 const LONG: Duration = Duration::from_secs(60);
+
+/// Reads a request until its empty line, and then sends a file.
+const WEB_SERVER: &str = r#"end=$(printf '\r')
+while IFS= read -r line && [ "$line" != "$end" ]; do :; done
+cat "$1"
+"#;
 
 /// The file with the time that each part has taken.
 const TIMES: &str = "network-times.log";
@@ -84,9 +91,10 @@ pub fn test() -> Result<String> {
     // The kernel lets nobody connect a device behind this IOMMU.
     let fourth: [(&str, Part); 1] = [("a card that stays blocked", blocked)];
     use_computer(Build::Release, Iommu::IntelWithoutSnoop, &fourth)?;
+    with_the_network_of_qemu()?;
     without_a_card()?;
-    let parts = first.len() + second.len() + third.len() + fourth.len() + 1;
-    Ok(format!("5 computers, {parts} parts, nothing left the test"))
+    let parts = first.len() + second.len() + third.len() + fourth.len() + 2;
+    Ok(format!("6 computers, {parts} parts, nothing left the test"))
 }
 
 /// Turns on a computer with a network card, goes through parts of the test, and turns it off.
@@ -97,12 +105,7 @@ fn use_computer(build: Build, iommu: Iommu, parts: &[(&str, Part)]) -> Result {
         hyle: &folder.join("cable-hyle.sock"),
     };
     let far = FarEnd::start(cable.far, cable.hyle)?;
-    let mut person = start(build, iommu, Some(cable))?;
-    let mut times = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(folder.join(TIMES))
-        .map_err(|e| format!("cannot open {TIMES}: {e}"))?;
+    let mut person = start(build, iommu, &qemu::cable_arguments(Some(cable), iommu))?;
     for (name, part) in parts {
         let start = Instant::now();
         part(&mut person, &far).map_err(|reason| {
@@ -112,18 +115,26 @@ fn use_computer(build: Build, iommu: Iommu, parts: &[(&str, Part)]) -> Result {
             format!("{iommu:?}: {name}: {reason}")
         })?;
         far.check().map_err(|reason| format!("{name}: {reason}"))?;
-        let time = start.elapsed().as_secs_f64();
-        writeln!(times, "{time:6.1} s  {iommu:?}: {name}")
-            .map_err(|e| format!("cannot write {TIMES}: {e}"))?;
+        write_time(&format!("{iommu:?}: {name}"), start.elapsed())?;
     }
     Ok(())
 }
 
+/// Notes how long a part has taken.
+fn write_time(part: &str, time: Duration) -> Result {
+    let mut options = OpenOptions::new();
+    let file = options
+        .append(true)
+        .create(true)
+        .open(work_dir()?.join(TIMES));
+    file.and_then(|mut file| writeln!(file, "{:6.1} s  {part}", time.as_secs_f64()))
+        .map_err(|e| format!("cannot write {TIMES}: {e}"))
+}
+
 /// Turns on a computer, and waits for the first prompt.
-fn start(build: Build, iommu: Iommu, cable: Option<Cable>) -> Result<Person> {
+fn start(build: Build, iommu: Iommu, devices: &[String]) -> Result<Person> {
     let socket = work_dir()?.join("qemu.sock");
     let iso = qemu::build_iso(Image::SystemWithProbe, build)?;
-    let devices = qemu::cable_arguments(cable, iommu);
     let devices: Vec<_> = devices.iter().map(String::as_str).collect();
     let machine = Machine::start_from_disc(&iso, &socket, iommu, &[], &devices)?;
     let mut person = Person::sit_down(machine, iommu, &[], &socket)?;
@@ -491,9 +502,84 @@ fn blocked(person: &mut Person, far: &FarEnd) -> Result {
     check(far.packets() == 0, "a packet has left the computer", &[])
 }
 
+/// QEMU has a TCP of its own, which shares nothing with `smoltcp`. `restrict` keeps it from every real
+/// network. Behind one address, it starts a program for each connection, and the web server is one.
+fn with_the_network_of_qemu() -> Result {
+    let folder = work_dir()?;
+    let mut page = format!("HTTP/1.0 200 OK\r\nContent-Length: {LARGE}\r\n\r\n").into_bytes();
+    page.extend(noise(LARGE));
+    let write = |name: &str, bytes: &[u8]| {
+        let path = folder.join(name);
+        fs::write(&path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    };
+    write("web-page", &page)?;
+    write("web-server.sh", WEB_SERVER.as_bytes())?;
+    // The system says which port is free, and gives it back at once.
+    let port = TcpListener::bind("127.0.0.1:0").and_then(|listener| listener.local_addr());
+    let port = port.map_err(|e| format!("no port is free: {e}"))?.port();
+    let server = format!(
+        "sh {0}/web-server.sh {0}/web-page",
+        folder.display().to_string().replace(',', ",,")
+    );
+    let network = format!(
+        "user,restrict=on,guestfwd=tcp:10.0.2.100:80-cmd:{server},\
+         hostfwd=tcp:127.0.0.1:{port}-10.0.2.15:8080"
+    );
+    let devices = qemu::card_arguments(&network, Iommu::Amd);
+    let mut person = start(Build::Release, Iommu::Amd, &devices)?;
+    let start = Instant::now();
+    wait_for_state(&mut person, READY[0], NETWORK)?;
+    let rows = person.run("ping -c 1 10.0.2.2")?;
+    let is_right = matches!(&rows[..], [row] if is_time(row, "56 bytes from 10.0.2.2: "));
+    check(is_right, "ping", &rows)?;
+    let rows = person.run_within("fetch -o large 10.0.2.100/large", LONG)?;
+    check(rows.is_empty(), "fetch -o", &rows)?;
+    let sum = format!("{:016x}", sum(&noise(LARGE)));
+    person.expect("probe sum /home/large; rm large", &[&sum])?;
+
+    person.type_line("allow listen probe serve 8080 2")?;
+    person.control.press(&["ret"])?;
+    person.wait_for("the program that listens", COMMAND, |rows| {
+        rows.last().is_some_and(|row| row == "listening")
+    })?;
+    let long = noise(300_000);
+    for bytes in [&b"hello"[..], &long] {
+        same(visit(port, bytes), bytes)?;
+    }
+    person.wait_for(
+        "the end of the program",
+        COMMAND,
+        |rows| matches!(rows, [.., served, prompt] if served == "served 2" && prompt == PROMPT),
+    )?;
+    write_time("QEMU's own network", start.elapsed())
+}
+
+/// Connects to a port of this computer, which QEMU passes on to Hyle. Sends the bytes and the end,
+/// and returns what comes until the end.
+fn visit(port: u16, bytes: &[u8]) -> Result<Vec<u8>> {
+    let fail = |e: io::Error| e.to_string();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).map_err(fail)?;
+    stream.set_read_timeout(Some(LONG)).map_err(fail)?;
+    stream.set_write_timeout(Some(LONG)).map_err(fail)?;
+    let mut sender = stream.try_clone().map_err(fail)?;
+    // The program sends everything back while it reads, so somebody has to read here meanwhile.
+    thread::scope(|scope| {
+        let sending = scope.spawn(move || {
+            sender.write_all(bytes)?;
+            sender.shutdown(Shutdown::Write)
+        });
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).map_err(fail)?;
+        let sent = sending.join().map_err(|_| "the sender has panicked")?;
+        sent.map_err(fail)?;
+        Ok(got)
+    })
+}
+
 /// Without a card, there is no server for the network, and everything else is as always.
 fn without_a_card() -> Result {
-    let mut person = start(Build::Release, Iommu::Amd, None)?;
+    let devices = qemu::cable_arguments(None, Iommu::Amd);
+    let mut person = start(Build::Release, Iommu::Amd, &devices)?;
     person.expect(
         "net || echo failed",
         &["net: the network server: not found", "failed"],

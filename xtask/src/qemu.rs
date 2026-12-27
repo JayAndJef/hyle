@@ -992,6 +992,11 @@ pub fn open_window(firmware: Firmware, build: Build, iommu: Iommu, devices: Devi
             .args(["-boot", "d"]);
     }
     qemu.args(devices.on_usb());
+    if devices.has_network {
+        qemu.args(card_arguments("user", iommu));
+    } else {
+        qemu.args(cable_arguments(None, iommu));
+    }
     qemu.args(firmware_arguments(firmware)?);
     let status = qemu
         .status()
@@ -1014,6 +1019,8 @@ pub struct Devices<'a> {
     pub usb_keyboard: bool,
     /// The file with the contents of a USB stick.
     pub stick: Option<&'a Path>,
+    /// There is a network card, and QEMU connects it with the network of this computer.
+    pub has_network: bool,
 }
 
 impl Devices<'_> {
@@ -1088,26 +1095,29 @@ pub struct Cable<'a> {
     pub hyle: &'a Path,
 }
 
-/// Returns the arguments for QEMU that add a network card, or that leave out every card.
+/// Returns the arguments for QEMU that add a network card at this cable, or that leave out every card.
 pub fn cable_arguments(cable: Option<Cable>, iommu: Iommu) -> Vec<String> {
     let Some(Cable { far, hyle }) = cable else {
         return ["-nic", "none"].map(str::to_owned).into();
     };
     // A comma would end the name of the file.
     let name = |path: &Path| path.display().to_string().replace(',', ",,");
+    let (hyle, far) = (name(hyle), name(far));
+    let local = format!("local.type=unix,local.path={hyle}");
+    let remote = format!("remote.type=unix,remote.path={far}");
+    card_arguments(&format!("dgram,{local},{remote}"), iommu)
+}
+
+/// Returns the arguments for QEMU that add a network card, and this at the other end of its cable.
+pub fn card_arguments(other_end: &str, iommu: Iommu) -> Vec<String> {
+    // Without a file for the firmware, nobody else uses the card first.
+    let card =
+        "virtio-net-pci,id=card,netdev=cable,disable-legacy=on,mac=52:54:00:12:34:56,romfile=";
     vec![
         "-netdev".to_owned(),
-        format!(
-            "dgram,id=cable,local.type=unix,local.path={},remote.type=unix,remote.path={}",
-            name(hyle),
-            name(far)
-        ),
+        format!("{other_end},id=cable"),
         "-device".to_owned(),
-        // Without a file for the firmware, nobody else uses the card first.
-        format!(
-            "virtio-net-pci,id=card,netdev=cable,disable-legacy=on,mac=52:54:00:12:34:56,romfile={}",
-            iommu.of_disk()
-        ),
+        format!("{card}{}", iommu.of_disk()),
     ]
 }
 
