@@ -114,7 +114,10 @@ fn main(archive_size: u64) -> u64 {
     let Some(log) = init.start_log() else {
         return NO_LOG;
     };
-    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((3, 9)));
+    assert_eq!(
+        root.versions().map(|(a, b)| (a.get(), b.get())),
+        Ok((3, 10))
+    );
     passed!(
         "archive with {} files, protocols 1 and 2",
         archive.files().count()
