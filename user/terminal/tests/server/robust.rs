@@ -11,7 +11,7 @@ use protocol::terminal::Way;
 use protocol::{Error, Message, ProgramNumber};
 use runtime::stand_in::StandIn;
 
-use crate::common::{BUFFER, INIT, SHELL, UP, World, ctrl};
+use crate::common::{BUFFER, INIT, SHELL, UP, USUAL, World, ctrl};
 
 /// What happens in the random test.
 #[derive(Clone, Debug)]
@@ -65,7 +65,7 @@ fn words() -> impl Strategy<Value = [u64; 4]> {
 /// Bytes that often look like an escape code.
 fn bytes() -> impl Strategy<Value = Vec<u8>> {
     let numbers = select(b"0123456789;;??".to_vec());
-    let letters = select(b"ABCDGdHfJKmhlPXn]\\q ".to_vec());
+    let letters = select(b"ABCDEFGdHfJKLMPSTXmhlrsun@c78]\\q ".to_vec());
     let one = prop_oneof![
         3 => Just(b"\x1b".to_vec()),
         6 => Just(b"\x1b[".to_vec()),
@@ -73,7 +73,16 @@ fn bytes() -> impl Strategy<Value = Vec<u8>> {
         6 => letters.prop_map(|byte| vec![byte]),
         2 => (0_u8..32).prop_map(|byte| vec![byte]),
         6 => any::<u8>().prop_map(|byte| vec![byte]),
-        1 => select(vec!["\u{1b}[?1049h", "\u{1b}[?1049l", "\u{1b}[99999999999999999999A", "🦀"])
+        3 => select(vec![
+            "\u{1b}[?1049h",
+            "\u{1b}[?1049l",
+            "\u{1b}[99999999999999999999A",
+            "\u{1b}[?7l",
+            "\u{1b}[2;3r",
+            "\u{1b}[6n",
+            "🦀",
+            "漢漢漢",
+        ])
             .prop_map(|text| text.into()),
         1 => (any::<u16>(), any::<u16>())
             .prop_map(|(row, column)| format!("\u{1b}[{row};{column}H").into()),
@@ -116,6 +125,10 @@ fn step() -> impl Strategy<Value = Step> {
         6 => (select(vec![SHELL, 31, 32]), bytes())
             .prop_map(|(program, bytes)| Step::Print(program, bytes)),
         6 => vec(any_key(), 1..20).prop_map(Step::Press),
+        // Any mode, also from somebody who may not choose one.
+        3 => (program(), 0_u64..17).prop_map(|(program, mode)| {
+            Step::Send(program, 0x7_0016, [mode, 5, 0, 0], u8::MAX)
+        }),
         1 => select(vec![SHELL, 31, 32, 40]).prop_map(Step::End),
         1 => any::<u64>().prop_map(Step::Signal),
     ]
@@ -198,8 +211,9 @@ proptest! {
         }
         prop_assert_eq!(world.control(INIT, 21), Ok(()));
         let shell = world.program(21);
-        // Ends whatever code somebody has begun, and returns to the first screen.
-        shell.write(b"\x1b\\\x1b[?1049l\x1b[2J\x1b[H\x1b[mx");
+        // `control` has ended whatever code somebody has begun, and it is the first screen.
+        prop_assert_eq!(shell.mode(), Ok((USUAL, 0)));
+        shell.write(b"\x1b[2J\x1b[Hx");
         world.press([UP]);
         prop_assert!(world.grid.row(0).starts_with('x'));
         shell.set_way(Way::Keys).unwrap();

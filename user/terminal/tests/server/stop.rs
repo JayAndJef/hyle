@@ -202,7 +202,7 @@ fn a_program_with_the_keys_is_signalled_for_each_new_one() {
     let editor = world.tool(31);
     let notification = editor.listen(&world);
     // The one at the start.
-    assert!(world.server.signals(notification) >= 1);
+    assert_eq!(world.server.signals(notification), 1);
     editor.set_way(Way::Keys).unwrap();
     for character in ['a', 'b'] {
         let before = world.server.signals(notification);
@@ -241,6 +241,47 @@ fn a_new_notification_replaces_the_old_one() {
     world.press([alt]);
     assert_eq!(world.server.signals(old), before[0]);
     assert!(world.server.signals(new) > before[1]);
+}
+
+/// "Ctrl+C and Ctrl+\ that it has not fetched stay for the new one", also if the old one has ended.
+#[test]
+fn a_stop_stays_for_the_next_controller() {
+    for (last, stop) in [(ctrl('c'), Stop::CtrlC), (ctrl('\\'), Stop::CtrlBackslash)] {
+        for ends in [false, true] {
+            let root = StandIn::root();
+            let world = World::new(&root, 80, 25);
+            // "If both were pressed, the last one counts."
+            world.press([ctrl('c'), ctrl('\\'), last]);
+            if ends {
+                world.end(SHELL);
+            }
+            assert_eq!(world.control(INIT, 21), Ok(()));
+            let new = world.program(21);
+            assert_eq!(new.next_stop(), Ok(Some(stop)), "{ends}");
+            assert_eq!(new.next_stop(), Ok(None));
+            assert_eq!(world.shell().next_stop(), refused(Error::NotAllowed));
+        }
+    }
+}
+
+/// "The Notification that the old one has sent with `listen` is deleted." That of `init` cannot
+/// come back by itself either, if it names the same program again later.
+#[test]
+fn control_deletes_the_notification_of_the_old_controller() {
+    let root = StandIn::root();
+    let world = World::new(&root, 80, 25);
+    let (old, tool) = (world.shell(), world.tool(31));
+    let kept = tool.listen(&world);
+    let gone = old.listen(&world);
+    assert_eq!(world.control(INIT, 21), Ok(()));
+    assert_eq!((world.server.held(gone), world.server.held(kept)), (0, 1));
+    assert_eq!(world.control(INIT, SHELL), Ok(()));
+    let before = world.server.signals(gone);
+    world.press([ctrl('c')]);
+    assert_eq!(world.server.signals(gone), before);
+    let new = old.listen(&world);
+    world.press([ctrl('c')]);
+    assert_eq!(world.server.signals(new), 2);
 }
 
 #[test]

@@ -37,6 +37,63 @@ These are seven steps, but only one small message each. Nobody can type so fast 
 
 **When a tool reads,** the terminal handles the key itself: it shows it, lets the person correct the line, and answers the waiting `read` after Enter. So `cat` needs no code for Backspace.
 
+**When a Unix program such as `vim` reads,** the key becomes bytes at step 4, and a `read` gets them at once. If nobody waits in `read`, the terminal signals those who have [asked whether they can read](../spec/streams.md#requests-that-do-not-wait).
+
+## One queue for three ways of reading
+
+The terminal keeps what was typed as keys, and next to each key which bytes it stands for. [All three ways of reading](../spec/terminal.md#three-ways-of-reading) use this one queue. So a program can change the way at any time, and nothing gets lost.
+
+A number says how many keys at the start of the queue are finished. `read` returns only those. By lines, they are the finished lines. As bytes, all keys are finished. While a program reads by keys, none are.
+
+| Change | What happens to the queue |
+|---|---|
+| Lines to bytes | All keys are finished. A Ctrl+D stands for the byte 4 now |
+| Bytes to lines | All keys stay finished, and a line ends behind the last one. The answers of the terminal go |
+| Either to keys | None are finished. The answers of the terminal go |
+| Keys to either | The queue is emptied, and each key is typed again |
+
+**Example:** the terminal reads as bytes. Somebody presses `a` and Up, and nobody reads.
+
+| Step | The queue | `read` would return |
+|---|---|---|
+| Both keys are pressed | `a`, Up | `a` and `ESC [ A` |
+| The shell calls `set_keys(1)` | `a`, Up | Nothing, so it waits |
+| The shell calls `next_key` | Up | Nothing |
+| The shell calls `set_keys(0)` | Up | `ESC [ A` |
+
+**An answer of the terminal is in the queue too,** such as the place of the cursor. Nobody has pressed it, so it is marked, and only a program that reads as bytes ever gets it. Each of its bytes takes the place of one key. The terminal answers in the middle of a `write`, before it looks at the next byte, because that one can move the cursor.
+
+## How wide a character is
+
+A Unix program works out by itself where the cursor is, with the function `wcwidth` of its library `musl`. If the terminal counted in another way, the text of `vim` would be in the wrong places. So the terminal has the widths of `musl` 1.2.6 as two lists, in `crates/protocol/src/terminal/widths.rs`, where `edit` and the shell use them too. They were made from the answers of that function for all characters. A new `musl` needs new lists.
+
+**A wide character takes two cells:** the first one has the character, and the second one a space. Nothing else marks them. Before the terminal changes a cell, it looks whether the one to the left has a wide character. If so, that one becomes a space.
+
+`screen` knows nothing of this. Its font has no wide characters, so it draws a box, and then the empty cell.
+
+## How much one request can cost
+
+A program can print 65,536 bytes with one `write`, and some codes have only 2 or 3 bytes and change the whole screen. Two things keep that small:
+
+- **Moving rows moves no cells.** The terminal keeps a list of which row is where, and changes only this list. A row that is kept for scrolling back is copied once.
+- **An empty row is not emptied again.** So whoever wants to make work must first print into each row.
+
+Measured on the host in a release build, with 120 × 33 cells: the slowest of 18 texts takes 0.04 s for a whole request. It has `ESC [ 99 S` again and again. Nobody has measured it in Hyle.
+
+## Who can have what
+
+A terminal serves 256 programs, but a program has only 255 slots, and its memory has a limit.
+
+| What | How many | Without one |
+|---|---|---|
+| Buffers with 16 Pages | 32 | The next ones have 1 Page. So all buffers together have at most 736 Pages |
+| Slots for `listen` of [streams](../spec/streams.md#listen) | 192 | `LimitReached` |
+| Slots for [the terminal's own `listen`](../spec/terminal.md#listen) | 28, and the last one only for the controller | `LimitReached` |
+
+Both kinds of `listen` have slots of their own. A Unix program that waits for several things needs the first kind. The second one is for shells and for programs that read by keys. The last slot is kept for the controller, because a shell that hears of no key is of no use.
+
+If the memory of the server is nearly used up, whatever needs a place in a list fails with `LimitReached`. The server goes on, and so does everybody who has a place.
+
 ## Who obeys which setting
 
 [The settings of the user](../spec/settings.md#settings-of-the-user) are in one file, but no server reads files. `init` reads it with the crate `settings`, and puts a word onto the [start page](../spec/start-page.md#settings-for-servers) of the program that needs it.
@@ -72,6 +129,8 @@ The terminal knows the key, but not what runs. The shell knows what runs, but do
 1. The terminal shows `^C`, forgets the unfinished line, and signals the shell. This is `next_stop`, and not a key.
 2. The shell waits for this signal and for the end of the program with one Notification. It ends the program with `stop`. In a pipeline, it stops all programs that still run, the last one first. Otherwise a program could read the end of its pipe and still print something.
 3. The shell asks for keys again. With that, the terminal forgets a Ctrl+C that came too late, so it cannot hit the next command.
+
+**A Unix program can switch this off** with `set_mode`. Ctrl+C is then the byte 3, as `vim` wants it. The mode belongs to the terminal, and stays when the program ends. So the controller has to call `set_mode` afterwards, which also brings the screen back to its normal state. [The page of the shell](../spec/shell.md) says that it does so after each line.
 
 A program with a higher priority than the shell could hold this up. The tools have priority 20 and the shell 40, so `spin` cannot.
 

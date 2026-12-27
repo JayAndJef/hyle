@@ -63,6 +63,24 @@ impl Paper {
     }
 }
 
+/// "The widths are those of `musl`, so that programs and the terminal agree."
+///
+/// The three numbers come from a program in C that was linked with `wcwidth.c` of `musl` 1.2.6,
+/// and that has asked for every character in turn. It took -1 for 0, because the terminal shows
+/// neither. The last number is a checksum of all answers (FNV-1a, one byte for each).
+#[test]
+fn every_width_is_that_of_musl() {
+    let (mut none, mut wide, mut sum) = (0, 0, 0xcbf2_9ce4_8422_2325_u64);
+    for character in '\0'..=char::MAX {
+        let width = width(character);
+        none += u32::from(width == 0);
+        wide += u32::from(width == 2);
+        sum = (sum ^ width as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    assert_eq!((none, wide), (2_336, 181_881));
+    assert_eq!(sum, 0x8fae_f120_b61a_27b6);
+}
+
 #[test]
 fn a_space_of_another_kind_is_a_character() {
     let mut paper = Paper::new(4, 1);
@@ -165,8 +183,13 @@ fn the_look_changes() {
     };
     assert_eq!(look("\x1b[38;5;200;48;5;m"), many);
     assert_eq!(look("\x1b[90m").colour, 8);
-    // The numbers for red, green and blue are no codes. What follows them counts.
-    assert_eq!(look("\x1b[38;2;4;7;31;1m"), bold);
+    // The numbers for red, green and blue are no codes. What follows them counts. The dark grey
+    // 233 has 18 of each, and is closer than black or the darkest blue of the cube.
+    let grey = Cell {
+        colour: 233,
+        ..bold
+    };
+    assert_eq!(look("\x1b[38;2;4;7;31;1m"), grey);
     // Unknown ones do not keep the others from working.
     assert_eq!(look("\x1b[3;1;58m"), bold);
     for ignored in ["38;5;256", "38", "38;5", "48;2;1", "38;9", "4:3", "38:5:1"] {
@@ -182,9 +205,9 @@ fn other_codes_are_ignored_as_a_whole() {
         "\x1b]0;a title\x1b\\",
         "\x1bPabc\x1b\\",
         "\x1b_abc\x1b\\",
-        "\x1bc",
+        "\x1b=",
         "\x1b(B",
-        "\x1b[5@",
+        "\x1b[?5@",
         "\x1b[?2004h",
         "\x1b[25h",
         "\x1b[>4;2m",
@@ -394,11 +417,16 @@ proptest! {
     fn wrong_bytes_become_replacement_characters(bytes in text_bytes()) {
         let mut paper = Paper::new(200, 1);
         paper.print(&bytes).print([0]);
-        let expected: String = String::from_utf8_lossy(&bytes)
-            .chars()
-            .filter(|character| !character.is_control())
-            .collect();
-        prop_assert_eq!(paper.rows().remove(0), expected);
+        // One without a width is not shown, and behind a wide one is an empty column.
+        let mut expected = String::new();
+        for character in String::from_utf8_lossy(&bytes).chars() {
+            match width(character) {
+                0 => {}
+                1 => expected.push(character),
+                _ => expected.extend([character, ' ']),
+            }
+        }
+        prop_assert_eq!(paper.rows().remove(0), expected.trim_end_matches(' '));
     }
 
     #[test]

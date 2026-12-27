@@ -57,10 +57,15 @@ fn backspace_removes_whole_characters() {
     let root = StandIn::root();
     let world = World::new(&root, 20, 3);
     world.enter("aé漢🦀");
-    assert_eq!(world.grid.row(0), "aé漢🦀");
+    // The last two take two columns each. The second one of them is empty.
+    assert_eq!(world.grid.row(0), "aé漢 🦀");
+    assert_eq!(world.grid.cursor(), (0, 6, true));
+    world.press([BACKSPACE]);
+    assert_eq!(world.grid.row(0), "aé漢");
     assert_eq!(world.grid.cursor(), (0, 4, true));
-    world.press([BACKSPACE, BACKSPACE]);
+    world.press([BACKSPACE]);
     assert_eq!(world.grid.row(0), "aé");
+    assert_eq!(world.grid.cursor(), (0, 2, true));
     world.press([ENTER]);
     assert_eq!(world.shell().read_text(100), "aé\n");
 }
@@ -436,8 +441,8 @@ fn characters_that_do_not_fit_are_ignored() {
     assert_eq!(line, format!("{start}y\n"));
 }
 
-/// Ctrl+D needs no byte, so the line can have 1,024 others. The page does not say whether the
-/// server still keeps one free for the byte 10.
+/// "A line can have 1,024 bytes together with the byte 10, so Enter always fits." Nobody knows
+/// before that it will be Ctrl+D, which needs no byte.
 #[test]
 fn a_full_line_can_be_finished_with_ctrl_d() {
     let root = StandIn::root();
@@ -445,7 +450,7 @@ fn a_full_line_can_be_finished_with_ctrl_d() {
     world.enter(&"x".repeat(MAX_LINE + 10));
     world.press([ctrl('d')]);
     let count = world.shell().read_text(BUFFER).len();
-    assert!((MAX_LINE - 1..=MAX_LINE).contains(&count), "{count}");
+    assert_eq!(count, MAX_LINE - 1);
 }
 
 #[test]

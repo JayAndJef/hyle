@@ -8,7 +8,7 @@ use runtime::stand_in::StandIn;
 use crate::common::{ENTER, INIT, PAGE_DOWN, PAGE_UP, SHELL, UP, World, key, keys};
 
 /// Prints text on an empty screen. Returns the rows, and row and column of the cursor.
-fn shown(columns: u64, rows: u64, text: &str) -> (Vec<String>, (usize, usize)) {
+pub fn shown(columns: u64, rows: u64, text: &str) -> (Vec<String>, (usize, usize)) {
     let root = StandIn::root();
     let world = World::new(&root, columns, rows);
     world.shell().print(text);
@@ -20,7 +20,7 @@ fn shown(columns: u64, rows: u64, text: &str) -> (Vec<String>, (usize, usize)) {
 /// Prints text on a screen with 10 columns and 4 rows, which must then show these rows and have
 /// the cursor there.
 #[track_caller]
-fn check(text: &str, rows: [&str; 4], cursor: (usize, usize)) {
+pub fn check(text: &str, rows: [&str; 4], cursor: (usize, usize)) {
     let (found, place) = shown(10, 4, text);
     assert_eq!(found, rows, "{text:?}");
     assert_eq!(place, cursor, "{text:?}");
@@ -38,9 +38,10 @@ fn first_cell(text: &str) -> Cell {
 const FULL: &str = "aaaaaaaaaa\nbbbbbbbbbb\ncccccccccc\ndddddddddd";
 
 #[test]
-fn every_character_takes_one_column() {
+fn a_character_takes_one_column_or_two_or_none() {
     check("abc", ["abc", "", "", ""], (0, 3));
-    check("é漢🦀\u{301}x", ["é漢🦀\u{301}x", "", "", ""], (0, 5));
+    // The wide ones have an empty column behind them, and the accent is not shown.
+    check("é漢🦀\u{301}x", ["é漢 🦀 x", "", "", ""], (0, 6));
 }
 
 #[test]
@@ -77,12 +78,13 @@ fn all_tabs_of_a_wide_row_are_multiples_of_8() {
     assert_eq!(rows[1], "1234567 8");
 }
 
-/// The row has no such column. The page does not say where the cursor goes, only that a tab
-/// prints nothing.
+/// "To the next column that is a multiple of 8, or to the last one."
 #[test]
-fn a_tab_near_the_end_of_a_row_prints_nothing() {
-    let (rows, _) = shown(5, 2, "ab\t");
-    assert_eq!(rows, ["ab", ""]);
+fn a_tab_near_the_end_of_a_row_goes_to_the_last_column() {
+    let (rows, cursor) = shown(5, 2, "ab\t");
+    assert_eq!((rows, cursor), (vec!["ab".into(), String::new()], (0, 4)));
+    let (rows, _) = shown(5, 2, "ab\tc");
+    assert_eq!(rows, ["ab  c", ""]);
 }
 
 #[test]
@@ -131,7 +133,7 @@ fn characters_and_codes_can_be_split_anywhere() {
         for bytes in text.as_bytes().chunks(part) {
             shell.write(bytes);
         }
-        assert_eq!(world.grid.rows(), ["é漢🦀x", "  y", "", ""]);
+        assert_eq!(world.grid.rows(), ["é漢 🦀 x", "  y", "", ""]);
         let look = Cell {
             colour: 1,
             bold: true,
@@ -308,7 +310,7 @@ fn a_code_hides_and_shows_the_cursor() {
     assert_eq!(world.grid.cursor(), (0, 3, true));
 }
 
-/// As on other systems, the cursor is where it was after the way back.
+/// The cursor is where it was after the way back.
 #[test]
 fn there_is_a_second_screen() {
     let root = StandIn::root();
@@ -338,42 +340,37 @@ fn there_is_a_second_screen() {
 #[test]
 fn other_codes_are_ignored_as_a_whole() {
     for code in [
+        // These are answered only while the terminal reads as bytes. Nothing is ever shown.
         "[5n",
         "[6n",
         "[c",
+        "[0n",
         "[>c",
+        "[=c",
         "[4h",
         "[4l",
-        "[?7h",
-        "[?7l",
+        "[7h",
+        "[7l",
         "[?1h",
+        "[?25;1c",
         "[?2004h",
-        "[1;3r",
-        "[2L",
-        "[2M",
-        "[2P",
-        "[2@",
-        "[2X",
-        "[2S",
-        "[2T",
-        "[s",
-        "[u",
-        "[2E",
-        "[2F",
+        // A region needs two rows.
+        "[2;2r",
+        "[3;2r",
+        "[?1;3r",
         "[3g",
         "[!p",
         "[2 q",
+        "[2 @",
         "[4J",
         "[3K",
-        "7",
-        "8",
+        "[a",
+        "[2Z",
+        "[2b",
         "=",
         ">",
-        "c",
-        "D",
-        "E",
-        "M",
         "H",
+        "Z",
         "(B",
         "(0",
         ")0",
@@ -394,13 +391,114 @@ fn other_codes_are_ignored_as_a_whole() {
     }
 }
 
-/// Its numbers must not count as looks of their own.
+/// "It ignores every other code as a whole, also one with more than 32 numbers."
 #[test]
-fn a_colour_of_three_numbers_is_ignored_as_a_whole() {
-    for code in ["[38;2;31;1;4m", "[48;2;7;41;1m"] {
-        let cell = first_cell(&format!("\u{1b}{code}x"));
-        assert_eq!(cell, Cell::new('x'), "{code}");
+fn a_code_with_more_than_32_numbers_is_ignored() {
+    let bold = Cell {
+        bold: true,
+        ..Cell::new('x')
+    };
+    for (count, cell) in [
+        (31, bold),
+        (32, bold),
+        (33, Cell::new('x')),
+        (500, Cell::new('x')),
+    ] {
+        let numbers = vec!["1"; count].join(";");
+        assert_eq!(first_cell(&format!("\u{1b}[{numbers}mx")), cell, "{count}");
     }
+}
+
+/// Red, green and blue of a colour, as [the screen](screen.md) lists them: "16 to 231 are a cube
+/// with 6 steps each of red, green and blue. 232 to 255 are greys", with "the numbers that
+/// terminals use on other systems".
+fn parts(colour: u8) -> [i32; 3] {
+    const STEPS: [i32; 6] = [0, 95, 135, 175, 215, 255];
+    if colour >= 232 {
+        return [8 + 10 * i32::from(colour - 232); 3];
+    }
+    let place = usize::from(colour - 16);
+    [place / 36, place / 6 % 6, place % 6].map(|step| STEPS[step])
+}
+
+/// "`38;2;R;G;B` and `48;2;R;G;B` choose the colour that comes closest."
+#[test]
+fn a_colour_of_three_numbers_becomes_the_closest_one() {
+    let distance = |a: [i32; 3], b: [i32; 3]| -> i32 {
+        let parts = a.into_iter().zip(b);
+        parts.map(|(a, b)| (a - b) * (a - b)).sum()
+    };
+    let steps = [
+        0, 1, 4, 31, 47, 48, 95, 100, 115, 128, 155, 200, 235, 243, 254, 255,
+    ];
+    let root = StandIn::root();
+    let world = World::new(&root, 10, 4);
+    let shell = world.shell();
+    for red in steps {
+        for green in steps {
+            for blue in steps {
+                let wanted = [red, green, blue];
+                shell.print(&format!(
+                    "\u{1b}[H\u{1b}[m\u{1b}[38;2;{red};{green};{blue}mx\u{1b}[m\u{1b}[48;2;{red};{green};{blue}mx"
+                ));
+                let (front, back) = (world.grid.cell(0, 0), world.grid.cell(0, 1));
+                // The first 16 have no exact colours, so one of them can only be black or white.
+                let best = (16..=255)
+                    .map(|colour| distance(parts(colour), wanted))
+                    .min();
+                for colour in [front.colour, back.behind] {
+                    let found = match colour {
+                        0 => [0; 3],
+                        15 => [255; 3],
+                        16.. => parts(colour),
+                        _ => panic!("{colour} for {wanted:?}"),
+                    };
+                    assert_eq!(
+                        Some(distance(found, wanted)),
+                        best,
+                        "{colour} for {wanted:?}"
+                    );
+                }
+                assert_eq!(
+                    front,
+                    Cell {
+                        colour: front.colour,
+                        ..Cell::new('x')
+                    }
+                );
+                assert_eq!(
+                    back,
+                    Cell {
+                        behind: back.behind,
+                        ..Cell::new('x')
+                    }
+                );
+            }
+        }
+    }
+}
+
+/// Its numbers must not count as looks of their own, and what stands behind them counts.
+#[test]
+fn the_three_numbers_of_a_colour_are_no_looks() {
+    let cell = first_cell("\u{1b}[38;2;31;1;4mx");
+    // The grey with 8 of each is the closest one.
+    assert_eq!(
+        (cell.colour, cell.bold, cell.underlined),
+        (232, false, false)
+    );
+    let cell = first_cell("\u{1b}[48;2;7;41;1mx");
+    assert_eq!((cell.colour, cell.exchanged, cell.bold), (7, false, false));
+    let cell = first_cell("\u{1b}[1;38;2;255;0;0;4;48;2;0;0;255;7mx");
+    let all = Cell {
+        colour: 196,
+        behind: 21,
+        bold: true,
+        underlined: true,
+        exchanged: true,
+        ..Cell::new('x')
+    };
+    assert_eq!(cell, all);
 }
 
 /// `draw` takes at most 8,192 cells, and this screen has 12,000. The screen on paper refuses
@@ -444,22 +542,20 @@ fn shift_with_page_up_scrolls_through_old_rows() {
     print_numbers(&world, 50);
     let end = ["47", "48", "49", ""];
     assert_eq!(world.grid.rows(), end);
-    let mut top = 47;
-    // Nobody says how far one key goes. But it goes further back, and shows rows as they were.
+    let mut top: usize = 47;
+    // "Scrolls by one screen", which has four rows here.
     while top > 0 {
         world.press([PAGE_UP]);
         let rows = world.grid.rows();
-        let new: usize = rows[0].parse().unwrap();
-        assert!(new < top, "{new} after {top}");
-        top = new;
+        top = top.saturating_sub(4);
         let expected: Vec<_> = (top..top + 4).map(|number| number.to_string()).collect();
-        assert_eq!(rows[..3], expected[..3]);
+        assert_eq!(rows, expected);
     }
     world.press([PAGE_UP]);
     assert_eq!(world.grid.rows(), ["0", "1", "2", "3"]);
     // And all the way back.
     world.press([PAGE_DOWN]);
-    assert_ne!(world.grid.rows(), ["0", "1", "2", "3"]);
+    assert_eq!(world.grid.rows(), ["4", "5", "6", "7"]);
     world.press([PAGE_DOWN; 50]);
     assert_eq!(world.grid.rows(), end);
     assert_eq!(world.grid.cursor(), (3, 0, true));
@@ -484,7 +580,7 @@ fn any_other_key_leads_back_to_the_end() {
     }
 }
 
-/// The page does not say whether the 1,000 lines include those on the screen.
+/// "Through the last 1,000 lines that have left it at the top."
 #[test]
 fn the_last_1000_lines_can_be_seen_again() {
     let root = StandIn::root();
@@ -493,8 +589,7 @@ fn the_last_1000_lines_can_be_seen_again() {
     world.press([PAGE_UP; 1_500]);
     let top: usize = world.grid.row(0).parse().unwrap();
     // There were 1,501 rows, and the last 4 are on the screen.
-    let first = 1_501 - 4 - MAX_LINES_BACK;
-    assert!((first..=first + 4).contains(&top), "{top}");
+    assert_eq!(top, 1_501 - 4 - MAX_LINES_BACK);
 }
 
 /// Rows keep their looks.

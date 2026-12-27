@@ -1,5 +1,5 @@
-//! Random keys for several programs that read in both ways, compared with a list of lines and a
-//! list of keys.
+//! Random keys for several programs that read in all three ways, compared with a list of what was
+//! typed and a list of keys.
 
 use std::collections::VecDeque;
 
@@ -12,14 +12,16 @@ use protocol::keyboard::{Key, KeyCode, Special};
 use protocol::terminal::{MAX_WAITING, Stop, Way};
 use runtime::stand_in::StandIn;
 
+use crate::bytes::expected;
 use crate::common::{
-    BACKSPACE, ENTER, INIT, PAGE_DOWN, PAGE_UP, Program, Reading, UP, World, ctrl, key, refused,
+    BACKSPACE, ENTER, ENTER_IS_10, INIT, LINES, PAGE_DOWN, PAGE_UP, Program, Reading, STOPS, UP,
+    USUAL, World, ctrl, key, refused,
 };
 
 /// A key that waits for a program.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Expected {
-    /// It was pressed while a program had the keys.
+    /// It was pressed while a program had the keys, or while the terminal read as bytes.
     Pressed(Key),
     /// It was a character of a line, or Enter. The page does not say whether it still says that
     /// Shift was held down.
@@ -70,35 +72,42 @@ impl Expected {
 enum Stopped {
     /// This.
     Is(Option<Stop>),
-    /// The page does not say it, because there was no controller, or a new one has come.
+    /// The page does not say it, because there was no controller when somebody pressed the keys.
     Unsure,
 }
 
-/// A finished line.
+/// Something that was typed and that nobody has read.
 #[derive(Clone, Debug)]
-struct Line {
-    /// What is left of it, with the byte 10 if it has one.
-    text: Vec<u8>,
-    /// Whether Ctrl+D has finished it.
-    has_end: bool,
+struct Item {
+    /// What it is for a program that reads by keys.
+    key: Expected,
+    /// The bytes of it that are left. A Ctrl+D has none, as long as the terminal reads by lines.
+    bytes: Vec<u8>,
+    /// Whether some of its bytes were read.
+    is_started: bool,
+    /// Whether a line ends behind it.
+    ends_line: bool,
+    /// Whether the terminal has read as bytes since it was typed. The page does not say whether the
+    /// lines from before are still lines then, or whether a byte 10 ends one.
+    is_raw: bool,
 }
 
 /// The input of the terminal as the page describes it.
 #[derive(Clone, Debug)]
 struct Model {
     controller: Option<u64>,
+    /// How the terminal works, as for `set_mode`.
+    mode: u64,
     /// The program that has the keys.
     owner: Option<u64>,
     /// What this program has not fetched.
     keys: VecDeque<Expected>,
-    /// The finished lines that nobody has read.
-    lines: VecDeque<Line>,
-    /// The unfinished line.
-    line: String,
+    /// What was typed and not read, if no program has the keys.
+    typed: VecDeque<Item>,
+    /// How many of them are finished, so that `read` returns them.
+    finished: usize,
     /// Who waits, and for how many bytes at most.
     waiting: VecDeque<(u64, usize)>,
-    /// Who has got something since the last comparison.
-    given: Vec<(u64, Vec<u8>)>,
     stopped: Stopped,
     /// Whether the controller must have been signalled since the last comparison.
     signals_controller: bool,
@@ -112,17 +121,22 @@ impl Model {
     fn new() -> Self {
         Self {
             controller: None,
+            mode: USUAL,
             owner: None,
             keys: VecDeque::new(),
-            lines: VecDeque::new(),
-            line: String::new(),
+            typed: VecDeque::new(),
+            finished: 0,
             waiting: VecDeque::new(),
-            given: Vec::new(),
-            stopped: Stopped::Unsure,
+            stopped: Stopped::Is(None),
             signals_controller: false,
             signals_owner: false,
             is_open: false,
         }
+    }
+
+    /// Whether the mode has this bit.
+    fn has(&self, bit: u64) -> bool {
+        self.mode & bit != 0
     }
 
     /// Somebody wants to stop the running program.
@@ -130,6 +144,8 @@ impl Model {
         if self.controller.is_some() {
             self.stopped = Stopped::Is(Some(stop));
             self.signals_controller = true;
+        } else {
+            self.stopped = Stopped::Unsure;
         }
     }
 
@@ -139,13 +155,76 @@ impl Model {
             return;
         }
         if self.owner.is_none() {
-            return self.press_in_line(key);
+            return self.type_key(key);
         }
         if key == ctrl('\\') && self.owner != self.controller {
             return self.stop(Stop::CtrlBackslash);
         }
         self.keys.push_back(Expected::Pressed(key));
         self.signals_owner = true;
+    }
+
+    /// Somebody presses a key while no program reads by keys.
+    fn type_key(&mut self, key: Key) {
+        if self.has(LINES) {
+            self.press_in_line(key);
+        } else {
+            self.press_as_bytes(key);
+        }
+    }
+
+    /// Adds something that was typed.
+    fn add(&mut self, key: Expected, bytes: Vec<u8>) {
+        let is_raw = !self.has(LINES);
+        self.typed.push_back(Item {
+            key,
+            bytes,
+            is_started: false,
+            ends_line: false,
+            is_raw,
+        });
+        if is_raw {
+            self.finished = self.typed.len();
+        }
+    }
+
+    /// Somebody presses a key while the terminal reads as bytes.
+    fn press_as_bytes(&mut self, key: Key) {
+        let is = |character| {
+            let held = Key {
+                shift: false,
+                ..key
+            };
+            [ctrl(character), ctrl(character.to_ascii_uppercase())].contains(&held)
+        };
+        let stops = [('c', self.has(STOPS)), ('\\', true)];
+        let stops = stops.map(|(character, stops)| stops && is(character));
+        // What does Alt change about the two keys that stop a program?
+        let without_alt =
+            KeyCode::Character('c') == key.code || KeyCode::Character('\\') == key.code;
+        self.is_open |= key.alt && key.ctrl && without_alt;
+        match stops {
+            [true, _] => return self.stop(Stop::CtrlC),
+            [_, true] => return self.stop(Stop::CtrlBackslash),
+            _ => {}
+        }
+        match expected(key, self.has(ENTER_IS_10)) {
+            None => self.is_open = true,
+            Some(bytes) if bytes.is_empty() => {}
+            Some(bytes) => self.add(Expected::Pressed(key), bytes),
+        }
+    }
+
+    /// Returns the characters of the unfinished line.
+    fn line(&self) -> String {
+        let line = self.typed.iter().skip(self.finished);
+        let bytes = line.flat_map(|item| item.bytes.clone()).collect();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// Removes characters from the end of the unfinished line, until it has only so many.
+    fn shorten(&mut self, count: usize) {
+        self.typed.truncate(self.finished + count);
     }
 
     /// Somebody presses a key while the terminal reads by lines.
@@ -156,22 +235,37 @@ impl Model {
         if key.alt || character == '\u{1b}' {
             return;
         }
+        let count = self.typed.len() - self.finished;
         if key.ctrl {
             match character.to_ascii_lowercase() {
-                'h' => drop(self.line.pop()),
-                'u' => self.line.clear(),
+                'h' => self.shorten(count.saturating_sub(1)),
+                'u' => self.shorten(0),
                 'w' => {
-                    let words = self.line.trim_end_matches(' ');
-                    // Is a tab a part of a word? And what are spaces without a word?
+                    let line = self.line();
+                    let words = line.trim_end_matches(' ');
+                    // Is a tab a part of a word, or a byte below 32? And what are spaces without a
+                    // word?
                     self.is_open |=
-                        self.line.contains('\t') || (words.is_empty() && !self.line.is_empty());
+                        line.contains(char::is_control) || (words.is_empty() && !line.is_empty());
                     let start = words.rfind(' ').map_or(0, |space| space + 1);
-                    self.line.truncate(start);
+                    self.shorten(line[..start].chars().count());
                 }
-                'd' => self.finish(true),
-                'c' => {
-                    self.line.clear();
+                'd' => {
+                    self.add(Expected::End, Vec::new());
+                    self.finish();
+                }
+                'c' if self.has(STOPS) => {
+                    self.shorten(0);
                     self.stop(Stop::CtrlC);
+                }
+                // Otherwise, "Ctrl+C is the character 3".
+                'c' => self.add(Expected::Pressed(key), vec![3]),
+                // "That does not finish the line, but Ctrl+J does." Does it do so too if Enter
+                // finishes the line?
+                'j' if self.has(ENTER_IS_10) => self.is_open = true,
+                'j' => {
+                    self.add(Expected::Pressed(key), vec![10]);
+                    self.finish();
                 }
                 '\\' => self.stop(Stop::CtrlBackslash),
                 _ => {}
@@ -179,36 +273,119 @@ impl Model {
             return;
         }
         match character {
-            '\u{8}' => drop(self.line.pop()),
-            '\n' => {
-                self.line.push('\n');
-                self.finish(false);
+            '\u{8}' => self.shorten(count.saturating_sub(1)),
+            '\n' if self.has(ENTER_IS_10) => {
+                self.add(Expected::Typed('\n'), vec![10]);
+                self.finish();
             }
-            _ => self.line.push(character),
+            '\n' => self.add(Expected::Typed('\n'), vec![13]),
+            _ => self.add(Expected::Typed(character), character.to_string().into()),
         }
     }
 
     /// The line is finished.
-    fn finish(&mut self, has_end: bool) {
-        let text = std::mem::take(&mut self.line).into_bytes();
-        self.lines.push_back(Line { text, has_end });
-        self.give();
+    fn finish(&mut self) {
+        self.finished = self.typed.len();
+        if let Some(last) = self.typed.back_mut() {
+            last.ends_line = true;
+        }
     }
 
-    /// Gives lines to those who wait, as long as there are both.
-    fn give(&mut self) {
-        while self.owner.is_none() && !self.lines.is_empty() {
-            let Some((program, most)) = self.waiting.pop_front() else {
-                return;
-            };
-            let line = &mut self.lines[0];
-            let count = most.min(line.text.len());
-            let text = line.text.drain(..count).collect();
-            if line.text.is_empty() {
-                self.lines.pop_front();
+    /// Whether `read` would not wait.
+    fn is_readable(&self) -> bool {
+        self.owner.is_none() && self.finished > 0
+    }
+
+    /// Returns how many bytes `read` may return, if it does not wait and asks for `most`. Mostly
+    /// that is only one number.
+    fn counts(&self, most: usize) -> Vec<usize> {
+        let mut counts = Vec::new();
+        let mut count = 0;
+        for item in self.typed.iter().take(self.finished) {
+            count += item.bytes.len();
+            if !self.has(LINES) {
+                // "There can be fewer than the program has asked for, also if more follow."
+                return (1..=most.min(self.bytes_left())).collect();
             }
-            self.given.push((program, text));
+            if item.ends_line || (item.is_raw && item.bytes.ends_with(b"\n")) {
+                counts.push(count.min(most));
+                if !item.is_raw || count >= most {
+                    break;
+                }
+            }
         }
+        counts
+    }
+
+    /// Returns how many finished bytes there are.
+    fn bytes_left(&self) -> usize {
+        let finished = self.typed.iter().take(self.finished);
+        finished.map(|item| item.bytes.len()).sum()
+    }
+
+    /// Somebody has read so many bytes. Returns what they must be.
+    fn take(&mut self, count: usize) -> Vec<u8> {
+        let mut taken = Vec::new();
+        while let Some(item) = self.typed.front_mut().filter(|_| self.finished > 0) {
+            // The end alone is 0 bytes. Behind text, it only finishes the line.
+            let is_end = item.bytes.is_empty();
+            if !is_end && taken.len() == count {
+                break;
+            }
+            let here = (count - taken.len()).min(item.bytes.len());
+            taken.extend(item.bytes.drain(..here));
+            item.is_started = true;
+            if !item.bytes.is_empty() {
+                break;
+            }
+            let ends_line = item.ends_line;
+            self.typed.pop_front();
+            self.finished -= 1;
+            if is_end || (ends_line && taken.len() == count) {
+                break;
+            }
+        }
+        taken
+    }
+
+    /// The mode changes.
+    fn set_mode(&mut self, mode: u64) {
+        let had_lines = self.has(LINES);
+        self.mode = mode;
+        // While a program reads by keys, nothing else is there.
+        match (had_lines, self.has(LINES)) {
+            // "What was typed and not read can be read at once, also the unfinished line. A Ctrl+D
+            // that nobody has read becomes the byte 4."
+            (true, false) => {
+                for item in &mut self.typed {
+                    item.is_raw = true;
+                    if item.key == Expected::End {
+                        item.bytes = vec![4];
+                    }
+                }
+                self.finished = self.typed.len();
+            }
+            // "Unread bytes stay as they are, and count as finished."
+            (false, true) => self.finish(),
+            _ => {}
+        }
+    }
+
+    /// "All that was typed and that nobody has read is gone, in all three ways of reading."
+    fn forget(&mut self) {
+        self.keys.clear();
+        self.typed.clear();
+        self.finished = 0;
+    }
+
+    /// Makes sure that these bytes may be the answer to a program that asks for `most`.
+    fn check_read(&mut self, most: usize, bytes: &[u8]) {
+        let counts = self.counts(most);
+        assert!(
+            counts.contains(&bytes.len()),
+            "{bytes:?}, but {counts:?} bytes are possible: {self:?}"
+        );
+        assert_eq!(self.take(bytes.len()), bytes);
     }
 
     /// Whoever sends a request does not wait for an older one any more.
@@ -221,22 +398,23 @@ impl Model {
     /// A program gets the keys, from now on or from another one.
     fn take_keys(&mut self, program: u64) {
         if self.owner.is_none() {
-            for line in self.lines.drain(..) {
-                let text = String::from_utf8(line.text).unwrap();
-                self.keys.extend(text.chars().map(Expected::Typed));
-                self.keys.extend(line.has_end.then_some(Expected::End));
-            }
-            self.keys.extend(self.line.drain(..).map(Expected::Typed));
+            self.keys.extend(self.typed.drain(..).map(|item| item.key));
+            self.finished = 0;
         }
         self.owner = Some(program);
         self.signals_owner |= !self.keys.is_empty();
     }
 
-    /// The terminal reads by lines again.
+    /// The terminal reads by lines or as bytes again.
     fn leave_keys(&mut self) {
         self.owner = None;
         for key in std::mem::take(&mut self.keys) {
-            self.press_in_line(key.key());
+            let count = self.typed.len();
+            self.type_key(key.key());
+            // What was unsure about it before still is.
+            if !matches!(key, Expected::Pressed(_)) && self.typed.len() > count {
+                self.typed[count].key = key;
+            }
         }
     }
 
@@ -247,11 +425,10 @@ impl Model {
         !trial.is_open
     }
 
-    /// Returns whether the rest of a line begins within a character. The page does not say which
-    /// key that would be.
-    fn is_within_character(&self) -> bool {
-        let line = self.lines.front();
-        line.is_some_and(|line| std::str::from_utf8(&line.text).is_err())
+    /// Returns whether somebody has read only a part of a key. The page does not say which key the
+    /// rest would be.
+    fn is_within_key(&self) -> bool {
+        self.typed.front().is_some_and(|item| item.is_started)
     }
 }
 
@@ -395,11 +572,9 @@ impl<'w, 'r> Both<'w, 'r> {
     fn read(&mut self, index: usize, most: usize) {
         self.speak(index);
         let number = self.number(index).unwrap();
-        self.model.waiting.push_back((number, most));
-        self.model.give();
-        let is_refused = self.model.waiting.len() > MAX_WAITING;
-        if is_refused {
-            self.model.waiting.pop_back();
+        let is_refused = !self.model.is_readable() && self.model.waiting.len() == MAX_WAITING;
+        if !is_refused {
+            self.model.waiting.push_back((number, most));
         }
         let reader = self.readers[index].as_mut().unwrap();
         let reading = reader.program.read(most as u64);
@@ -416,7 +591,7 @@ impl<'w, 'r> Both<'w, 'r> {
         let (owner, is_controller) = (self.model.owner, self.model.controller == number);
         let is_other = owner.is_some() && owner != number;
         if way == Way::Keys {
-            while owner.is_none() && self.model.is_within_character() {
+            while owner.is_none() && self.model.is_within_key() {
                 self.read(index, 1);
                 self.compare();
             }
@@ -439,6 +614,39 @@ impl<'w, 'r> Both<'w, 'r> {
             Way::Lines if !is_other => self.model.leave_keys(),
             Way::Lines => {}
         }
+    }
+
+    /// Reads without waiting.
+    fn read_now(&mut self, index: usize, most: usize) {
+        self.speak(index);
+        let program = &self.readers[index].as_ref().unwrap().program;
+        let result = program.read_now(most as u64);
+        if self.model.is_readable() {
+            self.model.check_read(most, &result.unwrap());
+        } else {
+            assert_eq!(result, refused(Error::NotYet));
+        }
+    }
+
+    fn ready(&mut self, index: usize) {
+        self.speak(index);
+        let program = &self.readers[index].as_ref().unwrap().program;
+        assert_eq!(program.can_read(), self.model.is_readable());
+    }
+
+    fn set_mode(&mut self, index: usize, mode: u64) {
+        self.speak(index);
+        let program = &self.readers[index].as_ref().unwrap().program;
+        program.set_mode(mode);
+        assert_eq!(program.mode(), Ok((mode, 0)));
+        self.model.set_mode(mode);
+    }
+
+    fn forget(&mut self, index: usize) {
+        self.speak(index);
+        let program = &self.readers[index].as_ref().unwrap().program;
+        assert_eq!(program.forget(), Ok(()));
+        self.model.forget();
     }
 
     fn next_key(&mut self, index: usize, count: usize) {
@@ -487,8 +695,8 @@ impl<'w, 'r> Both<'w, 'r> {
         };
         let is_unsure = had_keys && has(&[ctrl('c'), ctrl('C')]) && has(&[ctrl('\\')]);
         if index == 0 {
+            // "Ctrl+C and Ctrl+\ that it has not fetched stay for the new one."
             self.model.controller = None;
-            self.model.stopped = Stopped::Unsure;
         }
         if had_keys {
             self.model.leave_keys();
@@ -506,23 +714,36 @@ impl<'w, 'r> Both<'w, 'r> {
 
     /// `init` names a new controller, whether or not the old one has ended.
     fn name_controller(&mut self) {
+        let mut reading = None;
         if let Some(old) = self.model.controller {
-            // Does it still wait if it uses the stream no more?
-            self.speak(0);
             if self.model.owner == Some(old) {
-                self.prepare_change(true);
+                // Are they typed before or after the mode is the usual one again?
+                if self.model.mode != USUAL {
+                    self.fetch(usize::MAX);
+                }
+                self.prepare_change(false);
             }
+            self.model.speak(old);
+            reading = self.readers[0].as_mut().unwrap().reading.take();
         }
         let number = self.next;
         self.next += 1;
         assert_eq!(self.world.control(INIT, number), Ok(()));
         let old = self.model.controller.replace(number);
-        self.model.stopped = Stopped::Unsure;
+        // "The terminal starts afresh for the new one: the mode is 15."
+        self.model.set_mode(USUAL);
         if old.is_some() {
             if self.model.owner == old {
                 self.model.leave_keys();
             }
-            let old = self.readers[0].take().unwrap().program;
+            let reader = self.readers[0].take().unwrap();
+            // "The Notification that the old one has sent with `listen` is deleted."
+            assert_eq!(self.world.server.held(reader.notification), 0);
+            let old = reader.program;
+            // "If it waits in `read`, it gets `NotFound`."
+            if let Some(reading) = reading {
+                assert_eq!(old.result(&reading), Some(refused(Error::NotFound)));
+            }
             assert_eq!(old.next_key(), refused(Error::NotAllowed));
             assert_eq!(old.next_stop(), refused(Error::NotAllowed));
         }
@@ -544,19 +765,24 @@ impl<'w, 'r> Both<'w, 'r> {
 
     /// Makes sure that everybody has got what the model has given out, and that all others wait.
     fn compare(&mut self) {
-        let mut given = std::mem::take(&mut self.model.given);
-        for reader in self.readers.iter_mut().flatten() {
-            let number = reader.program.number;
-            let expected = given.iter().position(|(program, _)| *program == number);
-            let expected = expected.map(|index| given.swap_remove(index).1);
-            let result = reader.reading.as_ref();
-            let result = result.and_then(|reading| reader.program.result(reading));
-            assert_eq!(result, expected.map(Ok), "program {number}");
-            if result.is_some() {
-                reader.reading = None;
+        while self.model.is_readable() {
+            let Some((number, most)) = self.model.waiting.pop_front() else {
+                break;
+            };
+            let mut readers = self.readers.iter_mut().flatten();
+            let reader = readers.find(|reader| reader.program.number == number);
+            let reader = reader.unwrap();
+            let reading = reader.reading.take().unwrap();
+            let result = reader.program.result(&reading);
+            let bytes = result.unwrap_or_else(|| panic!("program {number} still waits"));
+            self.model.check_read(most, &bytes.unwrap());
+        }
+        for reader in self.readers.iter().flatten() {
+            if let Some(reading) = &reader.reading {
+                let result = reader.program.result(reading);
+                assert_eq!(result, None, "program {}", reader.program.number);
             }
         }
-        assert!(given.is_empty(), "{given:?}");
     }
 
     /// Makes sure that whoever has to hear of something was signalled.
@@ -594,6 +820,10 @@ impl<'w, 'r> Both<'w, 'r> {
             Action::SetWay(way) => self.set_way(index, way),
             Action::NextKey(count) => self.next_key(index, count),
             Action::NextStop => self.next_stop(index),
+            Action::ReadNow(most) => self.read_now(index, most),
+            Action::Ready => self.ready(index),
+            Action::SetMode(mode) => self.set_mode(index, mode),
+            Action::Forget => self.forget(index),
             Action::End(keys, is_late) => self.end(index, keys, is_late),
         }
     }
@@ -629,6 +859,7 @@ impl<'w, 'r> Both<'w, 'r> {
         if self.model.controller.is_none() {
             self.name_controller();
         }
+        // Whoever still waits gets nothing any more.
         self.set_way(0, Way::Keys);
         self.compare();
         // One more than there are, which must be nothing.
@@ -646,6 +877,10 @@ enum Action {
     /// So many requests for a key, at most.
     NextKey(usize),
     NextStop,
+    ReadNow(usize),
+    Ready,
+    SetMode(u64),
+    Forget,
     /// It ends, and meanwhile these keys are pressed. Says whether the root program tells of the
     /// end only after the keys.
     End(Vec<Key>, bool),
@@ -684,8 +919,18 @@ fn any_key() -> impl Strategy<Value = Key> {
         3 => select(vec![ctrl('w'), ctrl('u')]),
         3 => select(vec![ctrl('d'), ctrl('D')]),
         2 => select(vec![ctrl('c'), ctrl('C')]),
+        2 => select(vec![ctrl('j'), ctrl('m')]),
         1 => Just(ctrl('\\')),
         2 => select(vec![UP, f5, page_up, PAGE_UP, PAGE_DOWN, key('\u{1b}'), ctrl('a'), alt('c')]),
+    ]
+}
+
+/// A mode. Lines and bytes come equally often, and the others are mostly as usual.
+fn any_mode() -> impl Strategy<Value = u64> {
+    prop_oneof![
+        2 => Just(USUAL),
+        2 => Just(USUAL - LINES),
+        3 => 0_u64..16,
     ]
 }
 
@@ -698,6 +943,10 @@ fn action() -> impl Strategy<Value = Action> {
         3 => Just(Action::SetWay(Way::Lines)),
         3 => (1_usize..8).prop_map(Action::NextKey),
         1 => Just(Action::NextStop),
+        3 => prop_oneof![1_usize..5, Just(100)].prop_map(Action::ReadNow),
+        1 => Just(Action::Ready),
+        4 => any_mode().prop_map(Action::SetMode),
+        1 => Just(Action::Forget),
         2 => (vec(any_key(), 0..4), any::<bool>())
             .prop_map(|(keys, is_late)| Action::End(keys, is_late)),
     ]
@@ -728,6 +977,8 @@ fn step() -> impl Strategy<Value = Step> {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
     #[test]
     fn no_key_gets_lost_or_comes_twice(steps in vec(step(), 1..80)) {
         let root = StandIn::root();
