@@ -241,9 +241,12 @@ impl Track {
         let count = segment.data.len();
         assert!(count <= most, "{count} bytes, and {most} are allowed");
         let end = start + length;
-        let is_question = self.edge == self.confirmed && end == self.edge + 1;
+        // The end takes a number, as a byte does. With a window of 0, exactly one number may go beyond it
+        // to ask whether there is room again (RFC 9293, 3.8.6.1), and if no byte is left, that is the end.
+        let end_with_fin = end + i64::from(segment.has(FIN));
+        let is_question = self.edge == self.confirmed && end_with_fin == self.edge + 1;
         assert!(
-            end + i64::from(segment.has(FIN)) <= self.edge || is_question,
+            end_with_fin <= self.edge || is_question,
             "beyond the window: {start} + {length}, {segment:?}, and {} is allowed",
             self.edge
         );
