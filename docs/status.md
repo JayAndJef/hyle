@@ -65,7 +65,7 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 - A program has one Thread, and cannot learn its own number.
 - The root program keeps 7 to 11 % of the RAM that it gets from the kernel. Most of it is for slots, of which each 4 KiB need two.
 - If a server hangs before it offers its service, `init` waits for 30 seconds and goes on without it. If it hangs later, in the middle of a request of `init`, then `init` waits for it for ever.
-- Hyle needs 96 MiB of RAM. With 64 MiB, the shell appears, but cannot start a program.
+- **Hyle needs 160 MiB of RAM, and 192 MiB with a disk, USB and a network card,** measured in QEMU with a release build. With less, tools are missing in `/bin`. With 96 MiB, the shell appears, but cannot start a program, and the disk is not used.
 - A shell that ends at once without a crash is started again without limit.
 - **Switching off** works only on computers that name the numbers for it in [a simple form](spec/abi.md#switching-off). The kernel does not run the program of the firmware. On all others, you hold the power button.
 - If a server or `init` waits for ever before the shell appears, the screen shows only the last line of the kernel.

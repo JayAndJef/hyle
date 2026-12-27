@@ -146,6 +146,16 @@ impl fmt::Display for WhyNot {
     }
 }
 
+/// Returns why a disk cannot be used that the library cannot read. If only memory is missing, nobody
+/// may think that the disk is damaged, and make a new file system.
+fn why_not(error: code::Error) -> WhyNot {
+    if error.errno == ENOMEM {
+        WhyNot::NoMemory
+    } else {
+        WhyNot::Damaged
+    }
+}
+
 /// The files and folders of a disk.
 ///
 /// # A change
@@ -199,8 +209,8 @@ impl<D: RedoxDisk> DiskFiles<D> {
         disk.set_ring(start);
         disk.begin();
         // Without cleaning up, because that writes, and loses parts of files.
-        let fs = FileSystem::open(D::new(disk), None, Some(header_block), false)
-            .map_err(|_| WhyNot::Damaged)?;
+        let fs =
+            FileSystem::open(D::new(disk), None, Some(header_block), false).map_err(why_not)?;
         if fs.block != start || fs.header.generation() != newest.generation() {
             return Err(WhyNot::Damaged);
         }
@@ -256,6 +266,8 @@ impl<D: RedoxDisk> DiskFiles<D> {
                 Ok(())
             }
             Ok((_, None)) => Err(WhyNot::TooManyRemoved),
+            // Reading needs no room on the disk, so this can only be the memory.
+            Err(FULL) => Err(WhyNot::NoMemory),
             Err(_) => Err(WhyNot::Damaged),
         }
     }
