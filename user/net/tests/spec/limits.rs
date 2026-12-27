@@ -37,6 +37,10 @@ fn thirty_two_clients() {
         program.buffer();
     }
     let more = world.program(200);
+    // "The driver of a card does not count", also if it comes last.
+    world.start_driver(1_514);
+    world.run();
+    assert_eq!(programs[0].ask(STATE, [0; 4]).unwrap()[0], 3);
     for label in [BUFFER, 0x11_0000, 0x5_0000, STATE, CARD_INFO] {
         assert_eq!(more.ask(label, [0; 4]), Err(LIMIT), "{label:x}");
     }
@@ -339,7 +343,7 @@ fn half_open_ones_make_room_among_all_from_outside() {
 fn thirty_programs_wait() {
     let world = World::new();
     // 32 connections of two programs. The other programs get one each, and the second owner keeps
-    // one. The first owner is the 31st program, and the driver is one more client.
+    // one. The first owner is the 31st program.
     let owners = [world.program(20), world.program(21)];
     let spare = owners[0].open(FRIEND, 999, ALIVE);
     let mut programs = vec![(world.program(21), 0, spare.1)];
@@ -393,10 +397,15 @@ fn thirty_programs_wait() {
 
 /// Opens a connection over which 65,535 bytes come that nobody reads, and ends it.
 fn full_and_ended(program: &Program<'_>, port: u16, by_reset: bool) -> u64 {
+    ended_with(program, port, 65_535, by_reset)
+}
+
+/// Does the same with another number of bytes.
+fn ended_with(program: &Program<'_>, port: u16, count: usize, by_reset: bool) -> u64 {
     let world = program.world;
     let (stream, flow) = program.open(FRIEND, port, ALIVE);
-    world.sends(flow, &text(port.into(), 65_535));
-    assert_eq!(world.peer(flow).confirmed, 65_535);
+    world.sends(flow, &text(port.into(), count));
+    assert_eq!(world.peer(flow).confirmed, count);
     if by_reset {
         world.peer_sends(flow, Peer::rst);
     } else {
@@ -432,6 +441,24 @@ fn bytes_that_nobody_reads_after_the_end() {
     assert!(is_full(&program));
     program.close(streams[5]).unwrap();
     assert!(!is_full(&program));
+}
+
+#[test]
+fn only_what_is_unread_at_this_moment_counts() {
+    let world = World::new();
+    let program = world.program(20);
+    for index in 0..15 {
+        full_and_ended(&program, 3_000 + index, index % 2 == 0);
+    }
+    let last = ended_with(&program, 4_000, 65_534, false);
+    // One byte is missing, so there can be one more connection, however much comes over it.
+    assert!(!is_full(&program));
+    let small = ended_with(&program, 4_001, 10, true);
+    assert!(is_full(&program));
+    assert_eq!(program.read(small, 9).one(), Ok(9));
+    assert!(is_full(&program), "1,048,560 bytes");
+    assert_eq!(program.read(last, 1).one(), Ok(1));
+    assert!(!is_full(&program), "1,048,559 bytes");
 }
 
 #[test]

@@ -347,8 +347,11 @@ fn a_new_clock_gets_the_alarms_of_the_old_one() {
         world.end_clock();
         world.start_clock();
         other.ask(STATE, [0; 4]).unwrap();
-        // Nobody sends a message or a packet from now on, so only an alarm can end this.
-        world.pass(31_000);
+        // "A `connect` that waits gets 30 new seconds." Nobody sends a message or a packet from now
+        // on, so only an alarm can end this.
+        world.pass(29_900);
+        assert_eq!(connect.answer(), None, "after {time}");
+        world.pass(200);
         assert_eq!(connect.answer(), Some(Err(TIMED_OUT)), "after {time}");
     }
 }

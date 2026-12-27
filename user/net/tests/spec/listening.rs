@@ -324,23 +324,15 @@ fn a_listener_outlasts_the_network() {
     assert_eq!(driver.ask(crate::world::ARRIVED, words).unwrap()[0], 1);
     world.pass(1_000);
     assert_eq!(world.state()[0], 3);
-    // The connection that waited has ended, and still counts as one that somebody can take.
-    let request = program.accept(listener);
-    let was_there = !request.waits();
-    if was_there {
-        let [stream, ..] = request.now().unwrap();
-        assert_eq!(program.get(stream).unwrap(), b"early");
-        assert_eq!(program.get(stream), Err(crate::world::NO_NETWORK));
-    }
+    // The connection that waited has ended, and comes all the same. `read` says what has happened.
+    let [stream, ..] = program.accept(listener).now().unwrap();
+    assert_eq!(program.get(stream).unwrap(), b"early");
+    assert_eq!(program.get(stream), Err(crate::world::NO_NETWORK));
     world.lan().peers.clear();
     let flow = world.call_in((STRANGER, 4), 80, ALIVE);
     assert_eq!(world.lan().offer.place.own, Ipv4Addr::new(10, 0, 2, 50));
     world.sends(flow, b"new");
-    let stream = if was_there {
-        program.accepted(listener).0
-    } else {
-        request.now().unwrap()[0]
-    };
+    let (stream, _) = program.accepted(listener);
     assert_eq!(program.get(stream).unwrap(), b"new");
 }
 

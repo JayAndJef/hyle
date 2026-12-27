@@ -270,14 +270,14 @@ fn another_address_without_a_refusal() {
     world.lan().clear();
     give_right(&world, &offer, &offer.pack(&offer.answer(&question, 5)));
     world.run();
-    // Either it takes the new one, or it drops this answer. It never mixes the two.
-    if world.state() == ready(&offer) {
-        assert_eq!(program.get(stream), Err(NO_NETWORK));
-    } else {
-        world.judge().place = Some(PLACE);
-        assert_eq!(world.state(), ready(&Offer::new()));
-        assert!(program.read(stream, 10).waits());
-    }
+    world.judge().place = Some(PLACE);
+    assert_eq!(world.state(), ready(&Offer::new()));
+    let read = program.read(stream, 10);
+    assert!(read.waits());
+    // It is no fitting answer, so the time runs out all the same.
+    world.pass(301 * SECOND);
+    assert_eq!(world.state(), NO_ADDRESS);
+    assert_eq!(read.now(), Err(NO_NETWORK));
 }
 
 fn wait_for_question_in(world: &World, kind: u8, seconds: u64) -> Dhcp {
@@ -588,4 +588,52 @@ fn it_asks_again_after_half_the_time() {
     assert!(world.lan().dhcp.is_empty());
     world.pass(4 * SECOND);
     assert_eq!(world.lan().dhcp.len(), 1);
+}
+
+#[test]
+fn whom_it_asks_for_the_address_again() {
+    let world = World::with(|lan| lan.offer.seconds = Some(800));
+    let begin = world.now();
+    world.lan().dhcp.clear();
+    world.lan().has_dhcp = false;
+    let other = Offer {
+        server: FRIEND,
+        seconds: Some(800),
+        ..Offer::new()
+    };
+    // Another server counts only after 7/8 of the time, which are 700 seconds.
+    world.pass(690 * SECOND);
+    let question = last_question(&world);
+    give_right(&world, &other, &other.pack(&other.answer(&question, 5)));
+    world.pass(105 * SECOND);
+    let asked: Vec<_> = world
+        .lan()
+        .dhcp
+        .iter()
+        .map(|(at, _, to)| ((at - begin) / 1_000_000, *to))
+        .collect();
+    assert!((399..402).contains(&asked[0].0), "{asked:?}");
+    for (at, to) in &asked {
+        let is_late = *at >= 700;
+        assert!((699..701).contains(at) || is_late == (*to == Ipv4Addr::BROADCAST));
+        assert!(is_late || *to == ROUTER);
+    }
+    assert!(asked.iter().any(|(_, to)| *to == Ipv4Addr::BROADCAST));
+    let question = last_question(&world);
+    give_right(&world, &other, &other.pack(&other.answer(&question, 5)));
+    // The old time is over soon, and the new one holds.
+    world.pass(300 * SECOND);
+    assert_eq!(world.state(), ready(&other));
+}
+
+#[test]
+fn the_cable_is_pulled_out_before_there_is_an_address() {
+    let world = without_server();
+    world.cable(false);
+    assert_eq!(world.state(), [1, 0, 0, 0]);
+    world.cable(true);
+    assert_eq!(world.state(), NO_ADDRESS);
+    world.lan().has_dhcp = true;
+    world.pass(20 * SECOND);
+    assert_eq!(world.state(), ready(&Offer::new()));
 }

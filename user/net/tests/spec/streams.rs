@@ -4,7 +4,7 @@ use crate::judge::Flow;
 use crate::lan::{ALIVE, BY_HAND, FRIEND, Manner, STRANGER, text};
 use crate::wire::{ACK, Body, FIN, PSH, RST, SYN};
 use crate::world::{
-    LIMIT, NOT_ALLOWED, NOT_FOUND, Program, READ, RESET, TIMED_OUT, WRITE, World, Wrong,
+    LIMIT, NO_NETWORK, NOT_ALLOWED, NOT_FOUND, Program, READ, RESET, TIMED_OUT, WRITE, World, Wrong,
 };
 
 /// The other side answers by itself, but goes on after the end of `net`.
@@ -667,4 +667,63 @@ fn a_confirmation_never_has_an_old_number() {
     let segments = world.segments(flow);
     let answer = segments.iter().find(|one| one.data.is_empty());
     assert_eq!(answer.expect("no confirmation").seq, next);
+}
+
+#[test]
+fn the_end_needs_room_too() {
+    // The end takes a number like a byte, and the window counts numbers (RFC 9293, 3.3.1 and 3.4).
+    // A computer that takes only what fits cuts the end off (3.10.7.4), and gets it once more a
+    // second later.
+    let world = World::new();
+    let program = world.program(20);
+    program.buffer();
+    let small = Manner {
+        room: 500,
+        ..BY_HAND
+    };
+    let (stream, flow) = program.open(FRIEND, 80, small);
+    program.put(stream, &text(1, 1_000));
+    program.finish(stream).unwrap();
+    // The first 500 bytes have arrived, so there is room for the other 500, and for nothing else.
+    let mut peer = world.peer(flow).clone();
+    peer.got = text(1, 500);
+    world.take();
+    // The judge looks at the window.
+    world.give(&peer.ack());
+    let sent = world.segments(flow);
+    assert_eq!(sent.iter().map(|one| one.data.len()).sum::<usize>(), 500);
+    assert!(sent.iter().all(|one| !one.has(FIN)));
+    peer.got = text(1, 1_000);
+    world.give(&peer.ack());
+    assert!(world.segments(flow).iter().any(|one| one.has(FIN)));
+}
+
+#[test]
+fn a_write_that_waits_ends_with_the_connection() {
+    let world = World::new();
+    let program = world.program(20);
+    let (stream, flow) = by_hand(&program);
+    world.set_creator(30, 20);
+    program
+        .ask(crate::world::ADMIT, [stream, 30, 0, 0])
+        .unwrap();
+    let child = world.program(30);
+    child.buffer();
+    fill(&program, stream);
+    // Another program ends it.
+    let write = child.write(stream, b"x");
+    assert!(write.waits());
+    program.finish(stream).unwrap();
+    assert_eq!(write.now(), Err(NOT_ALLOWED));
+    let read = child.read(stream, 10);
+    assert!(read.waits(), "the other direction goes on");
+    world.sends(flow, b"back");
+    assert_eq!(child.bytes(&read).unwrap(), b"back");
+    // The network goes away.
+    let (stream, _) = by_hand(&program);
+    fill(&program, stream);
+    let write = program.write(stream, b"x");
+    assert!(write.waits());
+    world.card_gone();
+    assert_eq!(write.now(), Err(NO_NETWORK));
 }
