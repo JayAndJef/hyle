@@ -32,7 +32,7 @@ The server follows a path from name to name, and every folder on the way must ex
 
 - **What a request has changed is stored when its answer comes,** also if the power fails right after that. A request that is interrupted has done everything or nothing. For `write`, that is each request by itself: a program that writes a long file with many requests can leave half of it.
 - So a program that replaces an important file writes a new one, and then calls [`rename`](#rename).
-- A long file should be written with few and large requests, because storing takes as long for one byte as for 256 KiB. A place on the [stick](#usb) takes at most 64 KiB of each request, and the program sends the rest again.
+- A long file should be written with few and large requests, because storing takes nearly as long for one byte as for 256 KiB. A place on the [stick](#usb) takes at most 64 KiB of each request, and the program sends the rest again.
 - If the disk fails, the request fails with `DiskFailed`, and has changed nothing that a later request can see. If the server `disk` has ended, all requests that need it fail in this way until `init` has started it again. Nothing has to be opened again after that.
 - **After a failure while writing, the server first repairs the disk.** Nobody knows then which of the last blocks are stored. So before the next change, it writes the old state again as the newest one, and calls `flush`. Until that works, every change fails with `DiskFailed`. Otherwise a power cut could later leave a file system whose newest state points to blocks that are used for something else.
 - After `DiskFailed` for something that changes files, it is open whether the change is there after a restart of the computer.
