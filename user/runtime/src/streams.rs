@@ -180,6 +180,8 @@ enum Target<'a, C> {
     Stream(Stream<'a, C>),
     /// To the log server.
     Log(Log<C>),
+    /// Nowhere. The text is lost, and that is no error.
+    Nowhere,
 }
 
 /// Text output into a stream or into the log, for use with `write!`.
@@ -234,6 +236,12 @@ impl<'a, C: RootCalls> Writer<'a, C> {
         Self::with_target(Target::Log(log))
     }
 
+    /// Loses everything, without an error.
+    #[must_use]
+    pub const fn to_nowhere() -> Self {
+        Self::with_target(Target::Nowhere)
+    }
+
     /// Adds bytes, which need not be text.
     pub fn add(&mut self, bytes: &[u8]) {
         if bytes.len() > COLLECTED.saturating_sub(self.length) {
@@ -267,6 +275,7 @@ impl<'a, C: RootCalls> Writer<'a, C> {
                 log.print(part.valid())?;
                 log.print(if part.invalid().is_empty() { "" } else { "?" })
             }),
+            Target::Nowhere => Ok(()),
         };
     }
 

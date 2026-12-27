@@ -6,7 +6,7 @@
 use core::fmt::{self, Write as _};
 
 use protocol::pipes::NO_READER_CODE;
-use protocol::start_page::{self, Streams};
+use protocol::start_page::{self, Nowhere, Streams};
 use protocol::{Failure, Name};
 
 use crate::calls::SystemCalls;
@@ -28,6 +28,8 @@ pub struct Command<C = SystemCalls> {
     links: Links<C>,
     /// The streams from the start page.
     streams: Streams,
+    /// Which of them lead nowhere.
+    nowhere: Nowhere,
 }
 
 impl<C: Copy> Command<C> {
@@ -38,7 +40,24 @@ impl<C: Copy> Command<C> {
             root,
             links: Links::new(root),
             streams,
+            nowhere: Nowhere {
+                stdin: false,
+                stdout: false,
+                stderr: false,
+            },
         }
+    }
+
+    /// Lets some of the streams lead nowhere, which are missing in the others.
+    #[must_use]
+    pub const fn with_nowhere(self, nowhere: Nowhere) -> Self {
+        Self { nowhere, ..self }
+    }
+
+    /// Returns which of the three streams lead nowhere.
+    #[must_use]
+    pub const fn nowhere(&self) -> Nowhere {
+        self.nowhere
     }
 
     /// Returns the root program.
@@ -78,7 +97,8 @@ impl<C: RootCalls> Command<C> {
         Some(Stream::new(link, number.get()))
     }
 
-    /// Returns the stream for reading, if the program has one.
+    /// Returns the stream for reading, if the program has one. If it [leads nowhere](Self::nowhere),
+    /// there is none either, but the program has to do as if it were at its end.
     #[must_use]
     pub fn stdin(&self) -> Option<Stream<'_, C>> {
         self.stream(self.streams.stdin)
@@ -87,19 +107,20 @@ impl<C: RootCalls> Command<C> {
     /// Prints. Without a stream for it, the text goes to the log.
     #[must_use]
     pub fn stdout(&self) -> Writer<'_, C> {
-        self.writer(self.streams.stdout)
+        self.writer(self.streams.stdout, self.nowhere.stdout)
     }
 
     /// Prints messages about errors. Without a stream for it, the text goes to the log.
     #[must_use]
     pub fn stderr(&self) -> Writer<'_, C> {
-        self.writer(self.streams.stderr)
+        self.writer(self.streams.stderr, self.nowhere.stderr)
     }
 
     /// Does what both functions above have in common.
-    fn writer(&self, stream: Option<start_page::Stream>) -> Writer<'_, C> {
+    fn writer(&self, stream: Option<start_page::Stream>, is_nowhere: bool) -> Writer<'_, C> {
         match self.stream(stream) {
             Some(stream) => Writer::to_stream(stream),
+            None if is_nowhere => Writer::to_nowhere(),
             None => Writer::to_log(Log::with_calls(self.root.calls())),
         }
     }

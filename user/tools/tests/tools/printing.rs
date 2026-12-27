@@ -124,6 +124,25 @@ fn a_program_without_streams_has_nothing_to_read() {
 }
 
 #[test]
+fn cat_finds_nothing_in_a_stdin_that_leads_nowhere() {
+    let world = World::with(&["a"]);
+    for words in [&["cat"][..], &["cat", "-"]] {
+        assert_eq!(world.run_without_input(words), ran(0, "", ""), "{words:?}");
+    }
+    // It goes on with the files.
+    let ran = world.run_without_input(&["cat", "-", "a", "-"]);
+    assert_eq!(ran, self::ran(0, "a", ""));
+    // Without any stream for reading, it says so as before.
+    let streams = Streams {
+        stdin: None,
+        ..World::streams()
+    };
+    let ran = world.run_with_streams(&["cat", "-"], streams);
+    let message = "cat: -: there is no stream for reading\n";
+    assert_eq!(ran, self::ran(1, "", message));
+}
+
+#[test]
 fn echo_prints_its_arguments() {
     let world = World::new();
     assert_eq!(world.run("echo"), ran(0, "\n", ""));

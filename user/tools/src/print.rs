@@ -73,6 +73,7 @@ impl<C: RootCalls> Cat<'_, '_, C> {
         if path == "-" {
             return match self.tool.command.stdin() {
                 Some(stream) => self.print_stream(path, stream),
+                None if self.tool.command.nowhere().stdin => Printed::Whole,
                 None => {
                     self.tool.say(path, "there is no stream for reading");
                     Printed::NotWhole

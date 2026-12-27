@@ -4,7 +4,7 @@ use core::cell::OnceCell;
 use core::ptr;
 use core::slice;
 
-use protocol::start_page::{HEADER_SIZE, StartPage, Streams, Words};
+use protocol::start_page::{HEADER_SIZE, Nowhere, StartPage, Streams, Words};
 
 use crate::command::Command;
 use crate::root::Root;
@@ -43,12 +43,13 @@ pub(crate) fn command() -> Option<&'static Command> {
 pub unsafe fn begin(argument: usize) -> (&'static Command, Words<'static>) {
     // SAFETY: as the caller promises.
     let page = (argument != 0).then(|| unsafe { read(argument) });
-    let (streams, words) = match page {
-        None => (Streams::default(), Words::default()),
-        Some(Some(page)) => (page.streams(), page.words()),
+    let (streams, nowhere, words) = match page {
+        None => (Streams::default(), Nowhere::default(), Words::default()),
+        Some(Some(page)) => (page.streams(), page.nowhere(), page.words()),
         Some(None) => Root::new().exit(WRONG_PAGE),
     };
-    let command = COMMAND.0.get_or_init(|| Command::new(Root::new(), streams));
+    let new = || Command::new(Root::new(), streams).with_nowhere(nowhere);
+    let command = COMMAND.0.get_or_init(new);
     (command, words)
 }
 
