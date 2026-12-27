@@ -999,3 +999,14 @@ Hyle has the GPL, version 3 or later. The layer below `musl` ends up inside of e
 - **No hard links.** One file with several names would need rules for `/usb`, `/bin` and what `remove` means.
 
 *Decided in M16.*
+
+## 119. Foreign programs are built on Linux, in a box without a network
+
+`cargo xtask unix` gets the source of each program, checks that it is the right one, and builds it with the `gcc` of the computer. [The folder `ports`](https://github.com/JayAndJef/hyle/tree/main/ports) says how.
+
+- **The source is not in the repository.** It is a submodule of git where that can be built as it is, and otherwise an archive with a checksum. Whoever does not want Unix programs downloads nothing.
+- **Their build scripts are foreign code that runs on your computer.** So they run in a box made by `bwrap`, which shows them neither the network nor your files. They can only write to two folders in `target/`.
+- **Why not Docker:** it needs a service that runs as `root`, and an image with a compiler that somebody must keep up to date. `bwrap` is one small program, and comes with Flatpak on most systems.
+- **The price:** the result depends on the version of `gcc` on the computer, so two people can get different files.
+
+*Decided in M16.*
