@@ -89,6 +89,15 @@ impl Control {
         Ok(())
     }
 
+    /// Taps one key without any pause, for somebody who takes the time.
+    ///
+    /// # Errors
+    /// As for [`Control::press`].
+    pub fn tap(&mut self, key: &str) -> Result {
+        self.send_key(key, true)?;
+        self.send_key(key, false)
+    }
+
     /// Types text on a US keyboard.
     ///
     /// # Errors

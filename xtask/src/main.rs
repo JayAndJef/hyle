@@ -89,8 +89,11 @@ enum Command {
         /// Measure how much of the processor's time each program of the system uses instead
         #[arg(long)]
         programs: bool,
+        /// Measure how long somebody at the screen waits for usual things instead
+        #[arg(long, conflicts_with = "programs")]
+        waiting: bool,
         /// What limits the devices, such as the disk
-        #[arg(long, value_enum, default_value_t = Iommu::None, requires = "programs")]
+        #[arg(long, value_enum, default_value_t = Iommu::None)]
         iommu: Iommu,
     },
     /// Opens Hyle in a window. What the log server prints appears in this terminal. Files are
@@ -193,12 +196,16 @@ fn run(command: &Command) -> Result {
         Command::Laptop => laptop::prepare(),
         Command::Stick { size } => stick_image::prepare(*size),
         Command::Measure {
-            programs: false, ..
-        } => measure::calls(),
-        Command::Measure {
             programs: true,
             iommu,
+            ..
         } => measure::programs(*iommu),
+        Command::Measure {
+            waiting: true,
+            iommu,
+            ..
+        } => measure::waiting(*iommu),
+        Command::Measure { .. } => measure::calls(),
         Command::Run {
             debug,
             uefi,
