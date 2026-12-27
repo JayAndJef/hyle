@@ -727,3 +727,45 @@ fn a_write_that_waits_ends_with_the_connection() {
     world.card_gone();
     assert_eq!(write.now(), Err(NO_NETWORK));
 }
+
+#[test]
+fn bytes_with_an_old_confirmation_count() {
+    // Packets can pass each other. "If the ACK is a duplicate (SEG.ACK =< SND.UNA), it can be
+    // ignored", and then the bytes of the segment follow (RFC 9293, 3.10.7.4).
+    let world = World::new();
+    let program = world.program(20);
+    let (stream, flow) = by_hand(&program);
+    let slow = world.peer(flow).data(b"slow");
+    program.put(stream, b"question");
+    let mut peer = world.peer(flow).clone();
+    peer.got = b"question".to_vec();
+    world.give(&peer.ack());
+    world.give(&slow);
+    let read = program.read(stream, 10);
+    assert!(!read.waits(), "it drops the bytes");
+    assert_eq!(program.bytes(&read).unwrap(), b"slow");
+}
+
+#[test]
+fn bytes_sent_again_early_need_room_too() {
+    // Three equal confirmations ask for the segment that got lost (RFC 5681, 3.2). It must still
+    // end before the end of the window (RFC 9293, 3.3.1), also if there are more bytes by now.
+    let world = World::new();
+    let program = world.program(20);
+    program.buffer();
+    let small = Manner {
+        room: 500,
+        ..BY_HAND
+    };
+    let (stream, flow) = program.open(FRIEND, 80, small);
+    let mut peer = world.peer(flow).clone();
+    program.put(stream, &text(1, 1_000));
+    peer.got.clear();
+    world.take();
+    // The judge looks at the window.
+    for _ in 0..4 {
+        world.give(&peer.ack());
+    }
+    let sent = world.segments(flow);
+    assert!(sent.iter().any(|one| one.data == text(1, 500)));
+}

@@ -399,11 +399,15 @@ impl<'w> Chaos<'w> {
             peer.read();
             lan.push(world.now(), flow);
         }
-        // Nobody sends a RST again that got lost. `net` then learns of it only when it sends
-        // something itself (RFC 9293, 3.5.1), and a program that only reads would wait for ever.
+        // Nobody sends a RST again that got lost, or that lay behind the window because of bytes that
+        // got lost. `net` then learns of it only when it sends something itself (RFC 9293, 3.5.1),
+        // and a program that only reads would wait for ever. So the other side answers here to the
+        // last segment of `net`: `<SEQ=SEG.ACK><CTL=RST>`.
         for flow in self.broken.keys() {
-            let reset = world.peer(*flow).rst();
-            world.lan().send(world.now(), &reset);
+            let mut reset = world.peer(*flow).segment(0, RST, &[]);
+            reset.seq = world.judge().flows[flow].confirmed_number().unwrap();
+            let frame = world.peer(*flow).pack(&reset);
+            world.lan().send(world.now(), &frame);
         }
         for peer in world.lan().peers.values_mut() {
             peer.manner.reads = true;
