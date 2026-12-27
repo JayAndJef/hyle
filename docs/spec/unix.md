@@ -58,6 +58,8 @@ The first three boxes are one program. On Linux, the kernel does the work of the
 
 **The last one matters most.** On other systems, a program that is left behind goes on, and gets a new parent. In Hyle nobody can leave something running that its user does not see. So `nohup` and programs that put themselves into the background do not work.
 
+**Our `bash` waits for what it has started with `>(…)`** before it ends. On other systems it ends at once, and the command there reads the rest of the pipe alone. In Hyle that command would end too early, and `make 2>&1 | tee >(grep error > errors)` would lose lines. What is started with `&` or `<(…)` still ends with the shell.
+
 **A script** begins with `#!` and the path of a program. The layer reads this line, as Linux does. With `#!`, it can have 255 bytes, and it can name one argument. If it is longer or names no program, or if the program is a script itself, that is `ENOEXEC`. What counts for the mark is the file of the program, and not that of the script. So a script in `/home` with `#!/bin/sh` runs without the mark, as if somebody had typed its lines.
 
 **A program for Hyle,** such as `/bin/ls`, can be started with `exec` too.
@@ -76,7 +78,7 @@ The first three boxes are one program. On Linux, the kernel does the work of the
 
 Signals have the numbers of Linux. What a program can do with them is as in POSIX, with four differences:
 
-1. **A handler runs only in certain functions,** and not between any two instructions: in all that read, write, open, wait or start something, in `sigprocmask`, `sigaction`, `raise`, `kill`, `sched_yield`, `clock_gettime` and `time`, and in `malloc`, `calloc`, `realloc` and `free`, if the last look was more than 10 ms ago. While one of them waits, it runs at once. So a program that only computes does not notice a signal that it handles. **One that it does not handle ends it at once,** with one exception: `SIGALRM` from the program's own alarm comes only in these functions too.
+1. **A handler runs only in certain functions,** and not between any two instructions: in all that read, write, open, wait or start something, in `sigprocmask`, `sigaction`, `raise`, `kill`, `sched_yield`, `clock_gettime` and `time`, and in `malloc`, `calloc`, `realloc` and `free`, if the last look was more than 10 ms ago. While one of them waits, it runs at once. In `wait` and its relatives, handlers run before the result of a child is fetched and never directly after it, so a handler that leaves with `longjmp` loses no result. So a program that only computes does not notice a signal that it handles. **One that it does not handle ends it at once,** with one exception: `SIGALRM` from the program's own alarm comes only in these functions too.
 2. **Faults cannot be handled.** A wrong access ends the program, also if it has a handler for `SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE` or `SIGTRAP`. The parent sees the right signal. The handler runs only for signals that somebody has sent.
 3. **Nothing stops and goes on.** `SIGSTOP`, `SIGTSTP`, `SIGTTIN` and `SIGTTOU` cannot be sent: `EINVAL`. A handler for them can be set, and never runs. `SIGCONT` can be sent. A handler for it runs, and otherwise it does nothing.
 4. **Nobody learns who has sent a signal.** `si_pid` and `si_uid` are 0, apart from `SIGCHLD`. `sigqueue` is missing, and the signals from `SIGRTMIN` on do not count how often they were sent.
@@ -95,7 +97,7 @@ A program can have 256 descriptors. The table is in the program itself. Behind a
 |---|---|
 | **`O_NONBLOCK`** | Is shared by descriptors from `dup`, as in POSIX, but not with other programs. So a program cannot surprise its parent with it |
 | **`O_APPEND`** | Can be chosen with `open`. Changing it later with `fcntl` fails with `EINVAL` |
-| **A descriptor for a folder** | Is no stream: the position in the list is not shared after `fork`. It remembers the path of the folder. If somebody renames the folder, `openat` and `fchdir` do not find it any more. The [current folder](files.md#what-a-program-sees) is the same case |
+| **A descriptor for a folder** | Is no stream: the position in the list is not shared after `fork`. It remembers the path of the folder, without `..` and without the links before them. If somebody renames the folder, `openat` and `fchdir` do not find it any more. The [current folder](files.md#what-a-program-sees) is the same case |
 | **`write` to a file** | What it has written is on the disk when it returns. So `fsync` has nothing to do, and many small `write`s [are slow](../design/disk-files.md#what-it-costs) |
 | **`..` after a link** | Leads to the folder in which the target lies, as in POSIX. At the top folder of the program, it stays there, wherever that is in the tree |
 | **Names** | Cannot contain `:` or bytes that are no UTF-8. Making one fails with `EILSEQ`, and looking for one with `ENOENT`. They can have 252 bytes, and a path 1,024. That is one more than `PATH_MAX` promises, because POSIX counts the 0 at the end |
@@ -116,7 +118,7 @@ A program can have 256 descriptors. The table is in the program itself. Behind a
 | The other files in `/dev` | `S_IFCHR` | 4 | 1 for `null`, 2 for `zero`, 3 for both with random numbers |
 | The folder `/dev` | `S_IFDIR` | 4 | 4 |
 
-**Two different things never have the same pair.** `grep` and `diff` rely on that. For what is `S_IFCHR`, `st_rdev` is `st_dev` × 256 + `st_ino`. `st_nlink` is always 1.
+**Two different things never have the same pair.** `grep` and `diff` rely on that. For what is `S_IFCHR`, `st_rdev` is `st_dev` × 256 + `st_ino`. `st_nlink` is always 1. `st_size` is the size of a file or the length of the target of a link, and 0 for everything else, also for a folder. So `[ -s folder ]` is always false.
 
 **The layer itself supplies these files.** `/dev` counts as a folder that nobody can change. A list of it is empty, and it cannot be the current folder: `chdir` fails with `EACCES`.
 
@@ -144,7 +146,7 @@ Hyle has no users. What a program may do is decided by [permissions](../how/perm
 | The same with others | `EPERM` |
 | `chmod` | See below |
 
-**`chmod` succeeds if the new rights let the owner read and write,** and changes nothing. The other bits are about people who do not exist here. If the owner would lose one of the two, it fails with `EPERM`, because Hyle cannot protect the file in this way. So `tar` reports an error for a folder that its owner could only read. **Every file counts as a program that may be started,** also after `chmod -x`. Whether it is one shows when somebody starts it. In `/bin` and `/usr`, `chmod` always fails with `EROFS`.
+**`chmod` succeeds if the new rights let the owner read and write,** and changes nothing. The other bits are about people who do not exist here. If the owner would lose one of the two, it fails with `EPERM`, because Hyle cannot protect the file in this way. So `tar` reports an error for a folder that its owner could only read. **Every file counts as a program that may be started,** also after `chmod -x`. Whether it is one shows when somebody starts it. In `/bin` and `/usr`, `chmod` always fails with `EROFS`. A link has no rights of its own: `fchmodat` with `AT_SYMLINK_NOFOLLOW` fails with `EOPNOTSUPP` for one, as POSIX wants it then.
 
 ## Memory
 
@@ -197,7 +199,7 @@ The time zone comes from `TZ` in the form of POSIX, such as `CET-1CEST,M3.5.0,M1
 | | |
 |---|---|
 | The environment | What its parent gives it. Our own shell sets `HOME=/home`, `PATH=/usr/bin:/bin`, `TERM=hyle`, `LANG=C.UTF-8`, `USER=user`, `LOGNAME=user`, `SHELL=/bin/bash` and `PWD` |
-| Text | UTF-8, in the locale `C.UTF-8`. There is no other one |
+| Text | UTF-8, in the locale `C.UTF-8`. There is no other one. The capital of `ß` is `ẞ`, while other libraries leave it as it is |
 | `/bin/sh`, `/bin/bash`, `/usr/bin/bash` | `bash`. As `sh`, it follows POSIX more closely |
 | `/usr/bin/env` | Is there, for scripts that begin with it |
 | `/usr` | What belongs to the Unix programs. Only `init` can change it |
