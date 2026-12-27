@@ -277,6 +277,8 @@ struct Running {
 #[derive(Clone, Debug, Default)]
 struct RootPort {
     bits: u32,
+    /// When a device has come or gone.
+    changed_at: u64,
     device: Option<Device>,
     reset: u64,
     trick: Option<PortTrick>,
@@ -368,6 +370,9 @@ pub struct Paper {
     /// What moves to the half for USB 2 after the driver has switched off this port of USB 3: the
     /// port, after how many microseconds, and where it then appears.
     pub movers: Vec<(u8, u64, Way, Option<Device>)>,
+    /// The devices that somebody has pulled out of the controller while they were connected, and
+    /// when.
+    pub gone: Vec<(u64, Device)>,
     /// When the driver has switched off a port of USB 3.
     pub links_off: Vec<u64>,
     /// If it is there, the controller does nothing by itself any more, and checks nothing. Its
@@ -457,6 +462,7 @@ impl Paper {
             writes: 0,
             has_lying_hub: false,
             movers: Vec::new(),
+            gone: Vec::new(),
             links_off: Vec::new(),
             ghosts: None,
             build,
@@ -1102,7 +1108,13 @@ impl Paper {
         );
         let port = &mut self.ports[number];
         let old = port.device.take();
+        if let Some(old) = &old
+            && port.bits & CONNECTED != 0
+        {
+            self.gone.push((self.now, old.clone()));
+        }
         port.device = device;
+        port.changed_at = self.now;
         port.reset = 0;
         port.trick = None;
         if is_fast {
@@ -1222,7 +1234,15 @@ impl Paper {
         let is_broken = matches!(old & LINK, INACTIVE | COMPLIANCE);
         if is_reset || is_link_reset {
             assert_ne!(old & LINK, DISABLED, "nothing happens there");
-            assert_eq!(is_link_reset, is_broken, "the wrong kind of reset");
+            // Nobody can notice an exchange between the look at a port and its reset.
+            let is_new = self.now < self.ports[number].changed_at + 100;
+            assert!(
+                is_link_reset == is_broken || is_new,
+                "the wrong kind of reset"
+            );
+            if is_reset && is_new && old & CONNECTED == 0 {
+                return;
+            }
             let now = self.now;
             let reset = self.number();
             let port = &mut self.ports[number];

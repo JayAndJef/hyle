@@ -10,7 +10,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use usb::{Service, Signals};
 
-use crate::bus::{Device, PortTrick, Speed, Trick, Way};
+use crate::bus::{Device, PortTrick, Speed, Training, Trick, Way};
 use crate::paper::{
     ADD_ENDPOINT, Build, CHANGE_DEVICE, CommandTrick, LEAVE_SLOT, MOVE_ENDPOINT, RESET_ENDPOINT,
     SET_ADDRESS, STOP_ENDPOINT, TAKE_SLOT,
@@ -708,5 +708,172 @@ proptest! {
         steps in vec(step(), 1..70),
     ) {
         run(build, is_steady, has_disks, &steps);
+    }
+}
+
+/// What comes and goes while the driver has not said yet that it has looked at everything.
+#[derive(Clone, Copy, Debug)]
+enum Guest {
+    /// A stick at the half for USB 2 or USB 3.
+    Stick(bool),
+    /// A stick of USB 3 whose connection fails so often.
+    Broken(usize),
+    /// One that trains its connection for long.
+    Slow,
+    /// One whose requests all hang or fail from this one on.
+    Failing(bool, usize, bool),
+    Keyboard,
+    Printer,
+    /// A keyboard with storage, or storage that the driver does not know.
+    Storage(bool),
+    /// A hub of USB 2 with a stick, which comes after so many milliseconds.
+    Hub(u64),
+    /// A hub of USB 3. Its other half comes after so many milliseconds, or never.
+    FastHub(Option<u64>),
+    /// Nothing. Whatever was there is gone.
+    Nothing,
+}
+
+fn guest() -> impl Strategy<Value = Guest> {
+    let time = 0..1_300_u64;
+    prop_oneof![
+        4 => any::<bool>().prop_map(Guest::Stick),
+        2 => (1..5_usize).prop_map(Guest::Broken),
+        1 => Just(Guest::Slow),
+        3 => (any::<bool>(), 0..6_usize, any::<bool>())
+            .prop_map(|(is_fast, from, hangs)| Guest::Failing(is_fast, from, hangs)),
+        1 => Just(Guest::Keyboard),
+        1 => Just(Guest::Printer),
+        1 => any::<bool>().prop_map(Guest::Storage),
+        2 => time.clone().prop_map(Guest::Hub),
+        2 => prop::option::weighted(0.8, time).prop_map(Guest::FastHub),
+        9 => Just(Guest::Nothing),
+    ]
+}
+
+/// Lets a guest come to a hole in the case, which is a port of USB 3 and one of USB 2.
+fn welcome(world: &mut World, hole: u8, model: u16, guest: Guest) {
+    let [fast, slow] = [hole, hole + 4];
+    let stick = |is_fast: bool| {
+        let speed = if is_fast { Speed::Super } else { Speed::High };
+        let mut device = Device::stick_with(speed, [1, 2], 0);
+        device.description[10..12].copy_from_slice(&model.to_le_bytes());
+        device
+    };
+    let trained = |trainings: Vec<Training>| {
+        let mut device = stick(true);
+        device.trainings = trainings.into();
+        device
+    };
+    // One hole has room for one device.
+    for port in [fast, slow] {
+        if world.paper.device(&[port]).is_some() {
+            world.paper.plug(&[port], None);
+        }
+    }
+    let device = match guest {
+        Guest::Nothing => return,
+        Guest::Stick(is_fast) => stick(is_fast),
+        Guest::Broken(count) => trained(vec![Training::Compliance; count]),
+        Guest::Slow => trained(vec![Training::Slow; 9]),
+        Guest::Failing(is_fast, from, hangs) => {
+            let mut device = stick(is_fast);
+            let trick = if hangs { Trick::Never } else { Trick::Stall };
+            let tricks = (from..from + 100).map(|number| (number, trick.clone()));
+            device.tricks.extend(tricks);
+            device
+        }
+        Guest::Keyboard => Device::keyboard(),
+        Guest::Printer => Device::printer(),
+        Guest::Storage(true) => Device::keyboard_with_storage([8, 6, 0x50]),
+        Guest::Storage(false) => Device::new_storage(),
+        Guest::Hub(time) => {
+            let stick = stick(false);
+            world.after(1_000 * time, move |world| {
+                let hub = world.paper.device(&[slow]);
+                let has_room =
+                    hub.is_some_and(|hub| hub.port(2).is_some_and(|port| port.device.is_none()));
+                if has_room {
+                    world.paper.plug(&[slow, 2], Some(stick));
+                }
+            });
+            Device::hub(Speed::High, 4)
+        }
+        Guest::FastHub(time) => {
+            if let Some(time) = time {
+                world.after(1_000 * time, move |world| {
+                    let paper = &mut world.paper;
+                    let hub = paper.device(&[fast]);
+                    // Another guest can be there meanwhile.
+                    if hub.is_some_and(|hub| hub.description[4] == 9)
+                        && paper.device(&[slow]).is_none()
+                    {
+                        paper.plug(&[slow], Some(Device::hub(Speed::High, 4)));
+                    }
+                });
+            }
+            Device::fast_hub()
+        }
+    };
+    let port = if device.speed.is_usb3() { fast } else { slow };
+    world.paper.plug(&[port], Some(device));
+}
+
+/// Returns the ports whose devices the driver can never know well enough.
+fn riddles(world: &mut World) -> Vec<u8> {
+    let offers = [&world.disks, &world.server].map(|server| server.offers.clone());
+    let offered: Vec<u16> = offers.iter().flatten().map(|(.., model)| *model).collect();
+    let is_riddle = |port: &u8| {
+        let half = *port > 4 || world.paper.device(&[port + 4]).is_some();
+        let Some(device) = world.paper.device(&[*port]) else {
+            return false;
+        };
+        if device.description[4] == 9 {
+            return device.speed.is_usb3() && !half;
+        }
+        let model = u16::from_le_bytes([device.description[10], device.description[11]]);
+        if device.stick.is_none() {
+            return device.has_storage();
+        }
+        let is_fast = device.speed.is_usb3();
+        // A connection that fails has no event, so the driver need not know of the device.
+        let is_connected = !is_fast || world.paper.link(*port) == 0;
+        is_connected && !offered.contains(&model)
+    };
+    (1..=8).filter(is_riddle).collect()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 256, failure_persistence: None, ..ProptestConfig::default() })]
+
+    /// Devices leave and come back at any moment, also at the other half of their port, while the
+    /// driver still looks. `World::check_looked` sees whether it calls `looked` too early.
+    #[test]
+    fn guests_can_come_and_go_before_the_driver_has_looked(
+        is_steady in any::<bool>(),
+        guests in vec((1..5_u8, 0..1_300_000_u64, guest()), 1..14),
+    ) {
+        let mut computer = Computer::with_disks(Build::default(), |world| {
+            world.is_steady = is_steady;
+        });
+        for (model, (hole, time, guest)) in (1..).zip(guests) {
+            computer.world.get().after(time, move |world| welcome(world, hole, model, guest));
+            computer.wait(time / 1_000 + 1);
+            prop_assert_eq!(computer.end, None);
+        }
+        computer.wait(40_000);
+        prop_assert_eq!(computer.end, None);
+        let mut world = computer.world.get();
+        let riddles = riddles(&mut world);
+        let has_looked = !world.disks.looked.is_empty();
+        prop_assert!(has_looked || !riddles.is_empty(), "nothing is open: {:?}", world.log);
+        if !has_looked {
+            // "The log says which port it is, and why."
+            for port in riddles {
+                let start = format!("WARN usb/1: port {port}: ");
+                let is_there = world.log.iter().any(|(_, line)| line.starts_with(&start));
+                prop_assert!(is_there, "port {port} is missing: {:?}", world.log);
+            }
+        }
     }
 }

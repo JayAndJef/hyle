@@ -308,8 +308,8 @@ fn read_port(status: u16, changes: u16) -> Look {
             (false, true) => Some(Speed::High),
             (true, true) => None,
         },
-        // The hub gets a request of its own for that.
-        has_new_power: false,
+        // Missing power needs a request of its own, and only a port of USB 3 trains a connection.
+        ..Look::default()
     }
 }
 

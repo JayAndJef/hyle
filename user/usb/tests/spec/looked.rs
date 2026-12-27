@@ -8,7 +8,7 @@ use usb::End;
 use usb::Service::{Devices, Disks};
 
 use crate::bus::Training::{Compliance, Inactive, Unfinished};
-use crate::bus::{Device, MS, Place, Port, Reply, Speed, Step};
+use crate::bus::{Device, MS, Place, Port, Reply, Speed, Step, configuration, interface};
 use crate::controller::{Before, Firmware, Shape, Trouble, Ways};
 use crate::devices::type_for;
 use crate::offers::SPEEDS;
@@ -112,7 +112,10 @@ fn devices_at_the_controller() {
     computer.plug(&[1], Device::keyboard());
     computer.plug(&[2], Device::stick(Speed::High, 21));
     computer.plug(&[3], Device::stick(Speed::Full, 22));
-    computer.plug(&[4], Device::new(Speed::High, [255, 0, 0], 64, (1, 2)));
+    // Neither a hub nor a device with storage.
+    let mut other = Device::new(Speed::High, [255, 0, 0], 64, (1, 2));
+    other.configuration = configuration(1, 1, &[interface(0, 0, [255, 0, 0])]);
+    computer.plug(&[4], other);
     computer.plug(&[5], Device::hub(Speed::High, 4));
     computer.plug(&[11], Device::stick(Speed::Super(4), 23));
     computer.start().unwrap();
@@ -197,7 +200,8 @@ fn sticks_that_need_several_attempts() {
                             assert_eq!(looked(&computer.get()), None, "{name}");
                             assert!(computer.get().watch.offers.is_empty(), "{name}");
                             computer.pull(&place);
-                            let last = computer.get().now + 300 * MS;
+                            // "It also begins anew when a device disappears that is still open."
+                            let last = computer.get().now + SECOND + 300 * MS;
                             wait(&mut computer, 3_000);
                             check_soon(&computer, last, &name);
                             continue;
@@ -213,7 +217,7 @@ fn sticks_that_need_several_attempts() {
     }
 }
 
-/// "… unless the driver has read before that it is neither a stick nor a hub." A keyboard that fails
+/// "… unless the driver has read before that it is neither a hub nor a device with storage." A keyboard that fails
 /// after its configuration does not hold the call back, and one that fails before does. So does a hub
 /// at any step, because a stick can be behind it.
 #[test]
@@ -262,8 +266,13 @@ fn other_devices_that_fail() {
             } else {
                 computer.run(25_000);
                 assert_eq!(looked(&computer.get()), None, "{name}");
+                // "The log says which port it is, and why."
+                let is_line = |line: &str| line.starts_with("WARN usb/1: port 3: ");
+                let has_line = computer.get().lines.iter().any(|(_, line)| is_line(line));
+                assert!(has_line, "{name}");
                 computer.pull(&[3]);
-                let last = computer.get().now + 300 * MS;
+                // "It also begins anew when a device disappears that is still open."
+                let last = computer.get().now + SECOND + 300 * MS;
                 wait(&mut computer, 3_000);
                 check_soon(&computer, last, &name);
             }

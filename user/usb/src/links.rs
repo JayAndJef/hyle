@@ -16,6 +16,9 @@ use crate::trouble::Trouble;
 
 /// How long after an event the driver looks at the connections, in thousandths of a second.
 const LOOK_TIME: u32 = 1_000;
+/// How long the other half of a hub has to come, in thousandths of a second. As long as this, a port
+/// that is on again has for its device.
+const HALF_TIME: u32 = 1_000;
 /// How often a port is reset at once, if nothing is connected there afterwards.
 const QUICK_RESETS: u8 = 3;
 /// How many looks the driver leaves out before each further reset. With the one that comes next,
@@ -51,6 +54,15 @@ struct Link {
     is_off: bool,
     /// Whether its connection has failed, and one of the resets that come at once can still help.
     is_open: bool,
+    /// Whether its connection was being trained at the last look.
+    is_training: bool,
+    /// Whether its connection had failed at the last look.
+    has_failed: bool,
+    /// How long the driver waits after it has switched the port off or on: for the other half of the
+    /// hub, or for a device.
+    wait: Option<Timer>,
+    /// Whether the log says already that the other half of the hub here has not come.
+    is_told: bool,
 }
 
 /// All ports of USB 3.
@@ -76,12 +88,28 @@ impl Links {
             rest: 0,
             is_off: false,
             is_open: false,
+            is_training: false,
+            has_failed: false,
+            wait: None,
+            is_told: false,
         });
         Self {
             links: links.collect(),
             timer: None,
             is_due_again: false,
         }
+    }
+
+    /// Returns all times that are running.
+    pub(crate) fn timers_mut(&mut self) -> impl Iterator<Item = &mut Timer> {
+        let waits = self.links.iter_mut().filter_map(|link| link.wait.as_mut());
+        self.timer.as_mut().into_iter().chain(waits)
+    }
+
+    /// Returns whether the log says already that the other half of the hub at this port has not come.
+    pub(crate) fn is_told(&self, path: Path) -> bool {
+        let mut links = self.links.iter();
+        links.any(|link| link.port == path.root() && link.is_told)
     }
 
     /// Returns the port with this number.
@@ -105,9 +133,10 @@ impl<H: Hardware, C> Usb<H, C> {
 
     /// Looks at the connections of all ports, if it is time for that. Returns whether it was.
     pub(crate) fn tend_links(&mut self, now: u64) -> Result<bool, Trouble> {
+        let has_waited = self.end_waits(now)?;
         let is_time = |timer| self.is_over(timer, now);
         if !self.links.timer.is_some_and(is_time) {
-            return Ok(false);
+            return Ok(has_waited);
         }
         self.links.timer = None;
         for number in 0..self.links.links.len() {
@@ -115,16 +144,27 @@ impl<H: Hardware, C> Usb<H, C> {
                 break;
             };
             self.look_at_port(link.port)?;
-            // The hub had 1 second to connect with its other half.
-            if link.is_off && link.other.is_some() && link.half != OtherHalf::There {
-                self.switch_link_on(link.port);
-            }
+            // This look can have changed something.
+            let Some(link) = self.links.links.get(number).copied() else {
+                break;
+            };
             if link.is_off {
+                // The controller was not ready for that before.
+                if link.wait.is_none() && link.other.is_some() && link.half != OtherHalf::There {
+                    self.switch_link_on(link.port);
+                }
                 continue;
             }
             if !self.controller.has_failed(link.port) {
                 if !self.controller.is_in_reset(link.port) {
                     self.close_link(link.port);
+                    if let Some(link) = self.links.find(link.port)
+                        && !link.is_training
+                    {
+                        // Nothing is there any more. The next device gets all of its quick resets.
+                        link.resets = 0;
+                        link.rest = 0;
+                    }
                 }
                 continue;
             }
@@ -156,6 +196,61 @@ impl<H: Hardware, C> Usb<H, C> {
         Ok(true)
     }
 
+    /// Goes on with the ports whose time to wait is over. Returns whether there were any.
+    fn end_waits(&mut self, now: u64) -> Result<bool, Trouble> {
+        let mut has_waited = false;
+        for number in 0..self.links.links.len() {
+            let Some(link) = self.links.links.get(number).copied() else {
+                break;
+            };
+            if !link.wait.is_some_and(|timer| self.is_over(timer, now)) {
+                continue;
+            }
+            has_waited = true;
+            if let Some(link) = self.links.find(link.port) {
+                link.wait = None;
+            }
+            self.look_at_port(link.port)?;
+            // This look can have changed something.
+            let Some(link) = self.links.links.get(number).copied() else {
+                break;
+            };
+            if !self.is_half_missing(&link) {
+                continue;
+            }
+            if !link.is_told {
+                let text = format_args!("a hub of USB 3, but its half for USB 2 does not come");
+                let path = Path::new(link.port);
+                let is_told = self.log.device(&mut self.hardware, true, path, text);
+                if let Some(link) = self.links.find(link.port) {
+                    link.is_told = is_told;
+                }
+            }
+            if link.other.is_some() {
+                self.switch_link_on(link.port);
+            }
+        }
+        Ok(has_waited)
+    }
+
+    /// Returns whether a port is off because of a hub whose other half is not there.
+    fn is_half_missing(&self, link: &Link) -> bool {
+        if !link.is_off {
+            return false;
+        }
+        if link.other.is_some() {
+            return link.half != OtherHalf::There;
+        }
+        // Nobody knows which half belongs to which. So there must be as many as ports that are off.
+        let links = self.links.links.iter();
+        let halves = self.devices.iter().filter(|device| {
+            let root = device.path.root();
+            let is_inner = device.path.hub().is_none() && self.controller.has_inner_hub(root);
+            device.names.is_hub() && !self.controller.is_usb3(root) && !is_inner
+        });
+        halves.count() < links.filter(|link| link.is_off).count()
+    }
+
     /// Notes that no quick reset of this port can help any more. If its connection has failed until
     /// now, the device moves to the half for USB 2, and needs time for that.
     fn close_link(&mut self, port: u8) {
@@ -172,6 +267,14 @@ impl<H: Hardware, C> Usb<H, C> {
         let Some(link) = self.links.find(port) else {
             return false;
         };
+        let was_open = link.is_training || link.has_failed && link.resets == 0;
+        link.is_training = look.is_training;
+        link.has_failed = look.has_failed;
+        let is_empty = !look.is_connected && !look.is_training && !look.has_failed;
+        // Right after the port is on again, the same hub can still be on its way.
+        if is_empty && !link.is_off && link.wait.is_none() {
+            link.is_told = false;
+        }
         let is_new = !look.is_connected || look.has_changed;
         if is_new && !link.is_off && link.half == OtherHalf::Gone {
             link.half = OtherHalf::Empty;
@@ -183,7 +286,16 @@ impl<H: Hardware, C> Usb<H, C> {
             // It is on again, such as after it has lost its power.
             link.is_off = false;
         }
-        link.is_off
+        let is_off = link.is_off;
+        if was_open && is_empty {
+            // The device can come back at once, also at the other half.
+            self.look_anew();
+        }
+        if look.is_training || look.has_failed {
+            // No event tells how that goes on, whoever has asked for this look.
+            self.look_at_links_later();
+        }
+        is_off
     }
 
     /// If this is a port of USB 2, notes what is there for the port of USB 3 at the same hole. If
@@ -200,6 +312,9 @@ impl<H: Hardware, C> Usb<H, C> {
             (false, true) => OtherHalf::Gone,
             (false, false) => link.half,
         };
+        if link.half == OtherHalf::There {
+            link.is_told = false;
+        }
         if is_gone && link.is_off {
             let port = link.port;
             self.switch_link_on(port);
@@ -214,10 +329,14 @@ impl<H: Hardware, C> Usb<H, C> {
         self.forget(Path::new(port));
         self.controller.switch_power_off(port);
         self.look_at_links_later();
+        let wait = self.begin(HALF_TIME);
         let Some(link) = self.links.find(port) else {
             return;
         };
         link.is_off = true;
+        link.is_training = false;
+        link.has_failed = false;
+        link.wait = Some(wait);
         let is_gone = link.half == OtherHalf::Gone;
         // Only now do the devices behind the hub move to its other half, also if that has been there
         // for long.
@@ -227,28 +346,33 @@ impl<H: Hardware, C> Usb<H, C> {
         }
     }
 
-    /// Returns whether a device can still appear at a port of USB 3 that was there at the start: its
-    /// connection is being trained, or has failed and not all resets that come at once are over, or a
-    /// hub there has not come with its other half yet.
-    pub(crate) fn has_open_link(&self) -> bool {
-        self.links.links.iter().any(|link| {
-            if link.is_off {
-                link.other.is_some() && link.half != OtherHalf::There
-            } else {
-                // Not every failure has an event, so the driver may not have acted on it yet.
-                link.is_open
-                    || link.resets == 0 && self.controller.has_failed(link.port)
-                    || self.controller.is_training(link.port)
-            }
-        })
+    /// Returns the ports of USB 3 at which a device can still appear that was there at the start: the
+    /// connection was being trained at the last look, or has failed and not all resets that come at
+    /// once are over, or a hub there has not come with its other half. Each comes with whether the log
+    /// says that already.
+    ///
+    /// This does not look at the ports. If a device has connected since the last look, the driver
+    /// does not know it yet, and the port must count as open until then.
+    pub(crate) fn open_links(&self) -> impl Iterator<Item = (u8, bool)> {
+        let links = self.links.links.iter();
+        let open = links.filter(|link| {
+            // Not every failure has an event, so the driver may not have acted on it yet.
+            link.is_open
+                || link.has_failed && link.resets == 0
+                || link.is_training
+                || self.is_half_missing(link)
+        });
+        open.map(|link| (link.port, link.is_told))
     }
 
     /// Switches a port on again. If the controller is not ready for that, the driver tries it again
     /// at the next look.
     fn switch_link_on(&mut self, port: u8) {
         let is_on = self.controller.switch_power_on(port);
+        let wait = self.begin(HALF_TIME);
         if let Some(link) = self.links.find(port) {
             link.is_off = !is_on;
+            link.wait = is_on.then_some(wait);
             link.half = OtherHalf::Empty;
         }
         self.look_anew();

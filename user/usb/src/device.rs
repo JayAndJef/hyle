@@ -1,5 +1,7 @@
 //! The devices that the driver knows, and in which state each one is.
 
+use core::fmt;
+
 use crate::descriptors::{Endpoint, HubFacts, Names, Pair};
 use crate::hardware::Service;
 use crate::keys::Keys;
@@ -43,10 +45,37 @@ pub(crate) struct Device {
     /// Whether `usb-disks` never gets it any more: it did not want the device or has passed it on,
     /// or `usb-devices` had it already.
     pub(crate) skips_disks: bool,
-    /// Whether nothing is open about it for [`looked`](crate::looked) once it is ignored: it was
-    /// offered, or has said that it is neither a stick nor a hub. The next attempts do not change
+    /// Why it keeps the driver from calling [`looked`](crate::looked). `None` once it was offered, or
+    /// has said that it is neither a hub nor a device with storage. The next attempts do not change
     /// that, unless it then says something else.
-    pub(crate) is_settled: bool,
+    pub(crate) doubt: Option<Doubt>,
+}
+
+/// Why nobody knows yet whether the right stick is at this port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Doubt {
+    /// The device has not said what it is.
+    Silent,
+    /// It is a stick, and was not offered yet.
+    Stick,
+    /// It is a hub, and perhaps not everything behind it is known.
+    Hub,
+    /// It has storage that the driver does not use.
+    Storage,
+    /// Its description has a part that the driver has not read.
+    Unread,
+}
+
+impl fmt::Display for Doubt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Silent => "it has not said what it is",
+            Self::Stick => "it is a stick that does not work yet",
+            Self::Hub => "it is a hub, and something behind it can be missing",
+            Self::Storage => "it has storage that Hyle cannot use",
+            Self::Unread => "it can have storage in a part that Hyle does not read",
+        })
+    }
 }
 
 /// What happens with a device.

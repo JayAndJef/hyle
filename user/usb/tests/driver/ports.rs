@@ -321,6 +321,38 @@ fn the_other_half_is_remembered() {
     assert_eq!(computer.world.get().paper.link(2), 5);
 }
 
+/// What the log says about a hub at port 2 without its other half.
+pub const HALF_IS_MISSING: &str =
+    "WARN usb/1: port 2: a hub of USB 3, but its half for USB 2 does not come";
+
+/// Each hub gets one line, however often the driver tries it again.
+#[test]
+fn each_hub_without_its_half_is_reported_once() {
+    let mut computer = computer();
+    for wait in [0, 100, 400, 900, 1_300] {
+        computer.plug(&[2], Device::fast_hub());
+        computer.wait(20_000 + wait);
+        assert_eq!(computer.log(), [HALF_IS_MISSING], "{wait}");
+        computer.pull(&[2]);
+        computer.wait(3_000);
+        assert_eq!(computer.log(), [""; 0]);
+    }
+    // One with both halves in between.
+    computer.plug(&[2], Device::fast_hub());
+    computer.wait(5_000);
+    computer.plug(&[6], Device::hub(Speed::High, 4));
+    computer.wait(5_000);
+    computer.pull(&[6]);
+    computer.wait(5_000);
+    let lines = [
+        HALF_IS_MISSING,
+        "usb/1: port 6: a hub with 4 ports, 05e3:0608",
+        "usb/1: port 6: gone",
+        HALF_IS_MISSING,
+    ];
+    assert_eq!(computer.log(), lines);
+}
+
 /// The half for USB 2 comes later, or never. Then the port is off for 1 second, so that it can
 /// notice at some time that the hub is pulled out.
 #[test]
@@ -342,7 +374,11 @@ fn the_other_half_can_be_missing() {
         computer.wait(1_200);
         assert_eq!(computer.world.get().paper.link(2), 5, "{time}");
         let lines = computer.log();
-        assert_eq!(lines.len(), if time < 10_000 { 2 } else { 0 }, "{lines:?}");
+        let is_line = |line: &&String| **line == HALF_IS_MISSING;
+        let is_late = time > 1_500;
+        assert_eq!(lines.iter().filter(is_line).count(), usize::from(is_late));
+        let others = if time < 10_000 { 2 } else { 0 };
+        assert_eq!(lines.len(), others + usize::from(is_late), "{lines:?}");
     }
 }
 

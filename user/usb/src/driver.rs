@@ -17,7 +17,7 @@ use runtime::root::{Root, RootCalls};
 
 use crate::controller::{Controller, Look, Tables};
 use crate::descriptors::Names;
-use crate::device::{Device, Preparing, State};
+use crate::device::{Device, Doubt, Preparing, State};
 use crate::hardware::{Hardware, Service, Signals};
 use crate::keys::{Keys, REPORT, modifier_bit};
 use crate::layout::Layout;
@@ -192,6 +192,8 @@ pub struct Usb<H: Hardware, C = SystemCalls> {
     /// How far the driver has looked at everything that was there at the start. `None` if nobody
     /// has to hear of that, or not any more.
     pub(crate) looking: Option<Looking>,
+    /// When the log says what keeps the driver from that, if anything still does.
+    pub(crate) patience: Option<Timer>,
     /// The connection to the keyboard server.
     typing: Typing,
     /// Whether there is a clock, as far as the driver knows. Without one, no time is ever over.
@@ -276,6 +278,7 @@ pub fn start<H: Hardware, C: RootCalls>(
         links,
         sticks: Sticks::new(settings.disks),
         looking: None,
+        patience: None,
         typing: Typing::new(),
         has_clock: true,
         alarm: None,
@@ -1089,6 +1092,10 @@ impl<H: Hardware, C> Usb<H, C> {
     /// Notes how a port is, of the controller or of a hub.
     pub(crate) fn see(&mut self, path: Path, look: Look) {
         if look.has_changed || !look.is_connected {
+            // It can come back at once, also at the other half of its port.
+            if self.is_open_behind(path) {
+                self.look_anew();
+            }
             self.forget(path);
         }
         if !look.is_connected {
@@ -1112,7 +1119,7 @@ impl<H: Hardware, C> Usb<H, C> {
                 is_known: false,
                 server_ends: 0,
                 skips_disks: false,
-                is_settled: false,
+                doubt: Some(Doubt::Silent),
             });
             return;
         };
@@ -1215,7 +1222,7 @@ impl<H: Hardware, C> Usb<H, C> {
             // It must be offered once more. If it fails before that, nobody knows any more what is
             // on it.
             if let State::Stick(_) = device.state {
-                device.is_settled = false;
+                device.doubt = Some(Doubt::Stick);
             }
         });
         self.put_away(path, State::Waiting);
@@ -1273,7 +1280,8 @@ impl<H: Hardware, C> Usb<H, C> {
 
     /// Writes a line about a device to the log.
     pub(crate) fn write(&mut self, path: Path, is_warning: bool, text: fmt::Arguments<'_>) {
-        self.log.device(&mut self.hardware, is_warning, path, text);
+        // Too many lines are left out, and that is right.
+        let _ = self.log.device(&mut self.hardware, is_warning, path, text);
     }
 
     /// Returns the bits of all modifiers that are held down on any keyboard.
@@ -1367,7 +1375,10 @@ impl<H: Hardware, C> Usb<H, C> {
     /// Calls this for each time after which the driver only looks at something. Nobody waits for
     /// that, so these times have no alarm of their own while another one is running.
     fn each_quiet_timer(&mut self, mut change: impl FnMut(&mut Timer)) {
-        if let Some(timer) = &mut self.links.timer {
+        for timer in self.links.timers_mut() {
+            change(timer);
+        }
+        if let Some(timer) = &mut self.patience {
             change(timer);
         }
         if let Some(timer) = &mut self.sticks.devices.retry {

@@ -451,6 +451,46 @@ impl Device {
         self.stick.as_mut().unwrap()
     }
 
+    /// A keyboard with a part for storage, such as one with a reader for cards.
+    pub fn keyboard_with_storage(names: [u8; 3]) -> Self {
+        let mut device = Self::keyboard_with(Speed::Full, 64, 8, 10);
+        let [class, subclass, protocol] = names;
+        device
+            .configuration
+            .extend([9, 4, 1, 0, 2, class, subclass, protocol, 0]);
+        device.configuration.extend([7, 5, 0x82, 2, 64, 0, 0]);
+        device.configuration.extend([7, 5, 0x02, 2, 64, 0, 0]);
+        device.count_configuration();
+        device
+    }
+
+    /// Storage that speaks only the newer language ("UAS").
+    pub fn new_storage() -> Self {
+        let mut device = Self::printer();
+        device.configuration[9 + 5..9 + 8].copy_from_slice(&[8, 6, 0x62]);
+        device
+    }
+
+    /// Writes into the configuration how long it is.
+    pub fn count_configuration(&mut self) {
+        let size = u16::try_from(self.configuration.len()).unwrap();
+        self.configuration[2..4].copy_from_slice(&size.to_le_bytes());
+    }
+
+    /// Returns whether a part of it is for storage.
+    pub fn has_storage(&self) -> bool {
+        let mut rest = &self.configuration[..];
+        while let [length, kind, ..] = *rest
+            && length >= 2
+        {
+            if kind == 4 && rest.get(5) == Some(&8) {
+                return true;
+            }
+            rest = rest.get(usize::from(length)..).unwrap_or_default();
+        }
+        false
+    }
+
     /// A hub with this speed and so many ports.
     pub fn hub(speed: Speed, ports: usize) -> Self {
         let interval = if speed == Speed::High { 12 } else { 255 };

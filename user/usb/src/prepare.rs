@@ -6,7 +6,7 @@ use crate::descriptors::{
     CONFIGURATION, Configuration, DEVICE, DEVICE_SIZE, Endpoint, HEAD_SIZE, HubFacts, MOST, Names,
     START_SIZE, Use, packet_size, total_size,
 };
-use crate::device::{Device, Hub, Keyboard, Kind, Plan, Preparing, State, Step, Stick};
+use crate::device::{Device, Doubt, Hub, Keyboard, Kind, Plan, Preparing, State, Step, Stick};
 use crate::driver::{MOST_IN_USE, Usb};
 use crate::hardware::Hardware;
 use crate::keys::Keys;
@@ -462,13 +462,15 @@ impl<H: Hardware, C> Usb<H, C> {
     fn plan(&mut self, device: &Device, configuration: Configuration) -> Option<Next> {
         let path = device.path;
         let names = device.names;
-        // A hub is one even if its configuration is of no use.
-        let is_foreign = match configuration.usage {
-            Use::Keyboard { .. } => true,
-            Use::Nothing { .. } => !names.is_hub(),
-            Use::Hub(_) | Use::Stick(_) => false,
+        let doubt = match configuration.usage {
+            Use::Stick(_) => Some(Doubt::Stick),
+            // A hub is one even if its configuration is of no use.
+            _ if names.is_hub() => Some(Doubt::Hub),
+            _ if configuration.doubt.is_some() => configuration.doubt,
+            _ if names.configurations > 1 => Some(Doubt::Unread),
+            _ => None,
         };
-        self.change(path, |device| device.is_settled = is_foreign);
+        self.change(path, |device| device.doubt = doubt);
         let kind = match configuration.usage {
             Use::Keyboard {
                 interface,

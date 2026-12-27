@@ -36,14 +36,28 @@ impl Log {
         }
     }
 
-    /// Writes a line about the device at a port, if there were not too many.
+    /// Writes what keeps the driver from calling `looked`. The driver does that only once, so these
+    /// lines always count.
+    pub(crate) fn doubt(
+        &self,
+        hardware: &mut impl Hardware,
+        path: Path,
+        reason: impl fmt::Display,
+    ) {
+        hardware.log(format_args!(
+            "WARN usb/{}: port {path}: keeps Hyle from choosing a stick, because {reason}",
+            self.number
+        ));
+    }
+
+    /// Writes a line about the device at a port, if there were not too many. Returns whether it did.
     pub(crate) fn device(
         &mut self,
         hardware: &mut impl Hardware,
         is_warning: bool,
         path: Path,
         text: fmt::Arguments<'_>,
-    ) {
+    ) -> bool {
         let number = self.number;
         let warning = if is_warning { "WARN " } else { "" };
         let now = hardware.now();
@@ -54,12 +68,15 @@ impl Log {
             *time = Some(now);
             self.oldest = (self.oldest + 1) % MOST;
             hardware.log(format_args!("{warning}usb/{number}: port {path}: {text}"));
-        } else if is_free(self.left_out) {
+            return true;
+        }
+        if is_free(self.left_out) {
             self.left_out = Some(now);
             hardware.log(format_args!(
                 "WARN usb/{number}: too many lines within a minute, so it leaves out some"
             ));
         }
+        false
     }
 
     /// Writes why the program ends. This line always counts.
