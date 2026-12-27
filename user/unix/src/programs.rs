@@ -356,6 +356,14 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
     /// Finds the program for a path. For a script, that is the one in its first line.
     fn image(&mut self, path: &[u8], words: &[&[u8]]) -> Result<Image, Errno> {
         let (file, is_trusted) = self.read_program(path)?;
+        // The start page has the exact limit, but the copy of the words comes before it. Without
+        // memory for that, the program would end instead of getting an error.
+        let size = words.iter().fold(0_usize, |size, word| {
+            size.saturating_add(word.len()).saturating_add(1)
+        });
+        if size > start_page::MAX_SIZE {
+            return Err(Errno::E2BIG);
+        }
         let mut all: Vec<Vec<u8>> = words.iter().map(|word| word.to_vec()).collect();
         if all.is_empty() {
             // Linux does so too, because many programs expect a first word.
