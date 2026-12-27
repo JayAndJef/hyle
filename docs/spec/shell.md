@@ -145,7 +145,8 @@ A file with the number 72 in byte 7 of its header is a [Unix program](unix.md). 
 | Streams | It is admitted to both streams of the terminal, also if `stdin` or `stdout` lead elsewhere |
 | [Start page](start-page.md#version-2) | Version 2, with the terminal and [the environment](unix.md#what-a-program-finds) |
 | Its words | `PWD` in the environment is the current folder. There is no way to set others in this shell. `env A=1 ./a` does it for one command |
-| The group in front | In a pipeline, the first Unix program that has been started. The shell [sets it](terminal.md#set_front-and-front) |
+| The group in front | In a pipeline, that of the first Unix program that has been started. The shell [sets it](terminal.md#set_front-and-front). The others can [read the keyboard](unix.md#the-terminal) too |
+| `umask` | 022 |
 
 **The number is no protection,** because everybody can write it into a file of their own. It only says how a program wants to be started. `copies` gives nothing that a program could not have by starting others, and all of it stays within its [limit](copies.md#the-pot).
 
@@ -188,7 +189,7 @@ A program of the user can reach no other computer, unless the line says so:
 
 After a crash, the shell prints what has happened: the kind of the fault, the address of the instruction, and for a forbidden access the address that the program wanted.
 
-If somebody stops a command with Ctrl+C, the rest of the line does not run either. For a Unix program, that is so if its result is 130. After Ctrl+\, it goes on, as after any other command that has failed.
+**After Ctrl+C,** the rest of the line does not run. The result is 130 if this has ended a program, and otherwise that of the last one, which was faster. There are two exceptions, because a Unix program can handle Ctrl+C. If the last program of the pipeline is one, only its own result counts: the line goes on, unless that is 130. And if all programs that still ran have handled it, the line goes on too. After Ctrl+\, it goes on, as after any other command that has failed.
 
 While a command runs, the shell [watches](process-server.md#watch) it and [listens](terminal.md#listen) to its terminal, with one Notification for both. It does not use `wait` until the command has ended, because it would not hear Ctrl+C then.
 
@@ -209,7 +210,7 @@ The shell reads by [keys](terminal.md#three-ways-of-reading) while it waits for 
 | Ctrl+D | In an empty line: ends the shell. Otherwise it is Delete |
 | Enter | Runs the line |
 
-The prompt is the current folder, followed by `$` and a space, unless [the settings](settings.md) say something else. It always begins at the start of a row, also if a program has not ended its last line.
+The prompt is the current folder, followed by `$` and a space, unless [the settings](settings.md) say something else. It always begins at the start of a row, also if a program has not ended its last line. A character that a terminal [does not show](terminal.md#what-can-be-printed) appears in the line as its number, such as `<301>`.
 
 ## Settings
 

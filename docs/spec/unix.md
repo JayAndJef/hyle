@@ -177,7 +177,7 @@ Hyle has no users. What a program may do is decided by [permissions](../how/perm
 
 These settings belong to the terminal, and stay when the program ends. Our own shell sets the usual ones again after each line.
 
-**The group in front** is the one that gets Ctrl+C. When a session begins, that is the group of its first program. `tcsetpgrp` sets it. If a program of another group reads from the terminal, that fails with `EIO`. POSIX wants to stop the program instead, which Hyle cannot.
+**The group in front** is the one that gets Ctrl+C. When a session begins, that is the group of its first program. `tcsetpgrp` sets it. If a program reads from the terminal while another group of its session is in front, that fails with `EIO`. POSIX wants to stop the program instead, which Hyle cannot. **If the group in front belongs to no program of the session, everybody in it can read.** That is so for the second program in a line of our own shell, such as `less` in `/usr/bin/grep a b | less`, because each one there has a session of its own. `tcgetpgrp` then returns that number, and no group of the session has it, as POSIX allows.
 
 The size of a terminal never changes, so `SIGWINCH` never comes.
 

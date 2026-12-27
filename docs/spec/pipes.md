@@ -4,6 +4,8 @@ A pipe carries bytes from one program to another: what one writes, the other rea
 
 The shell uses it for `ls | grep txt`: `stdout` of the first program and `stdin` of the second lead to the two ends of one pipe.
 
+It serves up to 256 programs at once. At most about 120 of them can have a buffer, because the root program [lets a program share](memory-server.md#share) no more than 128 ranges.
+
 **Not done:** nothing keeps one program from using up all pipes together with programs that it has started.
 
 ## The two ends
