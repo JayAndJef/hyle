@@ -33,22 +33,22 @@ impl Run {
 const PLACE: pci::Place = pci::Place(0x20);
 
 /// The card of a virtual computer.
-const CARD: pci::Device = pci::Device {
+pub const CARD: pci::Device = pci::Device {
     place: PLACE,
     maker: 0x1af4,
     model: 0x1041,
     class: 0x02_0000,
 };
 
-const NAMES: [&str; 3] = ["net", "random", "virtio-net"];
+pub const NAMES: [&str; 3] = ["net", "random", "virtio-net"];
 
 /// The code of `random` without a good source.
-const NO_SOURCE: u64 = 2;
+pub const NO_SOURCE: u64 = 2;
 
 /// Longer than any reset may take.
 const FOR_EVER: u64 = u64::MAX;
 
-const TOO_OFTEN: &str = "crashes too often, and is not started again";
+pub const TOO_OFTEN: &str = "crashes too often, and is not started again";
 
 /// The registers of a card: 16 KiB, somewhere else for each.
 pub fn area(devices: &[pci::Device], place: pci::Place, number: u8) -> Option<(u64, u64)> {
@@ -183,7 +183,7 @@ fn freed(world: &World) -> Vec<u64> {
 }
 
 /// A computer with the usual disk, so many USB controllers, and a network card.
-fn computer(controllers: u16, is_limited: bool) -> World {
+pub fn computer(controllers: u16, is_limited: bool) -> World {
     let world = usb::computer(controllers, is_limited);
     world.notes.borrow_mut().devices.insert(2, CARD);
     world
@@ -200,7 +200,7 @@ fn log(world: &World) -> String {
 }
 
 /// The programs for the network that run.
-fn network(world: &World) -> Vec<String> {
+pub fn network(world: &World) -> Vec<String> {
     let running = world.running().into_keys();
     running.filter(|name| NAMES.contains(&&**name)).collect()
 }
@@ -239,7 +239,7 @@ fn drivers(world: &World) -> Vec<u64> {
 }
 
 /// Lets `init` react, and once more to what the new programs do.
-fn react(world: &World, init: &mut InitOnPaper) {
+pub fn react(world: &World, init: &mut InitOnPaper) {
     for _ in 0..2 {
         init.step();
         world.clone().settle(1);
@@ -249,13 +249,13 @@ fn react(world: &World, init: &mut InitOnPaper) {
 }
 
 /// Ends any program long after everything else, and lets `init` react.
-fn end(world: &World, init: &mut InitOnPaper, name: &str, code: u64) {
+pub fn end(world: &World, init: &mut InitOnPaper, name: &str, code: u64) {
     world.time.set(world.time.get() + 60_000);
     end_now(world, name, code);
     react(world, init);
 }
 
-fn end_now(world: &World, name: &str, code: u64) {
+pub fn end_now(world: &World, name: &str, code: u64) {
     match name {
         "virtio-net" => world.end_card(code),
         _ if name.starts_with("usb/") => world.end_usb(name, code),
@@ -684,7 +684,7 @@ fn a_card_that_cannot_be_used_is_left_alone() {
 }
 
 /// Checks that nothing for the network runs any more, and that nothing brings it back.
-fn check_over(world: &World, init: &mut InitOnPaper) {
+pub fn check_over(world: &World, init: &mut InitOnPaper) {
     let line = "ERROR the processor has no good source of random numbers, so the network stays off";
     let expected = world.running().len();
     for name in ["shell/1", "pci", "log", "keyboard", "shell/1"] {
@@ -741,6 +741,41 @@ fn without_random_numbers_the_network_ends() {
             }
             check_over(&world, &mut init);
         }
+    }
+}
+
+/// A program can end before `init` has asked to hear of its end. The code counts all the same.
+#[test]
+fn a_program_can_end_before_init_watches_it() {
+    let random = Name::new("random").unwrap();
+    // At the start.
+    let world = computer(1, true);
+    world.root.server().end_at_begin(random, NO_SOURCE);
+    let mut init = usb::start_with(&world, archive(""));
+    assert_eq!(story(&world), "");
+    assert_eq!(usb::count(&world, "random has ended with 2"), 1);
+    check_over(&world, &mut init);
+
+    // After a crash.
+    for is_limited in [false, true] {
+        let world = computer(1, is_limited);
+        let mut init = usb::start_with(&world, archive(""));
+        world.root.server().end_at_begin(random, NO_SOURCE);
+        end(&world, &mut init, "random", PANICKED);
+        assert_eq!(story(&world), "serve, back, reset, back");
+        assert_eq!(freed(&world), drivers(&world));
+        check_over(&world, &mut init);
+    }
+
+    // Any other end is a crash, and the next one runs.
+    for name in ["random", "net"] {
+        let world = computer(1, true);
+        let mut root = world.root.server();
+        root.end_at_begin(Name::new(name).unwrap(), PANICKED);
+        drop(root);
+        let _init = usb::start_with(&world, archive(""));
+        assert_eq!(network(&world), NAMES);
+        assert_eq!(usb::count(&world, &format!("{name} has ended with 357")), 1);
     }
 }
 

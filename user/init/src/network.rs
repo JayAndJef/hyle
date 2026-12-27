@@ -142,6 +142,12 @@ impl Network {
 }
 
 impl<S: System, C: RootCalls> Init<'_, S, C> {
+    /// Returns the first file that the archive lacks for the network.
+    pub(crate) fn missing_network_file(&self) -> Option<&'static str> {
+        let mut files = PROGRAMS.map(Program::file).into_iter();
+        files.find(|file| self.archive.file(file).is_none())
+    }
+
     /// Chooses the first of these network cards, which are in the order of their places.
     pub(crate) fn choose_card(&mut self, cards: &[Place]) {
         let [first, others @ ..] = cards else {
@@ -150,8 +156,7 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         if !self.uses_network {
             return;
         }
-        let mut files = PROGRAMS.map(Program::file).into_iter();
-        if let Some(missing) = files.find(|file| self.archive.file(file).is_none()) {
+        if let Some(missing) = self.missing_network_file() {
             self.note(&format!(
                 "ERROR there is no network, because the archive has no file {missing}"
             ));

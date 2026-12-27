@@ -66,6 +66,11 @@ pub(crate) struct Usb {
 }
 
 impl Usb {
+    /// Returns whether `pci` has named all devices. From then on, `init` also knows the network card.
+    pub(crate) const fn is_known(&self) -> bool {
+        self.controllers.is_some()
+    }
+
     /// Returns how many controllers Hyle uses.
     pub(crate) fn count(&self) -> usize {
         self.controllers.as_ref().map_or(0, Vec::len)
@@ -240,13 +245,24 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         Ok(())
     }
 
+    /// Returns how many controllers Hyle can use, because it has an interrupt for each.
+    fn most_controllers(&self) -> usize {
+        let entry = self.resources(Program::Usb(UsbNumber::FIRST));
+        entry.map_or(0, |entry| entry.interrupts.numbers().count())
+    }
+
+    /// Returns whether Hyle would use a USB controller, if there is one.
+    pub(crate) fn can_use_usb(&self) -> bool {
+        let file = Program::Usb(UsbNumber::FIRST).file();
+        self.most_controllers() > 0 && self.archive.file(file).is_some()
+    }
+
     /// Asks `pci` for all USB controllers, and returns those that Hyle uses. The log says if there
     /// are others. Without a driver in the archive, Hyle uses none, and they stay as they are.
     ///
     /// It also chooses the network card, so that nobody has to ask `pci` again.
     fn find_controllers(&mut self) -> Result<Vec<Controller>, Failure> {
-        let entry = self.resources(Program::Usb(UsbNumber::FIRST));
-        let most = entry.map_or(0, |entry| entry.interrupts.numbers().count());
+        let most = self.most_controllers();
         let mut controllers = Vec::new();
         let mut others: u32 = 0;
         let mut older: u32 = 0;
@@ -285,8 +301,7 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
                  {others}"
             ));
         }
-        let file = Program::Usb(UsbNumber::FIRST).file();
-        if !controllers.is_empty() && self.archive.file(file).is_none() {
+        if !controllers.is_empty() && !self.can_use_usb() {
             self.note(&format!(
                 "ERROR cannot start a driver for USB: {}",
                 Problem::NoFile

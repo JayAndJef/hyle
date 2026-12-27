@@ -10,6 +10,7 @@
 mod disk;
 mod home_stick;
 mod kernel;
+mod memory;
 mod network;
 mod nvme;
 mod search;
