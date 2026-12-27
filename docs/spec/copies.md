@@ -89,7 +89,7 @@ If it fails, nothing has changed, and both programs are as before.
 2. The root program frees the old memory, at most 256 Pages at a time, as for [a program that ends](process-server.md#how-a-program-ends). It counts until it is gone.
 3. Only then does the new contents begin to run.
 
-For all others, the program is Running all the time. `stop` ends it in between too, and so does a signal that is not in the new set.
+For all others, the program is Running all the time. Requests in its name, which another program can send with a borrowed capability, get `Gone` until the third step. `stop` ends it in between too, and so does a signal that is not in the new set.
 
 ### The mark of new programs
 
@@ -182,7 +182,7 @@ Errors, in order:
 | Request | 0 to begin a copy, or the number from the first answer | 0 to begin, or the address from the last answer | 0 | 0 |
 | Answer | The number of the copy | The address from which to go on, or 0 if the copy is complete | 0 | 0 |
 
-Each request copies at most 256 Pages, in which the PageTables are counted, in the order of their addresses. The caller repeats it until word 2 is 0, and then uses [`begin`](process-server.md#begin). Until that, the copy is New.
+Each request copies at most 256 Pages, in which the PageTables are counted, in the order of their addresses. The caller repeats it until word 2 is 0, and then uses [`begin`](process-server.md#begin). Until that, the copy is New. The first request makes the program, and need not copy anything yet. **A request that has copied something succeeds,** also if there is no room for the rest. The next one then fails.
 
 **The caller must not change its ranges between two of these requests.** Otherwise the copy has some of the changes and lacks others, which harms nobody else. What it writes into its memory in between is in the copy if its Page had not been copied yet. The library stores the registers first, and then uses only parts of the stack that the copy does not need.
 
@@ -192,7 +192,7 @@ Errors, in order:
 2. The program is not one of the caller: `NotFound`. It is no copy, or it is complete: `NotAllowed`.
 3. Word 2 is not the address from the last answer for this copy: `InvalidArgument` with 2.
 4. The caller does not have `copies`, or is [fixed](#the-permission): `NotAllowed`.
-5. There is no room for another program, or the pot has 64: `LimitReached`.
+5. There is no room for another program, or the pot has 64: `LimitReached`. The copy would have more than 128 ranges, which can only be if the caller has changed its own meanwhile: `LimitReached` too.
 6. The pot would have more than its limit, or there is not enough free RAM: `OutOfMemory`. This differs from `create`, so that a program can tell memory from places.
 
 If the first request fails, there is no copy. If a later one fails, the copy stays as it is, and the caller can try again or end it with `stop`. **For a copy that is not complete, only `copy`, `stop`, `handle` and `set_group` work.** All other requests that need a new program fail with `NotAllowed`. For a complete copy, all work as for every other new program.
@@ -246,14 +246,14 @@ Errors, in order: the caller does not have `copies`: `NotAllowed`. The program i
 
 With 0 in word 2, nothing is sent. So a program can find out whether another one is there.
 
-**For a group or a whole pot, the caller itself is left out.** If it belongs to the group, it sends the signal to itself afterwards.
+**For a group or a whole pot, the caller itself is left out.** If it belongs to the group, it sends the signal to itself afterwards. If it is alone there, the answer is 0 programs.
 
 **It finds programs in every state.** One that is Ending or Ended ignores the signal. If a program sends itself a signal that it does not handle, it ends and gets no answer.
 
 Errors, in order:
 
 1. The signal is above 64: `InvalidArgument` with 2. Word 3 is above 2: 3. Word 3 is 2 and word 1 is not 0: 1.
-2. There is no such program, or the caller [may not send](#signals) to it: `NotFound`. The same goes for a group without such a program. For a pot without others, the answer is 0 programs.
+2. There is no such program, or the caller [may not send](#signals) to it: `NotFound`. The same goes for a group in which nobody is, or nobody to whom the caller may send.
 
 ## next_signal
 
