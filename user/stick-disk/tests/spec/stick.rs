@@ -635,6 +635,12 @@ impl Stick {
         assert!(rest.iter().all(|byte| *byte == 0), "{bytes:x?}");
         let (first, count) = self.check(command, length, is_in);
         let code = command[0];
+        let news = (0x70, CARD_CHANGED);
+        if self.hides_card && code != REQUEST_SENSE && !self.attentions.contains(&news) {
+            // The answer with this was lost. Without it, nobody could know, because the table can
+            // be the same. A real stick can forget it, and the page has no rule for that.
+            self.attentions.push(news);
+        }
         self.commands.push(Command {
             at: now,
             code,
@@ -920,7 +926,8 @@ impl Stick {
             Some(Trouble::RefuseData(limit, sense)) if limit < data.len().max(1) => {
                 data.truncate(limit);
                 refuses = true;
-                ends.sense = sense;
+                // What the stick has had to say before comes first.
+                ends.sense = ends.sense.or(sense);
             }
             Some(Trouble::RefuseData(limit, sense)) => {
                 ends.trouble = Some(Trouble::RefuseData(limit.saturating_sub(most), sense));
@@ -1143,12 +1150,6 @@ impl Stick {
             self.lose_cache();
         }
         self.swap();
-        let news = (0x70, CARD_CHANGED);
-        if self.hides_card && !self.attentions.contains(&news) {
-            // The answer with this was lost. Without it, nobody could know, because the table can
-            // be the same. A real stick can forget it here, and the page has no rule for that.
-            self.attentions.push(news);
-        }
         if self.tells_of_reset {
             self.attentions.insert(0, (0x70, RESTARTED));
         }
