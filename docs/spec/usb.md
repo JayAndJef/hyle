@@ -55,7 +55,7 @@ The controller writes to RAM by itself. [An IOMMU](device-spaces.md) limits it t
 | 2 | `usb` looks at the port once more. If the device is still there and has not changed, its port is reset, and tells how fast the device is. Then `usb` waits 50 ms | 1 s |
 | 3 | The controller gives it an address. `usb` waits 10 ms | 1 s for each command to the controller |
 | 4 | `usb` reads the first 8 bytes of the description of the device. They say how long its packets can be, and `usb` tells the controller | 1 s for each request |
-| 5 | It reads the whole description, and that of the first configuration. Of a long one, it looks only at the first 1,024 bytes | The same |
+| 5 | It reads the whole description, and that of the first configuration, which it uses. Up to 16,384 bytes of it count, because [cameras](usb-devices.md#looked) can have long ones | The same |
 | 6 | If it is a hub, a keyboard or a stick, `usb` chooses this configuration, and starts to use it | The same |
 
 - **Devices wait in the order in which they came.** One that has failed, or that comes again, goes to the end.

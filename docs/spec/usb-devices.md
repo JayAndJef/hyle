@@ -146,6 +146,8 @@ Only for `usb-disks`. A driver calls it once, as soon as all of this is so:
 
 **A device that has failed [all 3 attempts](usb.md#a-new-device) keeps the driver from calling it,** unless the driver has read before that it is neither a hub nor a device with storage. The same goes for storage that `usb` cannot use, and for a hub of USB 3 whose other half does not come. It could be the right stick, or a hub with this stick behind it, and a copy could be at another port. The log says which port it is, and why. As soon as somebody pulls the device out, it does not count any more.
 
+**For that, the driver reads the whole description of a device, with all its configurations,** because laptops have cameras with a long one, and phones often have several. After the first configuration, it asks for each further one, before it chooses any. Only if one is longer than 16,384 bytes, if there are more than 8, or if a further one cannot be read, the rest can be storage, and the device keeps the driver from calling it. An error at a further configuration does not count as a failed attempt: a keyboard still works.
+
 If this takes too long, `stick-disk` [uses no stick](stick-disk.md#which-stick), which is safe.
 
 A device that arrives before this call counts as there at the start, also if somebody has plugged it in a moment before. **A driver that cannot use its controller** never calls it, because nobody knows what is connected there. It connects to `usb-disks` and ends, so that `stick-disk` decides at once. A copy of the right stick could be at that controller.
