@@ -57,13 +57,14 @@ const READY: [&str; 5] = [
 pub fn test() -> Result<String> {
     // The times of the last run do not matter any more.
     let _ = fs::remove_file(work_dir()?.join(TIMES));
-    let first: [(&str, Part); 10] = [
+    let first: [(&str, Part); 11] = [
         ("the state", state),
         ("ping and names", names),
         ("pages", pages),
         ("a large file", large_file),
         ("who may do what", permissions),
         ("connections from outside", visitors),
+        ("a program that sends without end", flood),
         ("packets that get lost", lost_packets),
         ("the cable", cable),
         ("hostile packets", hostile_packets),
@@ -81,10 +82,16 @@ pub fn test() -> Result<String> {
     ];
     use_computer(Build::Debug, Iommu::Intel, &second)?;
 
-    let third: [(&str, Part); 3] = [
+    // Without an IOMMU, only the reset of the card protects the RAM after a crash.
+    let third: [(&str, Part); 6] = [
         ("the state", state),
+        ("ping and names", names),
         ("pages", pages),
         ("a large file", large_file),
+        ("the crash of net", |person, far| crash(person, far, "net")),
+        ("the crash of the driver", |person, far| {
+            crash(person, far, "virtio-net")
+        }),
     ];
     use_computer(Build::Release, Iommu::None, &third)?;
 
@@ -93,8 +100,8 @@ pub fn test() -> Result<String> {
     use_computer(Build::Release, Iommu::IntelWithoutSnoop, &fourth)?;
     with_the_network_of_qemu()?;
     without_a_card()?;
-    let parts = first.len() + second.len() + third.len() + fourth.len() + 2;
-    Ok(format!("6 computers, {parts} parts, nothing left the test"))
+    let parts = first.len() + second.len() + third.len() + fourth.len() + 3;
+    Ok(format!("7 computers, {parts} parts, nothing left the test"))
 }
 
 /// Turns on a computer with a network card, goes through parts of the test, and turns it off.
@@ -254,7 +261,12 @@ fn pages(person: &mut Person, _: &FarEnd) -> Result {
 
 /// Fetches a large file, and compares every byte.
 fn large_file(person: &mut Person, _: &FarEnd) -> Result {
-    let rows = person.run_within("fetch -o large hyle.test/large", LONG)?;
+    fetch_large(person, LONG)
+}
+
+/// Does that with a limit for the time.
+fn fetch_large(person: &mut Person, limit: Duration) -> Result {
+    let rows = person.run_within("fetch -o large hyle.test/large", limit)?;
     check(rows.is_empty(), "fetch -o", &rows)?;
     let sum = format!("{:016x}", sum(&noise(LARGE)));
     person.expect("probe sum /home/large; rm large", &[&sum])
@@ -339,7 +351,7 @@ fn same(result: Result<Vec<u8>>, wanted: &[u8]) -> Result {
 /// Of 100 packets, 3 get lost in each direction. Nobody notices, apart from the time.
 fn lost_packets(person: &mut Person, far: &FarEnd) -> Result {
     far.lose(30);
-    let result = large_file(person, far);
+    let result = fetch_large(person, 2 * LONG);
     far.lose(0);
     result
 }
@@ -374,13 +386,8 @@ fn cable(person: &mut Person, far: &FarEnd) -> Result {
 
 /// Sends thousands of packets with nonsense in them. All programs must stay the same.
 fn hostile_packets(person: &mut Person, far: &FarEnd) -> Result {
-    let line = "ps | grep net";
-    let numbers = |rows: Vec<String>| -> Vec<String> {
-        let first = |row: &String| row.split_whitespace().next().map(str::to_owned);
-        rows.iter().filter_map(first).collect()
-    };
-    let before = numbers(person.run(line)?);
-    check(before.len() >= 2, "ps", &before)?;
+    let before = programs(person, "")?;
+    let answers = far.packets();
     far.send_raw(nonsense(HOSTILE));
     let start = Instant::now();
     while far.waiting() > 0 {
@@ -393,8 +400,75 @@ fn hostile_packets(person: &mut Person, far: &FarEnd) -> Result {
     }
     ready(person)?;
     person.expect("fetch 10.0.2.2/hello", &[HELLO])?;
-    let after = numbers(person.run(line)?);
-    check(after == before, "a program has started again", &after)
+    let after = programs(person, "")?;
+    check(after == before, "a program has started again", &after)?;
+    // Otherwise `net` would have dropped nearly all of them at the first look.
+    let answers = far.packets() - answers;
+    check(
+        answers > 500,
+        &format!("only {answers} of the packets were good enough for an answer"),
+        &[],
+    )
+}
+
+/// Returns the numbers and names of all programs that run, apart from tools and the one with this name.
+fn programs(person: &mut Person, other: &str) -> Result<Vec<String>> {
+    let rows = person.run("ps")?;
+    let ends = rows.iter().filter_map(|row| {
+        let mut words = row.split_whitespace();
+        let number = words.next()?;
+        let name = words.next_back()?;
+        (number.parse::<u32>().is_ok() && name != other && name != "ps")
+            .then(|| format!("{number} {name}"))
+    });
+    let programs: Vec<_> = ends.collect();
+    check(programs.len() > 15, "ps", &rows)?;
+    Ok(programs)
+}
+
+/// One program sends as much as it can. The others get their time, and the network too.
+fn flood(person: &mut Person, far: &FarEnd) -> Result {
+    let time = |person: &mut Person| -> Result<Duration> {
+        let start = Instant::now();
+        let rows = person.run_within("probe compute 300", LONG)?;
+        check(rows.is_empty(), "probe compute", &rows)?;
+        Ok(start.elapsed())
+    };
+    let alone = time(person)?;
+    let is_waiting = |rows: &[String]| rows.last().is_some_and(|row| row == PROMPT);
+    person.switch("2")?;
+    person.wait_for("terminal 2", COMMAND, is_waiting)?;
+    let received = far.received();
+    person.type_line("allow network probe flood")?;
+    person.control.press(&["ret"])?;
+    thread::sleep(Duration::from_secs(1));
+    person.switch("1")?;
+    person.wait_for("terminal 1", COMMAND, is_waiting)?;
+    let together = time(person)?;
+    person.expect("fetch 10.0.2.2/hello", &[HELLO])?;
+    let received = far.received() - received;
+    write_time(
+        &format!("computing, and {received} bytes meanwhile"),
+        together,
+    )?;
+    write_time("the same alone", alone)?;
+    check(
+        received > 1 << 20,
+        &format!("only {received} bytes were sent"),
+        &[],
+    )?;
+    // Its share is the same. Only starting the program can take a little longer.
+    let is_fair = together < alone.mul_f64(1.4) + Duration::from_millis(300);
+    check(
+        is_fair,
+        &format!("{alone:?} alone, and {together:?} together"),
+        &[],
+    )?;
+    person.switch("2")?;
+    person.control.press(&["ctrl", "c"])?;
+    person.wait_for("the end of the flood", COMMAND, is_waiting)?;
+    person.switch("1")?;
+    person.wait_for("terminal 1", COMMAND, is_waiting).map(drop)
 }
 
 /// Returns packets that begin like real ones, and go on with noise.
@@ -413,7 +487,7 @@ fn nonsense(count: usize) -> Vec<Vec<u8>> {
             *byte = next() as u8;
         }
         // The more of the start is right, the further it gets.
-        let depth = next() % 5;
+        let depth = next() % 7;
         let mut put = |place: usize, bytes: &[u8]| {
             if let Some(there) = packet.get_mut(place..place + bytes.len()) {
                 there.copy_from_slice(bytes);
@@ -421,7 +495,14 @@ fn nonsense(count: usize) -> Vec<Vec<u8>> {
         };
         if depth > 0 {
             put(0, &[0x52, 0x54, 0, 0x12, 0x34, 0x56]);
-            put(12, if next() % 4 == 0 { &[8, 6] } else { &[8, 0] });
+            put(12, &[8, 0]);
+        }
+        if depth == 6 && next() % 4 == 0 {
+            // ARP: a question or an answer of somebody else in the same network.
+            put(12, &[8, 6, 0, 1, 8, 0, 6, 4, 0, 1 + (next() % 2) as u8]);
+            put(28, &[10, 0, 2, 20 + (next() % 200) as u8]);
+            put(38, &[10, 0, 2, 15]);
+            return packet;
         }
         if depth > 1 {
             put(14, &[0x45]);
@@ -437,25 +518,65 @@ fn nonsense(count: usize) -> Vec<Vec<u8>> {
             put(36, &[[0, 68], [31, 144], [192, 0]][next() % 3]);
         }
         if depth > 3 && size >= 34 {
-            let sum = packet[14..34].chunks(2).enumerate();
-            // The place of the sum itself does not count.
-            let sum = sum.filter(|(index, _)| *index != 5);
-            let sum: u32 = sum
-                .map(|(_, two)| u32::from(two[0]) << 8 | u32::from(two[1]))
-                .sum();
-            let sum = (sum & 0xffff) + (sum >> 16);
-            let sum = !((sum & 0xffff) + (sum >> 16)) as u16;
+            packet[24..26].fill(0);
+            let sum = checksum(&packet[14..34], 0);
             packet[24..26].copy_from_slice(&sum.to_be_bytes());
+        }
+        if depth > 4 && size >= 62 {
+            // The sum of what is inside. TCP and UDP also count the addresses, the protocol and the size.
+            let (protocol, inside) = (packet[23], size - 34);
+            let place = match protocol {
+                1 => 36,
+                6 => 50,
+                _ => 40,
+            };
+            if protocol == 17 {
+                packet[38..40].copy_from_slice(&(inside as u16).to_be_bytes());
+            }
+            packet[place..place + 2].fill(0);
+            // Some ask for something that `net` answers: `ping`, and a new connection.
+            match protocol {
+                1 if depth == 6 => packet[34..36].copy_from_slice(&[8, 0]),
+                6 if depth == 6 => packet[46..48].copy_from_slice(&[0x50, 2]),
+                _ => {}
+            }
+            let addresses = [10, 0, 2, 2, 10, 0, 2, 15, 0, protocol];
+            let start = match protocol {
+                1 => 0,
+                _ => u32::from(!checksum(&addresses, 0)) + inside as u32,
+            };
+            let sum = checksum(&packet[34..size], start);
+            packet[place..place + 2].copy_from_slice(&sum.to_be_bytes());
         }
         packet
     });
     packets.take(count).collect()
 }
 
-/// Makes one of the two programs crash while a file is on its way. Only that is lost.
+/// Returns the checksum of the internet, which begins with this.
+fn checksum(bytes: &[u8], start: u32) -> u16 {
+    let word = |two: &[u8]| u32::from(two[0]) << 8 | u32::from(*two.get(1).unwrap_or(&0));
+    let mut sum = start + bytes.chunks(2).map(word).sum::<u32>();
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Makes one of the two programs crash while `fetch` waits for a page. Only that is lost.
 fn crash(person: &mut Person, far: &FarEnd, name: &str) -> Result {
     let leases = far.leases();
-    person.expect("echo before", &["before"])?;
+    let others = programs(person, name)?;
+    person.control.press(&["ctrl", "l"])?;
+    person.wait_for("an empty screen", COMMAND, |rows| rows == [PROMPT])?;
+    person.type_line("fetch 10.0.2.2/silent || echo failed")?;
+    let received = far.received();
+    person.control.press(&["ret"])?;
+    let start = Instant::now();
+    while far.received() == received {
+        check(start.elapsed() < COMMAND, "fetch asks for nothing", &[])?;
+        thread::sleep(Duration::from_millis(20));
+    }
     let mut packet = vec![0xff; 6];
     packet.extend([2, 0, 0, 0, 0, 1, 0x88, 0xb5]);
     packet.extend_from_slice(name.as_bytes());
@@ -477,12 +598,12 @@ fn crash(person: &mut Person, far: &FarEnd, name: &str) -> Result {
         .serial()?
         .contains(&format!("init: {name} has "));
     check(has_crashed, "the log does not say it", &[])?;
-    let rows = person.look()?;
-    check(
-        rows.iter().any(|row| row == "before"),
-        "the screen has changed",
-        &rows,
-    )?;
+    person.wait_for("the end of fetch", COMMAND, |rows| {
+        matches!(rows, [_, reason, failed, prompt]
+            if reason.starts_with("fetch: ") && failed == "failed" && prompt == PROMPT)
+    })?;
+    let now = programs(person, name)?;
+    check(now == others, "another program has changed", &now)?;
     ready(person)?;
     person.expect("fetch 10.0.2.2/hello", &[HELLO])
 }
@@ -576,15 +697,29 @@ fn visit(port: u16, bytes: &[u8]) -> Result<Vec<u8>> {
     })
 }
 
-/// Without a card, there is no server for the network, and everything else is as always.
+/// Without a card that Hyle knows, there is no server for the network, and the log says why. That is
+/// so on every real computer today. Everything else is as always.
 fn without_a_card() -> Result {
-    let devices = qemu::cable_arguments(None, Iommu::Amd);
-    let mut person = start(Build::Release, Iommu::Amd, &devices)?;
-    person.expect(
-        "net || echo failed",
-        &["net: there is no network here, and log says why", "failed"],
-    )?;
-    let serial = person.machine.serial()?;
-    let is_quiet = !serial.contains("ERROR");
-    check(is_quiet, "an error in the log", &[serial])
+    let unknown = ["-nic", "user,restrict=on,model=e1000e"].map(str::to_owned);
+    for (devices, reason) in [
+        (
+            qemu::cable_arguments(None, Iommu::Amd),
+            "init: there is no network card",
+        ),
+        (
+            unknown.into(),
+            "init: there is no network, because Hyle has no driver for the network card 8086:10d3",
+        ),
+    ] {
+        let mut person = start(Build::Release, Iommu::Amd, &devices)?;
+        person.expect(
+            "net || echo failed",
+            &["net: there is no network here, and log says why", "failed"],
+        )?;
+        wait_for_log(&mut person, reason, 1)?;
+        let serial = person.machine.serial()?;
+        let is_quiet = !serial.contains("ERROR");
+        check(is_quiet, "an error in the log", &[serial])?;
+    }
+    Ok(())
 }
