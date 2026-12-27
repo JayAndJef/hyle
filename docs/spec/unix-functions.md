@@ -18,7 +18,7 @@ This page lists every function, macro and variable that POSIX describes in its i
 | `execl`, `execle`, `execlp`, `execv`, `execve`, `execvp`, `fexecve` | Different | [The mark for untrusted files](unix.md#programs). `execlp`, `execvp` and `posix_spawnp` start `/bin/sh` for a file that is no program, as POSIX wants. `musl` alone does not |
 | `posix_spawn`, `posix_spawnp`, `posix_spawnattr_destroy`, `posix_spawnattr_getflags`, `posix_spawnattr_getpgroup`, `posix_spawnattr_getsigdefault`, `posix_spawnattr_getsigmask`, `posix_spawnattr_init`, `posix_spawnattr_setflags`, `posix_spawnattr_setpgroup`, `posix_spawnattr_setsigdefault`, `posix_spawnattr_setsigmask`, `posix_spawn_file_actions_addclose`, `posix_spawn_file_actions_adddup2`, `posix_spawn_file_actions_addopen`, `posix_spawn_file_actions_destroy`, `posix_spawn_file_actions_init`, `posix_spawn_file_actions_addchdir`, `posix_spawn_file_actions_addfchdir` | As in POSIX | `POSIX_SPAWN_SETSID` fails with `EPERM`. Hyle replaces `posix_spawn` of `musl`, and adds the last two names |
 | `posix_spawnattr_getschedparam`, `posix_spawnattr_getschedpolicy`, `posix_spawnattr_setschedparam`, `posix_spawnattr_setschedpolicy` | Missing | `ENOSYS` |
-| `wait`, `waitid`, `waitpid` | Different | Nothing stops or goes on |
+| `wait`, `waitid`, `waitpid` | Different | Nothing stops or goes on. After `exec`, a program does not know the groups of the children that it had before. So waiting for a group that has nobody fails with `ECHILD` only when none of its children runs any more. If it had waited for a group before `exec`, results that it had not fetched yet are lost |
 | `_exit`, `_Exit`, `exit`, `quick_exit` | Different | All that the program has started ends too |
 | `abort`, `assert`, `at_quick_exit`, `atexit` | As in POSIX |  |
 | `system`, `popen`, `pclose` | As in POSIX | With `/bin/sh` |
@@ -63,9 +63,9 @@ This page lists every function, macro and variable that POSIX describes in its i
 | `pread`, `pwrite` | As in POSIX |  |
 | `lseek` | As in POSIX | A `write` far behind the end fills the gap, as for `ftruncate`. `SEEK_HOLE` and `SEEK_DATA` treat the whole file as data |
 | `pipe`, `pipe2` | As in POSIX | `ENFILE` if there are 128 pipes in Hyle |
-| `poll`, `ppoll`, `pselect`, `select` | As in POSIX | Files are always ready. `FD_SETSIZE` is 1,024 |
+| `poll`, `ppoll`, `pselect`, `select` | As in POSIX | Files are always ready. A pipe without a writer gives `POLLHUP`, and one without a reader `POLLERR`. `FD_SETSIZE` is 1,024 |
 | `FD_CLR`, `FD_ISSET`, `FD_SET`, `FD_ZERO` | As in POSIX | They ask nobody |
-| `fsync`, `fdatasync`, `sync` | As in POSIX | There is nothing left to do |
+| `fsync`, `fdatasync`, `sync` | As in POSIX | There is nothing left to do. For something that is no file or folder, `EINVAL` |
 | `posix_fadvise` | As in POSIX | Success without effect, which POSIX allows |
 | `posix_fallocate` | Missing | `ENOTSUP` |
 | `ftruncate`, `truncate` | As in POSIX | A long gap is written in steps of 1 MiB, so it takes time and room |
@@ -84,7 +84,8 @@ This page lists every function, macro and variable that POSIX describes in its i
 | `chown`, `fchown`, `fchownat`, `lchown` | Different | [See there](unix.md#users-and-rights) |
 | `umask` | Different | Has no effect |
 | `utimensat`, `futimens`, `utimes` | Different | The time of the last access is ignored |
-| `mkdir`, `mkdirat`, `rmdir`, `unlink`, `unlinkat`, `remove`, `rename`, `renameat` | As in POSIX | `rename` between the disk, `/tmp` and `/usb` fails with `EXDEV` |
+| `mkdir`, `mkdirat`, `rmdir`, `remove`, `rename`, `renameat` | As in POSIX | `rename` between the disk, `/tmp` and `/usb` fails with `EXDEV` |
+| `unlink`, `unlinkat` | Different | For a folder, `unlink` fails with `EISDIR`, as on Linux. POSIX has `EPERM` there, but many programs know only the other one |
 | `symlink`, `symlinkat`, `readlink`, `readlinkat`, `realpath` | As in POSIX | `EPERM` on a stick |
 | `link`, `linkat` | Missing | `EPERM` |
 | `mkfifo`, `mkfifoat`, `mknod`, `mknodat` | Missing | `EPERM` |
@@ -158,7 +159,7 @@ This page lists every function, macro and variable that POSIX describes in its i
 | `uname`, `gethostname` | As in POSIX | `Hyle` and `hyle` |
 | `gethostid` | Different | Always 0 |
 | `getentropy` | As in POSIX | `ENOSYS` if the computer has no good source |
-| `syslog`, `openlog`, `closelog`, `setlogmask` | Different | Goes to [`log`](log-server.md) if the program may use it, and is lost otherwise |
+| `syslog`, `openlog`, `closelog`, `setlogmask` | Different | The text is lost, because no session may write to [`log`](log-server.md). `LOG_PERROR` works |
 | `fmtmsg`, `wordexp`, `wordfree` | As in POSIX | `wordexp` uses `/bin/sh` |
 
 ## Between programs
@@ -236,7 +237,7 @@ These ask nobody, or only through functions above. They are as in POSIX, because
 | `pthread_cond_clockwait`, `pthread_mutex_clocklock`, `pthread_rwlock_clockrdlock`, `pthread_rwlock_clockwrlock`, `sem_clockwait` | The same |
 | `O_CLOFORK`, `FD_CLOFORK`, `F_DUPFD_CLOFORK` | The same. They are new in POSIX 2024 |
 | `getentropy` for more than 256 bytes | `EIO` instead of `EINVAL` |
-| `sysconf`, `pathconf` and the constants in `unistd.h` and `limits.h` | Hyle changes them, so that what is missing here is −1, and [the limits](unix.md#limits) are right |
+| `sysconf`, `pathconf` and the constants in `unistd.h` and `limits.h` | Hyle changes them, so that what is missing here is −1, and [the limits](unix.md#limits) are right. These options are missing: advisory information, asynchronous I/O, barriers, IPv6, job control, message passing, processor time, raw sockets, read-write locks, realtime signals, semaphores, shared memory, spin locks, Threads and all about them, and timers |
 | `setlocale` | Accepts every name, and always means `C.UTF-8`, apart from `C` and `POSIX` |
 | `crypt`, `encrypt` and `setkey` | Work, but the methods are old. Do not use them for new passwords |
 
