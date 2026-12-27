@@ -125,7 +125,7 @@ Errors, in order:
 | Request | The program | 0 | 0 | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-Ends everything that the caller has admitted this program to and that the program has not used yet. What it has used stays. It has no other errors, also if there is nothing to end.
+Ends everything that the caller has admitted this program to and that the program has not used yet. What it has used stays. If nothing else waits for the program, it does not count towards the 256 any more that the server watches. It has no other errors, also if there is nothing to end.
 
 ## kind
 
@@ -181,7 +181,7 @@ Errors, in order: word 2 is not 1, 2 or 3: `InvalidArgument` with 2. The caller 
 
 It follows [the rules for signals](protocol.md#hearing-of-something-later). It has nothing to do with a `listen` of the server's own protocol, such as [that of a terminal](terminal.md#listen). Questions that are open stay if a program calls it again. If one event answers several of them, that is one signal.
 
-Errors, in order: no capability has arrived, or it cannot be signalled: `InvalidArgument` with 5. The server has no room for another client, or 192 others listen already: `LimitReached`. Each one needs a slot in the server, which has 255.
+Errors, in order: no capability has arrived, or it cannot be signalled: `InvalidArgument` with 5. The server has no room for another client, or 192 others listen already: `LimitReached`. Each one needs a slot in the server, which has 255. In `files`, every stream is always ready, so it keeps nothing here, and has no such limit.
 
 ### Example
 
