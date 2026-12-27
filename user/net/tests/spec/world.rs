@@ -759,6 +759,16 @@ impl Program<'_> {
         Ok(bytes)
     }
 
+    /// Returns whether there is nothing to read, not even the end. It gives up the request, so that
+    /// nobody waits for the next bytes.
+    pub fn has_nothing(&self, stream: u64) -> bool {
+        let request = self.read(stream, 1);
+        let waits = request.waits();
+        self.ask(STATE, [0; 4]).unwrap();
+        assert!(!waits || request.now() == Err(GONE));
+        waits
+    }
+
     /// Reads what is there.
     pub fn get(&self, stream: u64) -> Result<Vec<u8>, Wrong> {
         let bytes = self.bytes(&self.read(stream, 65_536));

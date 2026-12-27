@@ -17,7 +17,11 @@ mod wire;
 mod world;
 
 mod cards;
+mod connect;
+mod dbg;
 mod dhcp;
 mod names;
 mod pings;
 mod requests;
+mod streams;
+mod times;

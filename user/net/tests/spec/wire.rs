@@ -177,7 +177,6 @@ impl Segment {
         need((20..=bytes.len()).contains(&start), "TCP: wrong start")?;
         let sum = checksum(&with_addresses(ip.from, ip.to, TCP, bytes));
         need(sum == 0, "TCP: wrong checksum")?;
-        need(bytes[12] & 15 == 0, "TCP: bits that nobody uses")?;
         let segment = Self {
             from: half(bytes, 0),
             to: half(bytes, 2),
@@ -189,34 +188,43 @@ impl Segment {
             data: bytes[start..].to_vec(),
         };
         need(segment.from != 0 && segment.to != 0, "TCP: port 0")?;
-        need(segment.flags & 0xe0 == 0, "TCP: strange flags")?;
-        need(half(bytes, 18) == 0, "TCP: urgent without the flag")?;
-        // Every option has a length that fits.
-        let mut rest = &segment.options[..];
-        while let [kind, ..] = *rest {
-            match kind {
-                0 => {
-                    need(rest.iter().all(|byte| *byte == 0), "TCP: after the end")?;
-                    break;
-                }
-                1 => rest = &rest[1..],
-                _ => {
-                    let length = usize::from(*rest.get(1).ok_or("TCP: half an option")?);
-                    need((2..=rest.len()).contains(&length), "TCP: wrong option")?;
-                    let right = match kind {
-                        2 => Some(4),
-                        3 => Some(3),
-                        4 => Some(2),
-                        8 => Some(10),
-                        _ => None,
-                    };
-                    need(right.is_none_or(|right| right == length), "TCP: length")?;
-                    rest = &rest[length..];
-                }
-            }
-        }
         Ok(segment)
     }
+}
+
+/// Checks a segment of `net` more strictly than one from outside. There, RFC 9293 wants that
+/// everything counts for nothing which nobody understands.
+pub fn check(ip: &Ip) -> Reading<()> {
+    let bytes = &ip.data[..];
+    let segment = Segment::read(ip)?;
+    need(bytes[12] & 15 == 0, "TCP: bits that nobody uses")?;
+    need(segment.flags & 0xe0 == 0, "TCP: strange flags")?;
+    need(half(bytes, 18) == 0, "TCP: urgent without the flag")?;
+    // Every option has a length that fits.
+    let mut rest = &segment.options[..];
+    while let [kind, ..] = *rest {
+        match kind {
+            0 => {
+                need(rest.iter().all(|byte| *byte == 0), "TCP: after the end")?;
+                break;
+            }
+            1 => rest = &rest[1..],
+            _ => {
+                let length = usize::from(*rest.get(1).ok_or("TCP: half an option")?);
+                need((2..=rest.len()).contains(&length), "TCP: wrong option")?;
+                let right = match kind {
+                    2 => Some(4),
+                    3 => Some(3),
+                    4 => Some(2),
+                    8 => Some(10),
+                    _ => None,
+                };
+                need(right.is_none_or(|right| right == length), "TCP: length")?;
+                rest = &rest[length..];
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Puts the addresses before the bytes, as the checksums of UDP and TCP need them.

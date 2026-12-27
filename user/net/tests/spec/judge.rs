@@ -9,7 +9,7 @@ use std::net::Ipv4Addr;
 
 use crate::wire::{
     ACK, Body, Dhcp, EVERYBODY, FIN, Frame, ICMP, Icmp, Ip, Mac, Question, RST, SYN, Segment, TCP,
-    UDP,
+    UDP, check,
 };
 
 /// What names a connection: the own port, the other address and its port.
@@ -176,7 +176,11 @@ impl Track {
         assert!(start >= 1, "before the first byte");
         assert!(start <= self.next(), "a hole");
         assert!(start >= self.confirmed, "sent again after the answer");
-        assert!(segment.data.len() <= self.most, "larger than allowed");
+        // The pages say nothing about a side that takes less than 48 bytes at once. Many systems
+        // send it 48 all the same, because it could make them send thousands of tiny packets.
+        let most = self.most.max(48);
+        let count = segment.data.len();
+        assert!(count <= most, "{count} bytes, and {most} are allowed");
         let end = start + length;
         let is_question = self.edge == self.confirmed && end == self.edge + 1;
         assert!(
@@ -478,6 +482,7 @@ impl Judge {
     }
 
     fn sends_tcp(&mut self, ip: &Ip) {
+        check(ip).unwrap();
         let segment = ip.tcp().unwrap();
         let flow = (segment.from, ip.to, segment.to);
         if segment.has(RST) {
@@ -545,20 +550,6 @@ impl Judge {
 
     fn sends_reset(&mut self, flow: Flow, segment: &Segment) {
         assert!(!segment.has(SYN | FIN) && segment.data.is_empty());
-        // The end of a connection, which has the next number.
-        if let Some(track) = self.flows.get_mut(&flow)
-            && !track.is_dead
-        {
-            let start = distance(track.first, segment.seq);
-            if (track.confirmed..=track.next()).contains(&start) {
-                if let (true, Some(first)) = (segment.has(ACK), track.other_first) {
-                    let ack = distance(first, segment.ack);
-                    assert!((track.ack..=track.given).contains(&ack));
-                }
-                track.is_dead = true;
-                return;
-            }
-        }
         let asked = self.repay(|owed| {
             let Some(owed) = owed.ip().filter(|ip| ip.from == flow.1).and_then(Ip::tcp) else {
                 return false;
@@ -571,6 +562,21 @@ impl Judge {
                     segment.seq == 0 && segment.has(ACK) && segment.ack == end
                 }
         });
+        // The end of a connection, which has the next number.
+        if let Some(track) = self.flows.get_mut(&flow)
+            && !track.is_dead
+            && (asked.is_none() || track.other_first.is_some())
+        {
+            let start = distance(track.first, segment.seq);
+            if (track.confirmed..=track.next()).contains(&start) {
+                if let (true, Some(first)) = (segment.has(ACK), track.other_first) {
+                    let ack = distance(first, segment.ack);
+                    assert!((track.ack..=track.given).contains(&ack));
+                }
+                track.is_dead = true;
+                return;
+            }
+        }
         assert!(asked.is_some(), "a reset without a reason: {segment:?}");
     }
 }
