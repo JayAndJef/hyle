@@ -37,6 +37,9 @@ const OWN: [u8; 4] = [10, 0, 2, 2];
 /// The address that Hyle gets.
 pub const HYLE: [u8; 4] = [10, 0, 2, 15];
 
+/// How long a packet waits for room at QEMU. Hyle takes new ones within some milliseconds.
+const ROOM: Option<Duration> = Some(Duration::from_millis(200));
+
 /// The largest packet, with its 14 bytes of Ethernet.
 const LARGEST: usize = 1_514;
 
@@ -120,6 +123,7 @@ impl FarEnd {
         let socket = UnixDatagram::bind(own).map_err(failed)?;
         let wait = Some(Duration::from_millis(1));
         socket.set_read_timeout(wait).map_err(failed)?;
+        socket.set_write_timeout(ROOM).map_err(failed)?;
         let shared = Arc::<Shared>::default();
         let mut computer = Computer::new(socket, hyle.to_owned(), Arc::clone(&shared));
         let thread = thread::spawn(move || {
@@ -250,9 +254,11 @@ impl Card {
         self.dice % 1_000 < u64::from(self.lost)
     }
 
-    /// Sends a packet. If QEMU is not there yet or has no room, it is lost, as with a real cable.
+    /// Sends a packet, and waits for a moment if QEMU has no room. If it is not there or takes nothing
+    /// at all, the packet is lost, as with a real cable.
     fn send(&mut self, packet: &[u8]) {
         if !self.loses() {
+            let _ = self.socket.set_nonblocking(false);
             let _ = self.socket.send_to(packet, &self.hyle);
         }
     }
