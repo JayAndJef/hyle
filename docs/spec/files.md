@@ -34,9 +34,9 @@ A **link** is an entry that holds a path, its **target.** Unix calls it a symbol
 
 - **A target that begins with `/` starts at the top folder of the program** that uses the link, and every other one in the folder that holds the link. So a link never leads out of [what a program sees](#what-a-program-sees), whoever has made it.
 - `..` after a link leads to the folder above the target, and not above the link.
-- **A link at the end of a path** is followed by `open`, `list`, `set_folder`, `admit_to`, `look_up`, `space_at` and [`entries`](#entries). `remove`, `rename`, `make_folder`, `make_link` and `read_link` mean the link itself. `look_at`, `set_time` and `open` can choose. With a `/` at the end, the target is meant, but the requests that mean the link itself fail with `NotAFolder`. So `rm -r link/` cannot empty the target.
+- **A link at the end of a path** is followed by `open`, `list`, `set_folder`, `admit_to`, `look_up`, `space_at` and [`entries`](#entries). `remove`, `rename`, `make_folder`, `make_link` and `read_link` mean the link itself. `look_at`, `set_time` and `open` can choose. With a `/` at the end, the target is meant, but the requests that mean the link itself fail with `NotAFolder`. That counts directly after the errors of all their paths, and after `NotFound`. So `rm -r link/` cannot empty the target.
 - A path can lead through 40 links. More is `TooManyLinks`, so a link to itself does no harm.
-- The target need not exist, and can have 1,024 bytes of UTF-8, without the byte 0. It is checked only when somebody uses it. A disk from Linux can hold a longer target, or one that is no UTF-8. Whoever follows such a link gets `NotFound`, and `read_link` returns the first 1,024 bytes.
+- The target need not exist, and can have 1,024 bytes of UTF-8, without the byte 0. Whether it is a valid path is checked only when somebody follows it, and if it is none, that is `NotFound`. A disk from Linux can hold a longer target, or one that is no UTF-8. Whoever follows such a link gets `NotFound`, and `read_link` returns the first 1,024 bytes.
 - **Where a link leads depends on who follows it.** A program that sees only `/home/work` can leave a link to `../secret` there. It leads this program nowhere, but a program that sees all of `/home` gets there. Unix does the same. So a program should not follow links in a folder that somebody else fills, if that matters.
 - Links can be on the disk, in `/tmp`, in `/bin` and in `/usr`. On a stick there are none.
 
@@ -353,7 +353,7 @@ Error: the caller has no buffer, or sees nothing: `NotAllowed`.
 | Request | 0 | 0 | 0 | 0 |
 | Answer | How many Pages the server has for files | How many of them are free | 0 | 0 |
 
-On a disk, these are its blocks, which have the size of a Page, without [those that are kept back](#where-files-are-kept). `/bin`, `/usr` and `/tmp` do not count, and have room of their own, also if there is no disk. In RAM, a file counts as 1 Page, and 1 for every 4,096 bytes that it has or a part of them. A folder counts as 1, also `/`. A file that is removed counts as long as a stream leads to it. It has no errors.
+On a disk, these are its blocks, which have the size of a Page, without [those that are kept back](#where-files-are-kept). `/bin`, `/usr` and `/tmp` do not count, and have room of their own, also if there is no disk. In RAM, a file counts as 1 Page, and 1 for every 4,096 bytes that it has or a part of them. A folder counts as 1, also `/`, and so does a link. A file that is removed counts as long as a stream leads to it. It has no errors.
 
 ## seek
 

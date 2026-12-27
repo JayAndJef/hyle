@@ -15,7 +15,7 @@ What holds for all servers is in [The protocol for servers](protocol.md).
 - A router outside of the own network, as some providers of servers have it (a mask of 32 bits).
 - Noticing that packets are too large for a part of the way ("Path MTU Discovery"). Behind some tunnels, a connection opens and then stands still.
 - Lists of the addresses that a program may reach.
-- Waiting for several connections at once.
+- Connecting, accepting and looking up names without waiting. Only [reading and writing](#the-connection-as-a-stream) can do that.
 - Handing a connection to a program that may not use the network itself.
 - Protection of a listener from strangers who open connections and then do nothing. The program behind it can end those.
 - Limits for a program together with all that it has started. Such a group can take all connections.
@@ -149,6 +149,8 @@ Errors, in order: [an address that `net` does not use](#addresses), or one above
 | `read` | Waits until there is at least one byte. 0 means that the other computer has said that nothing more comes. If it sends more all the same, `net` drops that and does not confirm it, so 0 stays 0 |
 | `write` | Waits until there is room for at least one byte. It has worked when `net` has the bytes, and not when they have arrived |
 | `kind` | 4 in word 1, for a connection, and 3 in word 2, for both directions. Word 3 is 0 |
+| `read_now`, `write_now` | The same as `read` and `write`, but `NotYet` instead of waiting |
+| `ready` | Whether `read` and `write` would not wait. So a connection is ready for writing after `finish` or an error too. The other end is gone if nothing comes and nothing can be sent any more. If the other computer has only said that nothing more comes, it is not |
 
 **After an error,** `read` first returns what had arrived before it. That also goes for `NoNetwork`. Then it fails with this error, each time. If the other computer had said before the error that nothing more comes, it returns 0 instead. `write` fails with the error at once, also one that waits. A `write` after `finish` fails with `NotAllowed`, also after an error, and so does one that waits while another program calls `finish`.
 
