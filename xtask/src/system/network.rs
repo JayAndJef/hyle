@@ -50,10 +50,11 @@ const READY: [&str; 5] = [
 pub fn test() -> Result<String> {
     // The times of the last run do not matter any more.
     let _ = fs::remove_file(work_dir()?.join(TIMES));
-    let first: [(&str, Part); 9] = [
+    let first: [(&str, Part); 10] = [
         ("the state", state),
         ("ping and names", names),
         ("pages", pages),
+        ("a large file", large_file),
         ("who may do what", permissions),
         ("connections from outside", visitors),
         ("packets that get lost", lost_packets),
@@ -73,7 +74,11 @@ pub fn test() -> Result<String> {
     ];
     use_computer(Build::Debug, Iommu::Intel, &second)?;
 
-    let third: [(&str, Part); 2] = [("the state", state), ("pages", pages)];
+    let third: [(&str, Part); 3] = [
+        ("the state", state),
+        ("pages", pages),
+        ("a large file", large_file),
+    ];
     use_computer(Build::Release, Iommu::None, &third)?;
 
     // The kernel lets nobody connect a device behind this IOMMU.
@@ -233,12 +238,11 @@ fn pages(person: &mut Person, _: &FarEnd) -> Result {
         check(is_right, path, &rows)?;
     }
     person.expect("cat page; ls", &["old", "page"])?;
-    fetch_large(person)?;
     person.expect("rm page", &[])
 }
 
 /// Fetches a large file, and compares every byte.
-fn fetch_large(person: &mut Person) -> Result {
+fn large_file(person: &mut Person, _: &FarEnd) -> Result {
     let rows = person.run_within("fetch -o large hyle.test/large", LONG)?;
     check(rows.is_empty(), "fetch -o", &rows)?;
     let sum = format!("{:016x}", sum(&noise(LARGE)));
@@ -324,7 +328,7 @@ fn same(result: Result<Vec<u8>>, wanted: &[u8]) -> Result {
 /// Of 100 packets, 3 get lost in each direction. Nobody notices, apart from the time.
 fn lost_packets(person: &mut Person, far: &FarEnd) -> Result {
     far.lose(30);
-    let result = fetch_large(person);
+    let result = large_file(person, far);
     far.lose(0);
     result
 }
