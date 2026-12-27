@@ -484,11 +484,11 @@ Errors, in order: the path. It does not exist: `NotFound`. It is a file, and the
 
 ## Settings
 
-The server expects a [start page](start-page.md#settings-for-servers) with this setting:
+The server expects a [start page](start-page.md#settings-for-servers) with these settings:
 
 | Name | Means | Built in |
 |---|---|---|
-| `limit` | How many Pages it has for files in RAM | 4,096 |
+| `limit` | How many Pages it has for files in RAM, apart from `/bin`, `/usr` and `/tmp` | 4,096 |
 | `tmp` | How many Pages `/tmp` has | 4,096 |
 | `disk` | `yes`: use [the disk](#where-files-are-kept). `no`: keep everything in RAM | `no` |
 

@@ -81,7 +81,7 @@ A line can have 1,024 bytes together with the byte 10, so Enter always fits. Cha
 
 The terminal ends nothing. The controller hears the signal, asks with [`next_stop`](#next_stop), and decides. For Unix programs, it can ask with [`front`](#set_front-and-front) which group is meant. Ctrl+\ is for a program that reads by keys and hangs.
 
-For Ctrl+C and Ctrl+\, the terminal shows `^C` or `^\`, unless they are ordinary keys.
+For Ctrl+C and Ctrl+\, the terminal shows `^C` or `^\`, unless they are ordinary keys, or [the mode](#set_mode) shows nothing.
 
 ## What can be printed
 
@@ -128,6 +128,7 @@ Text is UTF-8. Bytes that are not appear as the character U+FFFD. A character ca
 
 Some programs keep a row at the edge, such as `vim` its last one, and move only the rest. The region is these rows, and usually the whole screen.
 
+- It has at least two rows. A code `r` for fewer is ignored.
 - Going to the next row, by the character 10 or because a row is full, moves the region up if the cursor is in its last row. In the last row of the screen below the region, nothing moves.
 - `L` and `M` do nothing outside the region. `A` and `B` stop at its edge if the cursor is in it, and otherwise at the edge of the screen. `H`, `f` and `d` can leave it.
 - A row that leaves the screen is kept for scrolling back only if the region is the whole screen, and not on the second screen.
@@ -163,7 +164,7 @@ None of these waits. Of the requests of [streams](streams.md), only `read` does.
 
 The program is the controller and a user of both streams. The one before is not the controller any more, and loses keys and streams. If it waits in `read`, it gets `NotFound`. Keys that it has not fetched count as typed. **The terminal starts afresh for the new one:** the [mode](#set_mode) is 15, its number and the group in front are 0, and the screen is in its [normal state](#what-can-be-printed). The new program need not exist yet, or be a client.
 
-Errors, in order: the program is 0 or above 2^48 − 1: `InvalidArgument` with 1. The caller is not `init`: `NotAllowed`.
+Errors, in order: the program is 0 or above 2^48 − 1: `InvalidArgument` with 1. The caller is not `init`: `NotAllowed`. The terminal has no memory left: `LimitReached`.
 
 ## listen
 
@@ -174,7 +175,7 @@ Errors, in order: the program is 0 or above 2^48 − 1: `InvalidArgument` with 1
 
 It follows [the rules for signals](protocol.md#hearing-of-something-later). The server signals a program that reads by keys when there is a new key, and also after `set_keys(1)` if keys are there already. It signals the controller when somebody wants to stop the running program.
 
-Errors, in order: no capability has arrived, or it cannot be signalled: `InvalidArgument` with 5. The caller is not a user of stream 1: `NotAllowed`.
+Errors, in order: no capability has arrived, or it cannot be signalled: `InvalidArgument` with 5. The caller is not a user of stream 1: `NotAllowed`. The terminal has no place left for the capability: `LimitReached`. For the controller, one is always kept.
 
 ## set_keys
 
