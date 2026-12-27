@@ -34,6 +34,7 @@ flowchart LR
 | `dhcp` | The own address |
 | `stack` | Lets the library `smoltcp` work, and is the only part that does |
 | `neighbors` | Asks with ARP which card belongs to an address |
+| `refusals` | Corrects what the library answers when it refuses a packet |
 | `queue` | 128 places for packets that wait for the driver |
 | `clock` | The time |
 
@@ -81,12 +82,14 @@ The library would need a socket that waits for each connection, with 128 KiB of 
 
 ## What the library does not do for us
 
-[Decision 109](../decisions/index.md#109-the-network-is-one-server-with-tcpip-from-smoltcp-0140) names what we knew before. The tests have shown three more things:
+[Decision 109](../decisions/index.md#109-the-network-is-one-server-with-tcpip-from-smoltcp-0140) names what we knew before. The tests have shown more:
 
 | The library | So `net` |
 |---|---|
 | Asks for a card with ARP only once each second for all connections together, and always for the first one that needs it. A program that connects to an address at which nobody is would keep all others waiting | Asks by itself, once each second for each address |
 | Goes back to the first byte without confirmation after a loss, and gives its confirmations a number from there. The other computer drops these. If both do that at once, the connection stands still for ever | Corrects the number of packets without bytes, right before the driver gets them (`Connections::correct`) |
+| Changes the header of a packet that it refuses with ICMP: options and the number of the packet are missing | Puts the first 548 bytes of the packet there, as they arrived (`refusals::correct`) |
+| Refuses a packet without a confirmation by one that confirms nothing. The other computer cannot know what is meant | Adds the right confirmation, as RFC 9293 wants it (section 3.10.7.1) |
 | Waits twice as long each time before it asks a computer that takes no more bytes, up to 60 seconds. That is as long as the limit for silence, so a busy computer would seem gone | Passes a copy of a late answer to the library first, in which there is room for one byte. Then the library begins again with short times |
 
 Four traps lead to a panic in the library, or to a lost connection. The code avoids each at one place: a sender that is no single computer (`sort`), a socket that does not exist (`stack`), a packet to all computers at a port with a listener (`sort`), and a change of the own address, which clears the buffers of all connections (`connections` takes the bytes out first).
