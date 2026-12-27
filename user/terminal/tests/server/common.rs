@@ -9,8 +9,9 @@ use protocol::keyboard::{Key, KeyCode, Special};
 use protocol::memory::PAGE_SIZE;
 use protocol::programs::LAST_SLOT;
 use protocol::screen::{Cell, MAX_CELLS};
+use protocol::streams::Direction;
 use protocol::terminal::{
-    Answer, BUFFER_PAGES, INPUT, MAX_WAITING, OUTPUT, Request, Size, Stop, Way,
+    Answer, BUFFER_PAGES, INPUT, MAX_WAITING, Mode, OUTPUT, Request, Size, Stop, Way,
 };
 use protocol::{Error, Failure, ProgramNumber, TypedRequest, streams};
 use runtime::client::Connection;
@@ -64,6 +65,22 @@ pub const fn ctrl(character: char) -> Key {
         ..key(character)
     }
 }
+
+/// A key without a character.
+pub const fn special(special: Special) -> Key {
+    Key::new(KeyCode::Special(special))
+}
+
+/// The bit of [the mode](Request::SetMode) for reading by lines.
+pub const LINES: u64 = 1;
+/// The bit for showing what is typed.
+pub const SHOWS: u64 = 2;
+/// The bit with which Ctrl+C signals the controller.
+pub const STOPS: u64 = 4;
+/// The bit with which Enter gives 10.
+pub const ENTER_IS_10: u64 = 8;
+/// The mode at the start.
+pub const USUAL: u64 = 15;
 
 /// The keys for a text. The end of a line is Enter.
 pub fn keys(text: &str) -> Vec<Key> {
@@ -196,6 +213,17 @@ pub struct World<'r> {
     pub server: StandIn<Server<'r>, REPLIES>,
     /// The buffers of the programs, by their numbers. Each program can map its own only once.
     buffers: RefCell<BTreeMap<u64, Rc<Mapping>>>,
+}
+
+/// The next stand-in can use the memory of all buffers. Otherwise a test with thousands of terminals
+/// needs gigabytes. No program can use its buffer any more, because it borrows the terminal.
+impl Drop for World<'_> {
+    fn drop(&mut self) {
+        // After a failure, the root program can be in use.
+        if !std::thread::panicking() {
+            self.root.server().give_memory_back();
+        }
+    }
 }
 
 impl<'r> World<'r> {
@@ -391,6 +419,99 @@ impl<'w, 'r> Program<'w, 'r> {
             Answer::NextStop { stop } => stop,
             other => panic!("a wrong answer: {other:?}"),
         })
+    }
+
+    /// Chooses the mode, with a number that the terminal keeps.
+    pub fn set_mode_with(&self, mode: u64, number: u64) -> Result<(), Failure> {
+        let mode = Mode::from_number(mode).unwrap();
+        self.ask(Request::SetMode { mode, number }).map(|answer| {
+            assert_eq!(answer, Answer::SetMode);
+        })
+    }
+
+    /// Chooses the mode. It must work.
+    pub fn set_mode(&self, mode: u64) {
+        assert_eq!(self.set_mode_with(mode, 0), Ok(()));
+    }
+
+    /// Returns the mode and the number next to it.
+    pub fn mode(&self) -> Result<(u64, u64), Failure> {
+        self.ask(Request::Mode).map(|answer| match answer {
+            Answer::Mode { mode, number } => (mode.number(), number),
+            other => panic!("a wrong answer: {other:?}"),
+        })
+    }
+
+    /// Puts a group in front. 0 means none.
+    pub fn set_front(&self, group: u64) -> Result<(), Failure> {
+        let group = ProgramNumber::new(group);
+        self.ask(Request::SetFront { group }).map(|answer| {
+            assert_eq!(answer, Answer::SetFront);
+        })
+    }
+
+    /// Returns the group in front, or 0.
+    pub fn front(&self) -> Result<u64, Failure> {
+        self.ask(Request::Front).map(|answer| match answer {
+            Answer::Front { group } => group.map_or(0, ProgramNumber::get),
+            other => panic!("a wrong answer: {other:?}"),
+        })
+    }
+
+    /// Throws away what was typed.
+    pub fn forget(&self) -> Result<(), Failure> {
+        self.ask(Request::Forget).map(|answer| {
+            assert_eq!(answer, Answer::Forget);
+        })
+    }
+
+    /// Reads without waiting.
+    pub fn read_now(&self, most: u64) -> Result<Vec<u8>, Failure> {
+        let buffer = self.buffer();
+        let stream = INPUT;
+        let answer = self.ask(streams::Request::ReadNow { stream, most })?;
+        let streams::Answer::ReadNow { count } = answer else {
+            panic!("a wrong answer: {answer:?}");
+        };
+        let mut bytes = vec![0; usize::try_from(count).unwrap()];
+        buffer.read(0, &mut bytes).unwrap();
+        Ok(bytes)
+    }
+
+    /// Reads all that is there, however many requests that takes. An end of 0 bytes also ends it.
+    pub fn read_all(&self) -> Vec<u8> {
+        let mut all = Vec::new();
+        while let Ok(bytes) = self.read_now(1_024) {
+            if bytes.is_empty() {
+                break;
+            }
+            all.extend(bytes);
+        }
+        all
+    }
+
+    /// Asks what is ready. Returns the number of the answer, and whether the other end is gone.
+    pub fn ready(&self, stream: u64, direction: Direction) -> Result<(u64, bool), Failure> {
+        let request = streams::Request::Ready { stream, direction };
+        self.ask(request).map(|answer| match answer {
+            streams::Answer::Ready { ready, is_gone } => {
+                (ready.map_or(0, Direction::number), is_gone)
+            }
+            other => panic!("a wrong answer: {other:?}"),
+        })
+    }
+
+    /// Returns whether it could read now. If not, the server remembers the question.
+    pub fn can_read(&self) -> bool {
+        self.ready(INPUT, Direction::Read).unwrap() == (1, false)
+    }
+
+    /// Wants to hear at a new Notification that a stream is ready, and returns it.
+    pub fn listen_to_streams(&self, world: &World<'_>) -> SlotName {
+        let notification = world.server.notification();
+        let answer = self.ask(streams::Request::Listen { notification });
+        assert_eq!(answer, Ok(streams::Answer::Listen));
+        notification
     }
 
     /// Wants to be signalled at a new Notification, and returns it.

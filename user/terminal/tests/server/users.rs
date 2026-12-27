@@ -154,25 +154,40 @@ fn a_program_that_ends_loses_everything() {
     assert_eq!(world.shell().read_text(100), "one\n");
 }
 
-/// The admissions stay until there is room.
+/// The server watches a program from the moment of `admit`. It watches at most 256, and has a place
+/// for each of them.
 #[test]
-fn an_admitted_program_without_room_can_try_again() {
+fn an_admitted_program_always_finds_a_place() {
     let root = StandIn::root();
     let world = World::new(&root, 80, 25);
     let tool = world.tool(31);
     world.shell().buffer();
-    let last = 100 + MAX_CLIENTS as u64;
-    let is_full = (100..last).any(|program| {
-        let answer = world.program(program).ask(own::Request::Buffer);
-        answer == refused(Error::LimitReached)
-    });
-    assert!(is_full);
-    let size = own::Request::Size;
-    assert_eq!(tool.ask(size), refused(Error::LimitReached));
-    assert_eq!(tool.ask(size), refused(Error::LimitReached));
-    world.end(100);
-    assert!(tool.ask(size).is_ok());
+    let has_place = |program: &u64| {
+        let answer = world.program(*program).ask(own::Request::Buffer);
+        assert!(answer.is_ok() || answer == refused(Error::LimitReached));
+        answer.is_ok()
+    };
+    // The controller and the tool are the other two.
+    let others = (100..1_000).take_while(has_place).count();
+    assert_eq!(others, MAX_CLIENTS - 2);
+    assert!(tool.ask(own::Request::Size).is_ok());
     assert!(uses(&tool, INPUT) && uses(&tool, OUTPUT));
+}
+
+/// A first request that fails uses the admissions too, and the server still hears of the end.
+#[test]
+fn a_wrong_listen_can_be_the_first_request() {
+    let root = StandIn::root();
+    let world = World::new(&root, 80, 25);
+    for tool in 100..500 {
+        let tool = world.tool(tool);
+        let notification = world.server.capability();
+        let answer = tool.ask(Request::Listen { notification });
+        let wrong = Error::InvalidArgument(protocol::Argument::Capability);
+        assert_eq!(answer, refused(wrong));
+        assert!(uses(&tool, INPUT) && uses(&tool, OUTPUT));
+        world.end(tool.number);
+    }
 }
 
 /// A character that is cut off belongs to the program that has sent it.

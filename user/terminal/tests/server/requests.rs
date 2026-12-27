@@ -11,7 +11,7 @@ use runtime::stand_in::StandIn;
 use crate::common::{BUFFER, INIT, SHELL, World, ctrl, keys, number, refused};
 
 /// Every operation of both protocols, with how many words it uses.
-const OPERATIONS: [(u64, usize); 16] = [
+const OPERATIONS: [(u64, usize); 25] = [
     (0x7_0000, 0),
     (0x7_0001, 0),
     (0x7_0010, 1),
@@ -20,6 +20,11 @@ const OPERATIONS: [(u64, usize); 16] = [
     (0x7_0013, 0),
     (0x7_0014, 0),
     (0x7_0015, 0),
+    (0x7_0016, 2),
+    (0x7_0017, 0),
+    (0x7_0018, 1),
+    (0x7_0019, 0),
+    (0x7_001a, 0),
     (0x5_0000, 0),
     (0x5_0001, 0),
     (0x5_0010, 2),
@@ -28,6 +33,10 @@ const OPERATIONS: [(u64, usize); 16] = [
     (0x5_0013, 2),
     (0x5_0014, 1),
     (0x5_0015, 1),
+    (0x5_0016, 2),
+    (0x5_0017, 2),
+    (0x5_0018, 2),
+    (0x5_0019, 0),
 ];
 
 /// A message without a capability.
@@ -66,10 +75,12 @@ fn unknown_operations_come_before_everything_else() {
         0,
         0x7_0002,
         0x7_000f,
-        0x7_0016,
+        0x7_001b,
         0x7_ffff,
         0x5_0002,
-        0x5_0016,
+        0x5_000f,
+        0x5_001a,
+        0x5_ffff,
         0x4_0010,
         0x6_0010,
         0x8_0012,
@@ -379,21 +390,23 @@ fn letting_somebody_in_refuses_in_order() {
     assert_eq!(answer, refused(Error::NotFound));
 
     let is_in = Ok(streams::Answer::Admit);
-    for program in 100..100 + MAX_ADMISSIONS as u64 {
-        assert_eq!(shell.ask(request(OUTPUT, program)), is_in);
-        // Twice is the same as once.
-        assert_eq!(shell.ask(request(OUTPUT, program)), is_in);
+    for program in 100..100 + MAX_ADMISSIONS as u64 / 2 {
+        for stream in [INPUT, OUTPUT] {
+            assert_eq!(shell.ask(request(stream, program)), is_in);
+            // Twice is the same as once.
+            assert_eq!(shell.ask(request(stream, program)), is_in);
+        }
     }
     assert_eq!(
-        shell.ask(request(OUTPUT, 200)),
+        shell.ask(request(OUTPUT, 1_000)),
         refused(Error::LimitReached)
     );
-    assert_eq!(shell.ask(request(3, 200)), refused(Error::NotFound));
+    assert_eq!(shell.ask(request(3, 1_000)), refused(Error::NotFound));
     assert_eq!(
         shell.ask(streams::Request::TakeBack { program: 100 }),
         Ok(streams::Answer::TakeBack)
     );
-    assert_eq!(shell.ask(request(OUTPUT, 200)), is_in);
+    assert_eq!(shell.ask(request(OUTPUT, 1_000)), is_in);
 }
 
 #[test]
@@ -409,7 +422,7 @@ fn take_back_accepts_every_program() {
 }
 
 #[test]
-fn it_serves_64_programs_at_once() {
+fn it_serves_256_programs_at_once() {
     let root = StandIn::root();
     let world = World::without_shell(&root, 80, 25);
     let first = 100;

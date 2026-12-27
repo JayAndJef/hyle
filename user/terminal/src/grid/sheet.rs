@@ -2,6 +2,7 @@
 
 use alloc::collections::{TryReserveError, VecDeque};
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use protocol::screen::Cell;
 use protocol::terminal::MAX_LINES_BACK;
@@ -19,18 +20,21 @@ pub(crate) fn empty_cells(count: usize) -> Result<Vec<Cell>, TryReserveError> {
 
 /// Cells in rows and columns.
 ///
-/// The rows form a ring. So moving everything up changes one row, and not all of them: a
-/// program can print 65,536 ends of lines with one request.
+/// **A program can ask for much with few bytes:** one request can have 65,536 ends of lines, or
+/// 32,768 times the code that clears everything. Two things keep that small:
+/// - Moving rows changes only their order, and no cells.
+/// - A row that is empty already is not emptied again. So whoever wants to make work has to print
+///   something into each row first.
 #[derive(Debug)]
 pub(super) struct Sheet {
-    /// All cells, one row after the other.
+    /// All cells, one row after the other, but not in the order of the screen.
     cells: Vec<Cell>,
     /// How many are in a row.
     columns: usize,
-    /// How many rows there are, at least 1.
-    rows: usize,
-    /// Which row in `cells` is the first one on the screen.
-    top: usize,
+    /// Which row in `cells` each row of the screen is.
+    order: Vec<usize>,
+    /// With what each row in `cells` was filled, if nobody has changed it since.
+    filled: Vec<Option<Cell>>,
 }
 
 impl Sheet {
@@ -39,42 +43,90 @@ impl Sheet {
     /// # Errors
     /// If there is not enough memory.
     pub(super) fn new(columns: usize, rows: usize) -> Result<Self, TryReserveError> {
+        let mut order = Vec::new();
+        order.try_reserve_exact(rows)?;
+        order.extend(0..rows);
+        let mut filled = Vec::new();
+        filled.try_reserve_exact(rows)?;
+        filled.resize(rows, Some(Cell::default()));
         Ok(Self {
             cells: empty_cells(columns.saturating_mul(rows))?,
             columns,
-            rows,
-            top: 0,
+            order,
+            filled,
         })
     }
 
-    /// Returns the place of a row in `cells`.
-    const fn start(&self, row: usize) -> usize {
-        (self.top + row) % self.rows * self.columns
+    /// Returns where the cells of a row are. A row that does not exist has none.
+    fn place(&self, row: usize) -> Range<usize> {
+        self.order.get(row).map_or(0..0, |place| {
+            let start = place * self.columns;
+            start..start + self.columns
+        })
     }
 
     /// Returns the cells of a row.
     pub(super) fn row(&self, row: usize) -> &[Cell] {
-        let start = self.start(row);
-        let cells = self.cells.get(start..start + self.columns);
-        cells.unwrap_or_default()
+        self.cells.get(self.place(row)).unwrap_or_default()
     }
 
     /// Returns the cells of a row, to change them.
     pub(super) fn row_mut(&mut self, row: usize) -> &mut [Cell] {
-        let start = self.start(row);
-        let cells = self.cells.get_mut(start..start + self.columns);
-        cells.unwrap_or_default()
+        if let Some(filled) = self.filled_mut(row) {
+            *filled = None;
+        }
+        let place = self.place(row);
+        self.cells.get_mut(place).unwrap_or_default()
     }
 
-    /// Moves everything one row up. The first row is lost, and the last one is empty.
-    pub(super) fn move_up(&mut self) {
-        self.row_mut(0).fill(Cell::default());
-        self.top = (self.top + 1) % self.rows;
+    /// Returns with what a row is filled.
+    fn filled_mut(&mut self, row: usize) -> Option<&mut Option<Cell>> {
+        self.filled.get_mut(*self.order.get(row)?)
+    }
+
+    /// Fills a row with a cell.
+    pub(super) fn fill(&mut self, row: usize, cell: Cell) {
+        if self
+            .filled_mut(row)
+            .is_some_and(|filled| *filled == Some(cell))
+        {
+            return;
+        }
+        self.row_mut(row).fill(cell);
+        if let Some(filled) = self.filled_mut(row) {
+            *filled = Some(cell);
+        }
+    }
+
+    /// Moves these rows up by `count`. The first ones are lost, and the last ones are filled with
+    /// `cell`.
+    pub(super) fn move_up(&mut self, rows: Range<usize>, count: usize, cell: Cell) {
+        let count = count.min(rows.len());
+        if let Some(order) = self.order.get_mut(rows.clone()) {
+            order.rotate_left(count);
+        }
+        for row in rows.end - count..rows.end {
+            self.fill(row, cell);
+        }
+    }
+
+    /// Moves these rows down by `count`. The last ones are lost, and the first ones are filled
+    /// with `cell`.
+    pub(super) fn move_down(&mut self, rows: Range<usize>, count: usize, cell: Cell) {
+        let count = count.min(rows.len());
+        if let Some(order) = self.order.get_mut(rows.clone()) {
+            order.rotate_right(count);
+        }
+        for row in rows.start..rows.start + count {
+            self.fill(row, cell);
+        }
     }
 
     /// Empties all cells.
     pub(super) fn clear(&mut self) {
-        self.cells.fill(Cell::default());
+        for row in 0..self.order.len() {
+            self.fill(row, Cell::default());
+        }
     }
 }
 
