@@ -100,9 +100,10 @@ A computer is an address such as `10.0.2.2`, or a name.
 - **HTTPS does not work yet.** An address with `https://` leads to `fetch: https is not possible yet`, and the result 1. If a server sends `fetch` on to such an address, the same happens.
 - **It waits without a limit** for a server that stays silent. Ctrl+C ends it.
 - It asks with HTTP/1.1 and `Connection: close`, and understands answers with a length, in pieces (`chunked`), or up to the end of the connection. It follows up to 5 answers that name another address.
-- If the status is not 200, it prints it to `stderr`, such as `fetch: 404 Not Found`, and the result is 1. The page is not printed.
-- **If the connection breaks off before the end,** the result is 1. With `-o`, the text goes into a new file with `.new` at the end of its name first, as [with `edit`](#edit), so an old file stays as it is then. If there is such a file already, such as after Ctrl+C, `fetch` changes nothing and fails.
-- **It prints what comes, without a check.** Bytes from outside can also contain [codes for the terminal](terminal.md#what-can-be-printed). They can change colours and the cursor, but type nothing.
+- If the status is not 200, it prints it to `stderr`, such as `fetch: 404 Not Found`, and the result is 1. The page is not printed. Numbers from 100 to 199 say that the real answer comes later, so `fetch` waits for that one, apart from 101.
+- The lines before the page can have 64 KiB together. If there are more, `fetch` fails.
+- **If the connection breaks off before the end,** the result is 1. With `-o`, the text goes into a new file with `.new` at the end of its name first, as [with `edit`](#edit), so an old file stays as it is then, and `fetch` removes the new one. If there is such a file already, such as after Ctrl+C, `fetch` changes nothing and fails.
+- **It prints what comes, without a check.** Bytes from outside can also contain [codes for the terminal](terminal.md#what-can-be-printed). They can change colours and the cursor, but type nothing. In its own messages, `fetch` replaces them with `?`.
 
 ## edit
 
