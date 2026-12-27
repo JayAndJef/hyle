@@ -42,7 +42,7 @@ The first three boxes are one program. On Linux, the kernel does the work of the
 | **Different** | It works, and this page says what is different |
 | **Missing** | It fails, always, with the error in [the list](unix-functions.md). Without another one there, that is `ENOSYS` |
 
-**What is missing never pretends to have worked.** In images for tests, the layer also writes the name to [the log](log-server.md), once for each program.
+**What is missing never pretends to have worked.** Nothing about it appears in [the log](log-server.md): whoever may write there can also read what others have written, and no Unix program may do that.
 
 **Fixed answers** are a case of "different": Hyle has no users, so the owner of a file is always the same. They are [listed below](#users-and-rights).
 
