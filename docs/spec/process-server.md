@@ -15,7 +15,7 @@ What holds for all servers is in [The protocol for servers](protocol.md). The ot
 | Ending | Its Thread is destroyed. The root program is cleaning up | Everything that belongs to it is gone |
 | Ended | Its memory is free again. Its number and its result are kept | Its creator has asked for the result with `wait` |
 
-**The creator** of a program is the one that has called `create`. A program, those that it has created, those that they have created, and so on are a **family**. If a program ends, [its whole family ends](#how-a-program-ends). So the creator of a program is always there.
+**The creator** of a program is the one that has called `create`, or [`create_here` or `copy`](copies.md). A program, those that it has created, those that they have created, and so on are a **family**. If a program ends, [its whole family ends](#how-a-program-ends). So the creator of a program is always there.
 
 **How many programs there can be** follows from the RAM: one for every 80 Pages that the kernel has given to the root program, but at most 4,096. This counts all states, and `init`. A program further down in a family that ends counts until it is cleaned up. 80 Pages are the least that a program can have, so with less than 1.25 GiB, the memory runs out first.
 
@@ -189,7 +189,7 @@ A server does this for its clients, and a client that waits for signals for its 
 
 There are no operations 30 and 44 and no `buffer`, and the protocol has no errors of its own. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. The sections below list the other errors in the order in which they count. "0" for an answer means that all words are 0.
 
-**Whose program:** `fill`, `allow`, `give_ports`, `give_interrupt`, `give_memory`, `set_name`, `allow_inspect`, `give_device`, `give_share`, `mark_untrusted`, `begin`, `stop` and `wait` name a program of the caller. If the caller is not its creator, the answer is `NotFound`, whether or not there is such a program.
+**Whose program:** `fill`, `allow`, `give_ports`, `give_interrupt`, `give_memory`, `set_name`, `allow_inspect`, `give_device`, `give_share`, `mark_untrusted`, `allow_copies`, `begin`, `stop` and `wait` name a program of the caller. If the caller is not its creator, the answer is `NotFound`, whether or not there is such a program.
 
 ## create
 
@@ -356,8 +356,8 @@ Asking twice changes nothing.
 
 Errors, in order:
 
-1. The program does not run, or it is neither a client nor a server of the caller, nor created by it: `NotFound`. So a server that asks too late knows it at once, and nobody can find out in this way which other programs run.
-2. The caller watches 128 programs, together with those that have ended and that it has not asked for yet: `LimitReached`.
+1. The program does not run, or it is neither a client nor a server of the caller, nor created by it or by one of its clients: `NotFound`. A program of a client counts here from its `create` on, also when it is New, so that a server can hear of the end of a program that somebody [has admitted](streams.md#admitting-a-program). So a server that asks too late knows it at once, and nobody can find out in this way which other programs run.
+2. The caller watches 256 programs, together with those that have ended and that it has not asked for yet: `LimitReached`.
 
 ## unwatch
 
@@ -662,7 +662,7 @@ Errors, in order: the number is not from 128 to 175: `InvalidArgument` with 1. T
 
 The new program is [untrusted](untrusted-programs.md) from now on. The processor then forgets what it has learned whenever this program enters the kernel, and before it runs after others. So it runs more slowly, above all if it asks others often. Nothing takes the mark away, and doing it twice changes nothing.
 
-**Each program that an untrusted one creates is untrusted from the start.**
+**Each program that an untrusted one creates is untrusted from the start.** If a program gets the mark [while it runs](copies.md#the-mark-of-new-programs), those that it has created and not begun yet get it too.
 
 Errors, in order:
 

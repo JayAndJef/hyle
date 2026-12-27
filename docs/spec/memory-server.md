@@ -204,7 +204,7 @@ Errors, in order:
 | Request | 0 | 0 | 0 | 0 |
 | Answer | How many Pages count now | The limit | How many of them count for programs that it has created, also those that have ended | 0 |
 
-With [copies](copies.md#the-pot), all three numbers are those of the pot.
+With [copies](copies.md#the-pot), all three numbers are those of the pot, and word 3 counts only programs from `create`.
 
 It has no other errors.
 
