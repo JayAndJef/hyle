@@ -1,6 +1,6 @@
 # Status
 
-**M0 to M13 are finished.** Hyle starts into a shell on its own screen. It has four terminals, a keyboard, files on a disk, an editor and [24 other tools](spec/tools.md). `cargo xtask run` opens it in a window. So far, it has only run in QEMU. [Start Hyle on a real computer](guide/real-computer.md) says how to try it elsewhere.
+**M0 to M14 are finished.** Hyle starts into a shell on its own screen. It has four terminals, a keyboard, files on a disk, an editor and [28 other tools](spec/tools.md). `cargo xtask run` opens it in a window. So far, it has only run in QEMU. [Start Hyle on a real computer](guide/real-computer.md) says how to try it elsewhere.
 
 **Try this:** `help`, `ls -l /bin`, `edit a`, `cat a | wc`, `ps | grep shell`. Alt+2 shows the second terminal. Start `spin` there, and stop it with Ctrl+C. Then `reboot`, and `cat a` again. `log` shows what the kernel and the servers have written, and `shutdown` switches the computer off.
 
@@ -9,6 +9,8 @@
 **Files in `/home` stay on the disk,** also after a power cut. `cargo xtask run` keeps them in `disk.img` in the main folder. Each worktree of git has a disk of its own, and `git worktree remove` deletes it without a question. With `--nvme`, the disk is of the kind NVMe instead, as in most computers of today, with [a partition for Hyle](spec/partitions.md) between others. With `edit /home/settings.conf`, you can change [the font, the colours and more](spec/settings.md#settings-of-the-user).
 
 **USB keyboards and sticks work,** also behind a hub, and while Hyle runs. The files of [a stick](how/usb-stick.md) with the file system FAT are in `/usb`. Try it with `cargo xtask run --usb --stick FILE`. **Hyle can also start from a stick and keep `/home` on it:** [`cargo xtask stick`](guide/real-computer.md#hyle-on-a-usb-stick) makes the image.
+
+**The network works** with the card of a virtual computer: `net` shows the own address, and `ping`, `host` and `fetch` use it. [A page from the network](how/network.md) explains who takes part. Try it with `cargo xtask run --network`, which reaches the internet. Only programs with [a permission](spec/shell.md#programs-that-may-use-the-network) get a connection. There is no encryption yet, and no driver for the card of a real computer.
 
 A second image boots the kernel with a program that tests the kernel alone.
 
@@ -34,6 +36,7 @@ A second image boots the kernel with a program that tests the kernel alone.
 | M11 | Hardening: guaranteed [shares of the processor's time](spec/processor-time.md), [a timer for one program](spec/devices.md#the-timer) that is exact to 2 ms, protection from [untrusted programs](spec/untrusted-programs.md), and [limits for devices](spec/device-spaces.md) by the IOMMUs of AMD and Intel |
 | M12 | Ready for a real computer: [text of the kernel on the screen](spec/kernel-text.md), old lines of [the log](spec/log-server.md) with `log`, [switching off](spec/power.md) with `shutdown`, and [a folder for the EFI partition](guide/real-computer.md) |
 | M13 | Drivers: [NVMe disks](design/nvme.md) with [partitions](spec/partitions.md), [USB](design/usb.md) with keyboards, hubs and [sticks](design/stick.md), also with [`/home`](design/stick-disk.md) on one. Disks take several requests at once |
+| M14 | [The network](design/net.md): a driver for virtual cards, TCP/IP, names, [random numbers](spec/random.md), permissions for each program, and the tools `net`, `ping`, `host` and `fetch` |
 
 **How long a call takes,** as `cargo xtask measure` shows it in a virtual computer with Zen 4:
 
@@ -48,7 +51,7 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 
 ## Not done
 
-- Without an IOMMU that the kernel can use, nothing limits a device that writes to RAM by itself. Whoever controls one must then be trusted like the kernel. Today that is `disk` and each driver for USB, and `init` says so in the log. The kernel writes why it uses no IOMMU, and `log` shows it.
+- Without an IOMMU that the kernel can use, nothing limits a device that writes to RAM by itself. Whoever controls one must then be trusted like the kernel. Today that is `disk`, `virtio-net` and each driver for USB, and `init` says so in the log. The kernel writes why it uses no IOMMU, and `log` shows it.
 - With an IOMMU too, [a device can lie about its place](spec/device-spaces.md#what-a-device-can-reach).
 - **NVMe disks work only in QEMU so far.** The driver follows the public specification, but nobody has tried it with a real one. SATA disks do not work.
 - Hyle cannot format a disk, or repair a damaged file system. `cargo xtask run --new-disk` makes a new one.
@@ -96,6 +99,7 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 - **Nobody can test that nothing leaks** to an untrusted program. The tests show that the processor forgets at the right moments, and only with hardware virtualisation. So far, that was one processor of AMD, with Zen 4. The list of processors that are [good enough](spec/untrusted-programs.md#if-the-processor-cannot-do-this) is tested on paper only.
 - **The tests of USB use controllers and sticks on paper,** written from the specifications, and stricter than QEMU. Random tests compare the driver with a model: 300 runs with 400 cases each before the merge. What a real controller or stick does differently, nobody knows yet.
 - **The gates `nvme`, `usb`, `stick` and `home-stick` cut the power by ending QEMU,** or pull out the stick there. What QEMU has written by then survives. That a missing command for the cache would lose files shows only in the tests on the host.
+- **The tests of the network have two other computers,** both written for Hyle from the public specifications: one on the host, whose TCP was written by hand, and one for the gate `network` with `smoltcp`, the library that `net` uses too. A third one is a part of QEMU, with a TCP that has nothing in common with both. No test has reached a real network, a real web server or a real router, and none knows how fast that is.
 - **No real IOMMU has been tried.** QEMU imitates one of AMD and one of Intel, and it is laxer than the manuals. It never shows that the kernel has not written a table back to RAM, it has only one IOMMU, and its tables from the firmware name no areas of RAM for devices. Tests on the host cover that, with IOMMUs on paper that were written from the manuals.
 - **Some of M7 is tested only on a computer with AVX-512,** in the boots with hardware virtualisation: AVX-512 itself, fault 19, most cases of fault 16, and bad bases of `fs` and `gs`. QEMU cannot imitate them. Without such a processor, the last line of the gate says that AVX-512 was not tested.
 - **The kernel measures time in two ways,** and each boot tests only one. A [steady counter](design/threads.md#the-clock) exists only in the boots with hardware virtualisation. All others test the way without one. This includes the [timer for programs](spec/devices.md#the-timer). No test in QEMU lets the counter jump.
@@ -104,7 +108,7 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 - **The kernel that the user gets has few tests of its own.** It lacks the feature `testing`, so it cannot report a result. The gate `laptop` starts it with UEFI, and uses the shell, `log` and `shutdown`. The gate `stops` lets it stop because there is no `init`. All other tests use a kernel with that feature.
 - **The text of the kernel on the screen** is read in QEMU with two sizes of the screen, during the start and after a stop. Both sizes are whole numbers of characters, and the start never fills the screen. Tests on the host cover the rest. The tests do not look at the time in which the last program and the kernel could both draw.
 - **Only QEMU has switched off so far.** Tests on the host cover other computers, with tables on paper that were written from the manual. Firmware of real computers may do it in a way that nobody has thought of.
-- **The largest archive tried is the real one,** with 39 files, and one more in the image for tests. Archives that the kernel must refuse are not tried. Neither is a computer without a screen.
+- **The largest archive tried is the real one,** with 49 files, and one more in the image for tests. Archives that the kernel must refuse are not tried. Neither is a computer without a screen.
 - **The random tests of the root program use a kernel on paper,** `Fake`. It refuses what the real kernel would refuse, as far as its authors thought of it. The code that makes the real system calls is tested only by `user/system-test` in QEMU.
 - **That a server can be late** because its share is used up is tested on the host: each one offers its service only after a while, and `init` must wait. In QEMU, it depends on the speed of the computer whether that ever happens.
 - **The test that presses keys shows that others go on,** and not that each one gets exactly its share. There are at most 21 programs that compute, in three terminals. Only a terminal hangs there, and no other server.
