@@ -192,6 +192,19 @@ impl Segment {
     }
 }
 
+/// Checks what follows after a packet of `net`. Only zeros may, up to the shortest length of
+/// Ethernet. Otherwise, bytes of others would leak.
+pub fn check_end(bytes: &[u8], frame: &Frame) -> Reading<()> {
+    let length = match &frame.body {
+        Body::Arp(_) => 28,
+        Body::Ip(ip) => 20 + ip.options.len() + ip.data.len(),
+    };
+    let filling = &bytes[14 + length..];
+    let is_short = filling.is_empty() || bytes.len() <= 60;
+    need(is_short, "bytes after the end")?;
+    need(filling.iter().all(|byte| *byte == 0), "a leak")
+}
+
 /// Checks a segment of `net` more strictly than one from outside. There, RFC 9293 wants that
 /// everything counts for nothing which nobody understands.
 pub fn check(ip: &Ip) -> Reading<()> {
@@ -349,11 +362,6 @@ impl Ip {
         need(checksum(&bytes[..start]) == 0, "IP: wrong checksum")?;
         let length = usize::from(half(bytes, 2));
         need((start..=bytes.len()).contains(&length), "IP: wrong length")?;
-        // Ethernet fills up short packets, and nothing else may be there.
-        let filling = &bytes[length..];
-        let is_short = filling.is_empty() || bytes.len() <= 46;
-        need(is_short, "IP: bytes after the end")?;
-        need(filling.iter().all(|byte| *byte == 0), "IP: a leak")?;
         need(bytes[8] != 0, "IP: no hops")?;
         let ip = Self {
             from: address(bytes, 12),
@@ -390,8 +398,6 @@ impl Arp {
         need(bytes.len() >= 28, "ARP: too short")?;
         need(bytes[..7] == [0, 1, 8, 0, 6, 4, 0], "ARP: wrong kind")?;
         need(matches!(bytes[7], 1 | 2), "ARP: wrong operation")?;
-        need(bytes[28..].iter().all(|byte| *byte == 0), "ARP: a leak")?;
-        need(bytes.len() <= 46, "ARP: too long")?;
         Ok(Self {
             is_answer: bytes[7] == 2,
             from_mac: bytes[8..14].try_into().unwrap(),

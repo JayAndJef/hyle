@@ -202,6 +202,8 @@ pub struct World {
     pub draws: Rc<Cell<u64>>,
     clock: Cell<u64>,
     random: Cell<u64>,
+    /// The next program that asks for the state.
+    asker: Cell<u64>,
     /// The buffers of the programs, by their numbers.
     buffers: RefCell<BTreeMap<u64, Rc<Mapping>>>,
 }
@@ -240,6 +242,7 @@ impl World {
             draws: Rc::new(Cell::new(0)),
             clock: Cell::new(1_000_000),
             random: Cell::new(2_000_000),
+            asker: Cell::new(3_000_000),
             buffers: RefCell::new(BTreeMap::new()),
         }
     }
@@ -569,9 +572,13 @@ impl World {
         mine.filter_map(Frame::tcp).collect()
     }
 
-    /// Returns the words that `state` answers.
+    /// Returns the words that `state` answers. Each time, another program asks and ends, so that
+    /// it does not count as a client.
     pub fn state(&self) -> Words {
-        self.program(1_000).ask(STATE, [0; 4]).unwrap()
+        let program = self.program(self.asker.replace(self.asker.get() + 1));
+        let words = program.ask(STATE, [0; 4]).unwrap();
+        program.end();
+        words
     }
 
     /// Opens a connection from outside to a port where somebody listens.
