@@ -327,6 +327,9 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             messages: VecDeque::new(),
         };
         init.note_all(&mistakes);
+        if !init.uses_network {
+            init.note("there is no network, because system.conf says so");
+        }
         if screen.is_none() {
             init.note("there is no screen, so there are no terminals");
             for program in Program::ALL {

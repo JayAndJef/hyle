@@ -20,7 +20,7 @@ use protocol::programs::Ending;
 use protocol::{Error, Failure};
 use runtime::root::RootCalls;
 
-use crate::network::is_card;
+use crate::network::Cards;
 use crate::plan::{Program, UsbNumber};
 use crate::{Init, Problem, System};
 
@@ -266,14 +266,14 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         let mut controllers = Vec::new();
         let mut others: u32 = 0;
         let mut older: u32 = 0;
-        let mut cards = Vec::new();
+        let mut cards = Cards::default();
         let mut from = Some(Place(0));
         while let Some(place) = from {
             let Some(device) = self.next_device(place)? else {
                 break;
             };
-            if is_card(&device) {
-                cards.push(device.place);
+            if cards.add(&device) {
+                // `choose_card` takes the first one.
             } else if OLDER_CONTROLLERS.contains(&device.class) {
                 older = older.saturating_add(1);
             } else if device.class != CONTROLLER {

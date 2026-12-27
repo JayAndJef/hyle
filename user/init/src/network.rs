@@ -45,9 +45,29 @@ const NOT_USABLE: u64 = 2;
 /// The programs that are only there for the network.
 pub(crate) const PROGRAMS: [Program; 3] = [Program::Random, Program::Net, Program::VirtioNet];
 
-/// Returns whether this is a network card for which Hyle has a driver.
-pub(crate) fn is_card(device: &Device) -> bool {
-    device.maker == VIRTIO && CARDS.contains(&device.model)
+/// The class of all network cards, in the upper 8 of the 24 bits.
+const CARD_CLASS: u32 = 2;
+
+/// Which network cards the computer has, as `pci` names them one after the other.
+#[derive(Debug, Default)]
+pub(crate) struct Cards {
+    /// Where those with a driver are.
+    known: Vec<Place>,
+    /// The first one without a driver.
+    unknown: Option<Device>,
+}
+
+impl Cards {
+    /// Notes a device if it is a network card. Returns whether Hyle has a driver for it.
+    pub(crate) fn add(&mut self, device: &Device) -> bool {
+        let is_known = device.maker == VIRTIO && CARDS.contains(&device.model);
+        if is_known {
+            self.known.push(device.place);
+        } else if device.class >> 16 == CARD_CLASS {
+            self.unknown.get_or_insert(*device);
+        }
+        is_known
+    }
 }
 
 /// Returns whether a reset has worked that has ended like this.
@@ -163,14 +183,23 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         files.find(|file| self.archive.file(file).is_none())
     }
 
-    /// Chooses the first of these network cards, which are in the order of their places.
-    pub(crate) fn choose_card(&mut self, cards: &[Place]) {
-        let [first, others @ ..] = cards else {
-            return;
-        };
+    /// Chooses the first of these network cards with a driver. If there is none, the log says why.
+    pub(crate) fn choose_card(&mut self, cards: &Cards) {
         if !self.uses_network {
+            // The log says so already.
             return;
         }
+        let [first, others @ ..] = &*cards.known else {
+            self.note(&match cards.unknown {
+                Some(card) => format!(
+                    "there is no network, because Hyle has no driver for the network card \
+                     {:04x}:{:04x} at {}",
+                    card.maker, card.model, card.place
+                ),
+                None => String::from("there is no network card"),
+            });
+            return;
+        };
         if let Some(missing) = self.missing_network_file() {
             self.note(&format!(
                 "ERROR there is no network, because the archive has no file {missing}"
