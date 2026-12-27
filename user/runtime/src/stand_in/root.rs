@@ -94,6 +94,13 @@ const PAGE: usize = 4096;
 /// range which begins at the start of an area fits.
 const AREA_PAGES: u64 = 4096;
 
+/// How many bytes one area asks for: more than 32 MiB, although it uses only the first 16.
+///
+/// Linux supplies RAM only for what a test uses. But if a test has ever freed a large block, glibc
+/// takes blocks of up to 32 MiB out of memory that was in use, and fills all of it with zeros.
+/// Hundreds of areas then need gigabytes.
+const RESERVED: usize = 33 << 20;
+
 /// The first of the slots with objects that programs can get.
 const OBJECTS: u32 = 1000;
 
@@ -708,11 +715,11 @@ impl RootStandIn {
             if let Some(area) = USED.with_borrow_mut(Vec::pop) {
                 return area;
             }
-            // One Page more, so that a multiple of 4,096 is in the first one.
-            let length = usize::try_from(size).unwrap_or(0) + PAGE;
-            let bytes = Box::leak(vec![0; length].into_boxed_slice());
+            let bytes = Box::leak(vec![0; RESERVED].into_boxed_slice());
+            // A multiple of 4,096 is in the first Page.
             let start = bytes.as_ptr().align_offset(PAGE);
-            let bytes = bytes.get_mut(start..).unwrap_or_default();
+            let end = start + usize::try_from(size).unwrap_or(0);
+            let bytes = bytes.get_mut(start..end).unwrap_or_default();
             Cell::from_mut(bytes).as_slice_of_cells()
         });
         area.get(place..).unwrap_or_default()
