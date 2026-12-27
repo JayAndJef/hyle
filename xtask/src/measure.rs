@@ -6,7 +6,8 @@
 //! translates every instruction, and the times would be those of QEMU.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::thread;
+use std::sync::Arc;
+use std::thread::{self, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::Result;
@@ -15,7 +16,7 @@ use crate::far_end::FarEnd;
 use crate::qemu::{self, Build, Cable, Image, Iommu, Machine, Slot};
 use crate::run::work_dir;
 use crate::samples::{self, Marks, Owner, Sample};
-use crate::system::{PROMPT, Person, is_waiting, virtio};
+use crate::system::{PROMPT, Person, is_waiting, read, virtio};
 
 /// What the lines of the program `measure` start with.
 const LINE: &str = "measure: ";
@@ -165,7 +166,7 @@ const WAITS: [(&str, &str); 8] = [
 
 /// Measures how long somebody at the screen waits: from power on to the prompt, from a key to its
 /// character, and for some usual lines. Each time includes that between two pictures of the screen,
-/// a few milliseconds.
+/// a few milliseconds, or 40 for the one from power on.
 ///
 /// The last column says how often the disk had to store everything for certain, in the last of the
 /// runs. That takes most of the time of a change.
@@ -197,7 +198,7 @@ pub fn waiting(iommu: Iommu) -> Result {
     let machine = Machine::start_from_disc(&iso, &socket, iommu, &disk, &devices)?;
     let mut person = Person::sit_down(machine, iommu, &disk, &socket)?;
     person.wait_for_start()?;
-    let mut waits = vec![("from power on to the prompt", vec![start.elapsed()], 0)];
+    let mut waits = vec![("from power on to the prompt", vec![start.elapsed()], None)];
     // The network and the shells of the other terminals are still busy.
     thread::sleep(Duration::from_secs(3));
     person.type_line("mkdir d")?;
@@ -212,7 +213,7 @@ pub fn waiting(iommu: Iommu) -> Result {
         keys.push(wait(&mut person, "a character", start, is_there)?);
         person.control.press(&["backspace"])?;
     }
-    waits.push(("from a key to its character", keys, 0));
+    waits.push(("from a key to its character", keys, None));
     for (name, line) in WAITS {
         let mut times = Vec::new();
         let mut stored = 0;
@@ -227,7 +228,7 @@ pub fn waiting(iommu: Iommu) -> Result {
             // The first time can be another one, because it makes the files.
             stored = flushes(&mut person)?.saturating_sub(before);
         }
-        waits.push((name, times, stored));
+        waits.push((name, times, Some(stored)));
     }
     println!(
         "{:<34} {:>9} {:>9} {:>9} {:>9}",
@@ -235,6 +236,7 @@ pub fn waiting(iommu: Iommu) -> Result {
     );
     for (name, mut times, stored) in waits {
         times.sort();
+        let stored = stored.map_or("-".to_owned(), |stored| stored.to_string());
         let [middle, least, most] =
             [times.len() / 2, 0, times.len() - 1].map(|index| times[index].as_secs_f64() * 1_000.0);
         println!("{name:<34} {middle:>9.1} {least:>9.1} {most:>9.1} {stored:>9}");
@@ -267,47 +269,57 @@ fn empty_screen(person: &mut Person) -> Result {
 }
 
 /// Takes pictures of the screen as quickly as possible until one is right, and returns the time from
-/// `start` to the first of these. Reading a picture takes long, so that waits until nothing moves.
+/// `start` to the first of these. Reading a picture takes much longer than taking one. So another
+/// Thread does that, and only if the screen stays the same for a while.
 fn wait(
     person: &mut Person,
     what: &str,
     start: Instant,
-    is_right: impl Fn(&[String]) -> bool,
+    is_right: impl Fn(&[String]) -> bool + Sync,
 ) -> Result<Duration> {
-    let mut pictures: VecDeque<(Duration, Vec<u8>)> = VecDeque::new();
-    let mut is_read = false;
-    loop {
-        let picture = person.glance()?;
-        let time = start.elapsed();
-        if time > LONGEST {
-            let rows = person.look()?.join("\n");
-            return Err(format!("{what} takes too long. The screen:\n{rows}"));
-        }
-        if pictures.back().is_none_or(|(_, last)| *last != picture) {
-            pictures.push_back((time, picture));
-            is_read = false;
-            if pictures.len() > PICTURES {
-                pictures.pop_front();
+    let font = person.font();
+    // In the middle of drawing, there can be half a character.
+    let is_right = |picture: &[u8]| read(&font, picture).is_ok_and(|rows| is_right(&rows));
+    let is_right = &is_right;
+    let mut pictures: VecDeque<(Duration, Arc<Vec<u8>>)> = VecDeque::new();
+    let found = thread::scope(|scope| {
+        let mut is_read = false;
+        // The time of the picture that somebody reads now, and the one who does.
+        let mut reading: Option<(Duration, ScopedJoinHandle<'_, bool>)> = None;
+        loop {
+            let picture = person.glance()?;
+            let time = start.elapsed();
+            if time > LONGEST {
+                let rows = person.look()?.join("\n");
+                return Err(format!("{what} takes too long. The screen:\n{rows}"));
             }
-            continue;
-        }
-        let since = pictures.back().map_or(time, |(since, _)| *since);
-        if is_read || time - since < STILL {
-            continue;
-        }
-        is_read = true;
-        let mut first = None;
-        for (time, picture) in pictures.iter().rev() {
-            // In the middle of drawing, there can be half a character.
-            if !person.read(picture).is_ok_and(|rows| is_right(&rows)) {
-                break;
+            if pictures.back().is_none_or(|(_, last)| **last != picture) {
+                pictures.push_back((time, Arc::new(picture)));
+                is_read = false;
+                if pictures.len() > PICTURES {
+                    pictures.pop_front();
+                }
             }
-            first = Some(*time);
+            if let Some((since, reader)) = reading.take_if(|(_, reader)| reader.is_finished())
+                && reader.join().is_ok_and(|is_right| is_right)
+            {
+                return Ok(since);
+            }
+            if let Some((since, picture)) = pictures.back()
+                && !is_read
+                && reading.is_none()
+                && time - *since >= STILL
+            {
+                is_read = true;
+                let picture = Arc::clone(picture);
+                reading = Some((*since, scope.spawn(move || is_right(&picture))));
+            }
         }
-        if let Some(first) = first {
-            return Ok(first);
-        }
-    }
+    })?;
+    // Perhaps it was already right before, and only something else has changed.
+    let before = pictures.iter().rev().filter(|(time, _)| *time < found);
+    let before = before.take_while(|(_, picture)| is_right(picture));
+    Ok(before.last().map_or(found, |(time, _)| *time))
 }
 
 /// Keeps an activity going for as long as `measure` runs in a thread of its own, and returns what

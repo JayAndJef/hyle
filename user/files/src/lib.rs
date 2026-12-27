@@ -224,7 +224,7 @@ pub struct FileServer<K, C = SystemCalls, S: Store = NoDisk> {
     opened: Opened<Joined<S>>,
     /// Says when something changes.
     clock: K,
-    /// A copy of a part of a buffer, as large as a whole one.
+    /// A copy of a part of a buffer, as large as a large one.
     copy: Vec<u8>,
     /// The way to the stick, if the server may use one.
     sticks: Option<StickService<C>>,

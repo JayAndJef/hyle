@@ -41,22 +41,22 @@ A second image boots the kernel with a program that tests the kernel alone.
 
 ## How long you wait
 
-`cargo xtask measure --waiting` measures these times in a virtual computer, here on a laptop. For a line of the shell, the time goes from the key Enter to the next prompt on the screen, and is the middle one of five. The key was pressed 20 times, and the computer switched on once. The times vary by about a third.
+`cargo xtask measure --waiting` measures these times in a virtual computer, here on a laptop. For a line of the shell, the time goes from the key Enter to the next prompt on the screen, and is the middle one of five. The key was pressed 20 times, and the computer switched on once. The old and the new system ran in turns, three and five times, and the table shows the middle of these runs.
 
 | What | Before M15 | Now |
 |---|---|---|
-| From power on to the prompt | 0.7 s | 0.7 s |
-| From a key to its character | 7 ms | 8 ms |
-| `echo` alone | 9 ms | 7 ms |
-| `ls`, 10 times | 25 ms | 26 ms |
-| `cat` prints 1 MiB | 27 ms | 34 ms |
-| **`cp` of 10 MiB** | **756 ms** | **171 ms** |
-| `cat` of 10 MiB to `wc` | 39 ms | 37 ms |
-| `cp` of 10 files with 64 bytes | 165 ms | 162 ms |
-| **`fetch` of 4 MiB into a file** | **463 ms** | **331 ms** |
-| `fetch` of 25 bytes | 19 ms | 18 ms |
+| From power on to the prompt | 0.8 s | 0.8 s |
+| From a key to its character | 7 ms | 7 ms |
+| `echo` alone | 8 ms | 7 ms |
+| `ls`, 10 times | 26 ms | 27 ms |
+| `cat` prints 1 MiB | 27 ms | 30 ms |
+| **`cp` of 10 MiB** | **923 ms** | **313 ms** |
+| `cat` of 10 MiB to `wc` | 41 ms | 36 ms |
+| `cp` of 10 files with 64 bytes | 114 ms | 125 ms |
+| **`fetch` of 4 MiB into a file** | **572 ms** | **427 ms** |
+| `fetch` of 25 bytes | 18 ms | 19 ms |
 
-**What still feels slow is many small files,** with about 16 ms for each, because [each change is stored at once](design/disk-files.md#what-it-costs). A real disk can take longer to store something, and nobody has measured that.
+**What still feels slow is many small files,** with about 12 ms for each, because [each change is stored at once](design/disk-files.md#what-it-costs). A real disk can take longer to store something, and nobody has measured that.
 
 **How long a call takes,** as `cargo xtask measure` shows it in a virtual computer with Zen 4:
 
