@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use crate::descriptors::{Endpoint, HubFacts, Names, Pair};
+use crate::descriptors::{Configuration, Endpoint, HubFacts, Names, Pair};
 use crate::hardware::Service;
 use crate::keys::Keys;
 use crate::path::Path;
@@ -49,21 +49,29 @@ pub(crate) struct Device {
     /// has said that it is neither a hub nor a device with storage. The next attempts do not change
     /// that, unless it then says something else.
     pub(crate) doubt: Option<Doubt>,
+    /// Whether an attempt has failed after the driver had asked for a further configuration, or one
+    /// could not be read. The next attempts do not ask for them again.
+    pub(crate) skips_rest: bool,
 }
 
-/// Why nobody knows yet whether the right stick is at this port.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Why nobody knows yet whether the right stick is at this port. If there are several reasons, the
+/// last one of this list counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Doubt {
     /// The device has not said what it is.
     Silent,
     /// It is a stick, and was not offered yet.
     Stick,
+    /// A configuration is too long, or makes no sense from some place on.
+    Unread,
+    /// It has more configurations than the driver reads.
+    Many,
+    /// One of its further configurations could not be read.
+    Failed,
     /// It is a hub, and perhaps not everything behind it is known.
     Hub,
     /// It has storage that the driver does not use.
     Storage,
-    /// Its description has a part that the driver has not read.
-    Unread,
 }
 
 impl fmt::Display for Doubt {
@@ -73,7 +81,9 @@ impl fmt::Display for Doubt {
             Self::Stick => "it is a stick that does not work yet",
             Self::Hub => "it is a hub, and something behind it can be missing",
             Self::Storage => "it has storage that Hyle cannot use",
-            Self::Unread => "it can have storage in a part that Hyle does not read",
+            Self::Unread => "its description is too long or wrong, and the rest can be storage",
+            Self::Many => "it has more than 8 configurations, and the others can have storage",
+            Self::Failed => "a further configuration was not readable, and can have storage",
         })
     }
 }
@@ -106,6 +116,11 @@ pub(crate) struct Preparing {
     pub(crate) step: Step,
     /// How long a packet of endpoint 0 can be.
     pub(crate) packet: u16,
+    /// What its first configuration says, while the driver reads the further ones.
+    pub(crate) first: Option<Configuration>,
+    /// Whether the attempt does not count if it fails, because a further configuration could not be
+    /// read, or was too slow.
+    pub(crate) is_forgiven: bool,
     /// How it will be used, once the driver knows.
     pub(crate) plan: Option<Plan>,
 }
@@ -117,6 +132,8 @@ impl Preparing {
             timer,
             step: Step::LookAgain,
             packet: 0,
+            first: None,
+            is_forgiven: false,
             plan: None,
         }
     }
@@ -167,10 +184,10 @@ pub(crate) enum Step {
     SetPacketSize,
     /// It sends the whole description.
     ReadDevice,
-    /// It sends the start of its configuration.
-    ReadHead,
-    /// It sends this many bytes of its configuration.
-    ReadConfiguration(u16),
+    /// It sends the start of the configuration with this number. The first one has the number 0.
+    ReadHead(u8),
+    /// It sends so many bytes of this configuration.
+    ReadConfiguration(u8, u16),
     /// The controller begins to use the endpoints of a keyboard or a stick.
     AddEndpoints,
     /// The device begins to use its configuration.
@@ -186,6 +203,11 @@ pub(crate) enum Step {
 }
 
 impl Step {
+    /// Returns whether it reads a configuration behind the first one.
+    pub(crate) const fn is_further(self) -> bool {
+        matches!(self, Self::ReadHead(1..) | Self::ReadConfiguration(1.., _))
+    }
+
     /// Returns the time of this step, if it has one of its own. Commands and requests have theirs
     /// elsewhere.
     pub(crate) const fn timer(&mut self) -> Option<&mut Timer> {

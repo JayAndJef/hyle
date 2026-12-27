@@ -158,8 +158,8 @@ fn the_example_of_the_design() {
     assert_eq!(Task::Receive { bytes: 20_480 }.number(), 0x50_0002);
     let world = computer.world.get();
     let entries = [
-        (0x1000_3e40, [0x1001_4000, 0, 16_384, 0x0425]),
-        (0x1000_3e50, [0x1001_8000, 0, 4_096, 0x0425]),
+        (0x1000_3e40, [0x1001_8000, 0, 16_384, 0x0425]),
+        (0x1000_3e50, [0x1001_c000, 0, 4_096, 0x0425]),
     ];
     assert_eq!(world.paper.data_entries, entries);
     let events = [
@@ -835,11 +835,11 @@ fn eight_sticks() {
     for way in &ways {
         assert_eq!(computer.stick(way, |stick| stick.command_resets), 1);
     }
-    // 3 Pages for all, 17 for the devices, 16 for the data, and those of the controller itself.
+    // 3 Pages for all, 17 for the devices, 4 for a configuration, 16 for the data, and those of the controller itself.
     // Nothing more for each stick.
     let world = computer.world.get();
     let own = world.paper.build.own_pages;
-    let pages = (36 + own as usize).next_multiple_of(4);
+    let pages = (40 + own as usize).next_multiple_of(4);
     let server = world.root.server();
     let requests = server.requests().iter();
     let count = requests

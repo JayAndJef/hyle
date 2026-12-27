@@ -40,13 +40,13 @@ impl Request {
         }
     }
 
-    /// Asks a device about itself (section 9.4.3 of USB 2.0): 1 is the device, and 2 its first
-    /// configuration.
-    pub(crate) fn describe(descriptor: u8, length: u16) -> Self {
+    /// Asks a device about itself (section 9.4.3 of USB 2.0): 1 is the device, and 2 a configuration.
+    /// `index` says which one, from 0 on.
+    pub(crate) fn describe(descriptor: u8, index: u8, length: u16) -> Self {
         Self {
             kind: 0x80,
             number: 6,
-            value: u16::from(descriptor) << 8,
+            value: u16::from(descriptor) << 8 | u16::from(index),
             index: 0,
             length,
         }
@@ -84,7 +84,7 @@ impl Request {
         Self {
             kind: 0xa0,
             value: u16::from(HUB_DESCRIPTOR) << 8,
-            ..Self::describe(0, 71)
+            ..Self::describe(0, 0, 71)
         }
     }
 

@@ -89,6 +89,8 @@ pub struct Device {
     pub packet: u8,
     pub description: Vec<u8>,
     pub configuration: Vec<u8>,
+    /// Its further configurations. It refuses those that it counts, but that are not here.
+    pub more: Vec<Vec<u8>>,
     /// Its endpoint for reports: the number, the length of its packets, and the interval.
     pub endpoint: (u8, u16, u8),
     /// The number of the interface that is a keyboard.
@@ -107,6 +109,8 @@ pub struct Device {
     pub errors: VecDeque<Option<u8>>,
     /// Its descriptions do not fit to the rest here. So the driver can ask for strange things.
     pub is_vague: bool,
+    /// A trick has kept the driver from reading one of its further configurations.
+    pub is_misread: bool,
     /// Since when it is there.
     pub plugged_at: u64,
     /// Since when a port of USB 3 says that it is there.
@@ -335,6 +339,7 @@ impl Device {
             packet,
             description,
             configuration,
+            more: Vec::new(),
             endpoint: (0, 0, 0),
             interface: None,
             hub: None,
@@ -345,6 +350,7 @@ impl Device {
             trainings: VecDeque::new(),
             errors: VecDeque::new(),
             is_vague: false,
+            is_misread: false,
             asked: 0,
             resets: 0,
             address: 0,
@@ -477,18 +483,57 @@ impl Device {
         self.configuration[2..4].copy_from_slice(&size.to_le_bytes());
     }
 
-    /// Returns whether a part of it is for storage.
-    pub fn has_storage(&self) -> bool {
-        let mut rest = &self.configuration[..];
-        while let [length, kind, ..] = *rest
-            && length >= 2
-        {
-            if kind == 4 && rest.get(5) == Some(&8) {
-                return true;
-            }
-            rest = rest.get(usize::from(length)..).unwrap_or_default();
+    /// Gives it one more configuration, with these pieces.
+    pub fn add_configuration(&mut self, pieces: &[&[u8]]) {
+        let mut new = configure(pieces);
+        self.description[17] += 1;
+        new[5] = self.description[17];
+        self.more.push(new);
+    }
+
+    /// Makes its first configuration so long. The new parts are of no use for Hyle.
+    pub fn stretch(&mut self, size: usize) {
+        while self.configuration.len() < size {
+            let rest = size - self.configuration.len();
+            // No part can have only one byte.
+            let length = if rest > 201 { 200 } else { rest.min(199) };
+            let length = if rest - length == 1 {
+                length - 1
+            } else {
+                length
+            };
+            let start = self.configuration.len();
+            self.configuration.resize(start + length, 0);
+            self.configuration[start..start + 2].copy_from_slice(&[length as u8, 0x24]);
         }
-        false
+        self.count_configuration();
+    }
+
+    /// Returns whether a part of it is for storage, in any configuration.
+    pub fn has_storage(&self) -> bool {
+        let has_storage = |configuration: &Vec<u8>| {
+            let mut rest = &configuration[..];
+            while let [length, kind, ..] = *rest
+                && length >= 2
+            {
+                if kind == 4 && rest.get(5) == Some(&8) {
+                    return true;
+                }
+                rest = rest.get(usize::from(length)..).unwrap_or_default();
+            }
+            false
+        };
+        has_storage(&self.configuration) || self.more.iter().any(has_storage)
+    }
+
+    /// Returns whether the driver cannot know that it has no storage.
+    pub fn can_have_storage(&self) -> bool {
+        let is_long = |configuration: &Vec<u8>| configuration.len() > 16_384;
+        self.has_storage()
+            || self.is_misread
+            || self.description[17] > 8
+            || is_long(&self.configuration)
+            || self.more.iter().any(is_long)
     }
 
     /// A hub with this speed and so many ports.
@@ -638,7 +683,9 @@ impl Device {
             hub.buffers
                 .remove(&u16::from_le_bytes([request[2], request[3]]));
         }
-        let answer = match self.next_trick() {
+        let trick = self.next_trick();
+        self.is_misread |= trick.is_some() && matches!(request, [0x80, 6, 1..=255, 2, ..]);
+        let answer = match trick {
             Some(Trick::Lie(bytes)) if length != 0 => {
                 if let Some(hub) = &mut self.hub {
                     hub.has_lied = true;
@@ -689,10 +736,20 @@ impl Device {
         match (kind, number) {
             // GetDescriptor
             (0x80, 6) => {
-                assert_eq!((value, index, index_high), (0, 0, 0));
+                assert_eq!((index, index_high), (0, 0));
+                assert!(value_high == 2 || value == 0);
+                let count = self.description[17].min(8);
                 match value_high {
                     1 => Answer::Bytes(self.description.clone()),
-                    2 => Answer::Bytes(self.configuration.clone()),
+                    2 if value == 0 => Answer::Bytes(self.configuration.clone()),
+                    2 => {
+                        assert!(!self.is_configured, "all are read before one is chosen");
+                        assert!(self.is_vague || value < count, "there are fewer");
+                        match self.more.get(usize::from(value) - 1) {
+                            Some(more) => Answer::Bytes(more.clone()),
+                            None => Answer::Stall,
+                        }
+                    }
                     _ => panic!("nobody needs this description"),
                 }
             }

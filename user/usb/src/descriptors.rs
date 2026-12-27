@@ -48,7 +48,9 @@ pub(crate) const START_SIZE: u16 = 8;
 /// How many bytes a configuration has without what belongs to it.
 pub(crate) const HEAD_SIZE: u16 = 9;
 /// How many bytes of a configuration the driver looks at.
-pub(crate) const MOST: u16 = 1_024;
+pub(crate) const MOST: u16 = 16_384;
+/// How many configurations of a device it looks at.
+pub(crate) const MOST_CONFIGURATIONS: u8 = 8;
 
 /// Reads how long a packet of endpoint 0 can be from the first 8 bytes of the description of a
 /// device.
@@ -76,7 +78,7 @@ pub(crate) struct Names {
     pub(crate) model: u16,
     /// Its class. 0 means that each interface has its own.
     pub(crate) class: u8,
-    /// How many configurations it has. The driver reads only the first one.
+    /// How many configurations it has.
     pub(crate) configurations: u8,
 }
 
@@ -847,7 +849,7 @@ mod tests {
         assert_eq!(total_size(&[8, 2, 34, 0, 1, 1, 0, 0, 0]), None);
         assert_eq!(total_size(&[9, 3, 34, 0, 1, 1, 0, 0, 0]), None);
         assert_eq!(total_size(&[9, 2, 34, 0, 1, 1, 0, 0]), None);
-        assert_eq!(total_size(&[9, 2, 0xff, 0xff, 1, 1, 0, 0, 0]), Some(1_024));
+        assert_eq!(total_size(&[9, 2, 0xff, 0xff, 1, 1, 0, 0, 0]), Some(16_384));
     }
 
     #[test]
