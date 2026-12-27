@@ -469,7 +469,7 @@ impl World {
         if self.hears(&driver) | driver.has_more.get() | !ways.is_empty() {
             has_worked = true;
             let mut packets = Vec::new();
-            self.judge().exchanges();
+            self.judge().exchanges(self.now());
             for way in ways {
                 if let Some(offer) = way.offer {
                     let mut judge = self.judge();
