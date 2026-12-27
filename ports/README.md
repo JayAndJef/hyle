@@ -18,6 +18,8 @@ Each folder here says how to get one program from others and how to build it for
 | `ncurses` | A library that draws on the terminal, and the description of Hyle's terminal | 6.6 | MIT, slightly changed | [gnu.org/software/ncurses](https://www.gnu.org/software/ncurses/) |
 | `less` | Shows long texts | 710 | GPL 3 or later, or its own | [greenwoodsoftware.com/less](https://www.greenwoodsoftware.com/less/) |
 | `nano` | An editor | 9.4 | GPL 3 or later | [nano-editor.org](https://www.nano-editor.org) |
+| `vim` | An editor | 9.2.1605 | [Its own](https://vimhelp.org/uganda.txt.html#license), which can be mixed with every GPL | [vim.org](https://www.vim.org) |
+| `tcc` | A small compiler for C, with the headers and the library for programs that it builds | 0.9.28rc, of 2026-01-17 | LGPL 2.1 or later | [bellard.org/tcc](https://bellard.org/tcc/) |
 | `base` | The files `passwd` and `group` for `/usr/etc` | | As Hyle | Written for Hyle |
 
 ## What is in a folder

@@ -7,6 +7,8 @@ use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -15,6 +17,7 @@ use archive::Contents;
 use crate::Result;
 use crate::qemu::{Build, Image, Iommu, copy, write};
 use crate::run::{PROGRAM_TARGET, command, logged, root, work_dir};
+use crate::scripts::SCRIPTS;
 use crate::system::Person;
 
 /// The C library. All others need it.
@@ -25,6 +28,8 @@ const NEEDS: &str = "needs";
 const FOR_OTHERS: &str = "for-others";
 /// The name of our own tests of it, which are in `user/unix/posix`.
 const TESTS: &str = "posix-tests";
+/// How many programs are built at the same time. `configure` uses only one processor.
+const AT_ONCE: usize = 4;
 /// How long a line may take.
 const LINE: Duration = Duration::from_secs(120);
 /// Byte 7 of a file, by which Hyle knows a Unix program.
@@ -61,7 +66,7 @@ fn folder() -> PathBuf {
 }
 
 /// Where the finished files of one port are.
-fn out_of(port: &str) -> PathBuf {
+pub fn out_of(port: &str) -> PathBuf {
     folder().join("out").join(port)
 }
 
@@ -93,13 +98,28 @@ pub fn build(names: &[String]) -> Result<String> {
     let tools = join_with_layer()?;
     build_tests(tools)?;
     let names = if names.is_empty() { &all } else { names };
-    let mut failed = Vec::new();
+    // Those that others need come first, so that no two of the threads below build the same one.
     for name in names {
-        if let Err(error) = build_port(name, tools) {
-            println!("ERROR {name}: {error}");
-            failed.push(name.as_str());
+        for need in needs_of(&root().join("ports").join(name))? {
+            build_port(&need, tools)?;
         }
     }
+    let next = AtomicUsize::new(0);
+    let failed = Mutex::new(Vec::new());
+    thread::scope(|scope| {
+        for _ in 0..AT_ONCE {
+            scope.spawn(|| {
+                while let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if let Err(error) = build_port(name, tools) {
+                        println!("ERROR {name}: {error}");
+                        let mut failed = failed.lock().unwrap_or_else(PoisonError::into_inner);
+                        failed.push(name.as_str());
+                    }
+                }
+            });
+        }
+    });
+    let failed = failed.into_inner().unwrap_or_else(PoisonError::into_inner);
     if !failed.is_empty() {
         return Err(format!("not built: {}", failed.join(", ")));
     }
@@ -122,11 +142,10 @@ fn join_with_layer() -> Result<u64> {
     let layer = root().join(format!("target/{PROGRAM_TARGET}/release/libunix.a"));
 
     // The layer becomes one file without names, so that none of it can collide with names in a
-    // program. Rust never unwinds here, so nobody misses these two.
+    // program.
     let whole = work_dir()?.join("unix-layer.o");
     let mut link = command("ld", &["-r", "--gc-sections"]);
     link.args(DOORS.map(|name| format!("--undefined={name}")));
-    link.args(["_Unwind_Resume", "rust_eh_personality"].map(|name| format!("--defsym={name}=0")));
     logged("unix-layer", link.arg("-o").arg(&whole).arg(&layer))?;
 
     let tools = folder().join("tools");
@@ -137,10 +156,18 @@ fn join_with_layer() -> Result<u64> {
         copy_all(&library.join(part), &tools.join(part))?;
     }
     let start = tools.join("lib/crt1.o");
-    let mut trim = command("objcopy", &["--strip-debug"]);
+    let mut trim = command("objcopy", &["--strip-unneeded"]);
     trim.args(
-        [".eh_frame*", ".gcc_except_table*", ".comment", ".note*"]
-            .map(|section| format!("--remove-section={section}")),
+        [
+            ".eh_frame*",
+            ".gcc_except_table*",
+            ".comment",
+            ".note*",
+            // Code in a form for the compiler, which nobody needs any more. It is 1.8 MB.
+            ".llvmbc",
+            ".llvmcmd",
+        ]
+        .map(|section| format!("--remove-section={section}")),
     );
     trim.args(DOORS.map(|name| format!("--keep-global-symbol={name}")));
     logged("unix-layer", trim.arg(&whole).arg(&start))?;
@@ -219,13 +246,9 @@ fn needs_of(recipe: &Path) -> Result<Vec<String>> {
     Ok(text.split_whitespace().map(str::to_owned).collect())
 }
 
-/// Describes a call to `build.sh` of a port. It sees the programs of this computer, but neither the
-/// network nor the files of the user, and can only write to its own two folders.
-fn in_a_box(recipe: &Path, source: &Path, out: &Path, needs: &[String]) -> Command {
-    let jobs = thread::available_parallelism().map_or(1, usize::from);
-    let tools = folder().join("tools");
-    // For the library, this is still empty.
-    let _ = fs::create_dir_all(&tools);
+/// Describes a call to a program that sees the programs of this computer in `/usr`, but neither the
+/// network nor your files. The caller adds what else it sees, and which program that is.
+pub fn box_with_tools() -> Command {
     let mut bwrap = command("bwrap", &["--unshare-all", "--die-with-parent"]);
     bwrap.args(["--clearenv", "--ro-bind", "/usr", "/usr"]);
     for name in ["bin", "lib", "lib64"] {
@@ -236,6 +259,18 @@ fn in_a_box(recipe: &Path, source: &Path, out: &Path, needs: &[String]) -> Comma
         ]);
     }
     bwrap.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
+    bwrap.args(["--setenv", "PATH", "/usr/bin"]);
+    bwrap
+}
+
+/// Describes a call to `build.sh` of a port. It sees the programs of this computer, but neither the
+/// network nor the files of the user, and can only write to its own two folders.
+fn in_a_box(recipe: &Path, source: &Path, out: &Path, needs: &[String]) -> Command {
+    let jobs = thread::available_parallelism().map_or(1, usize::from);
+    let tools = folder().join("tools");
+    // For the library, this is still empty.
+    let _ = fs::create_dir_all(&tools);
+    let mut bwrap = box_with_tools();
     for (kind, from, to) in [
         ("--ro-bind", tools.as_path(), "/hyle"),
         ("--ro-bind", recipe, "/port"),
@@ -252,6 +287,8 @@ fn in_a_box(recipe: &Path, source: &Path, out: &Path, needs: &[String]) -> Comma
         ("PATH", "/hyle/bin:/usr/bin"),
         ("HOME", "/tmp"),
         ("LC_ALL", "C"),
+        // The libraries of this computer are not for Hyle, so `pkg-config` must not find them.
+        ("PKG_CONFIG_LIBDIR", "/needs"),
         // Some programs contain the time when they were built.
         ("SOURCE_DATE_EPOCH", "0"),
         ("CONFIGURE", CONFIGURE),
@@ -372,7 +409,9 @@ fn finish_with(folder: &Path, calls: usize) -> Result {
             finish_with(&path, calls)?;
             continue;
         }
-        if !read(&path)?.starts_with(b"\x7fELF") {
+        let file = read(&path)?;
+        // `tcc` brings parts of programs, which are of type 1. They cannot run by themselves.
+        if !file.starts_with(b"\x7fELF") || file.get(16) == Some(&1) {
             continue;
         }
         let found = calls_in(&path)?;
@@ -432,7 +471,8 @@ fn build_tests(tools: u64) -> Result {
 /// Fails if nothing has been built, or if a file cannot be read.
 pub fn files(with_tests: bool) -> Result<Vec<(String, Owned)>> {
     let mut files = Vec::new();
-    let tests = with_tests.then(|| TESTS.to_owned());
+    let tests = [TESTS, SCRIPTS].map(str::to_owned);
+    let tests = tests.into_iter().filter(|_| with_tests);
     for name in programs()?.into_iter().chain(tests) {
         // `init` fills `/bin` and `/usr` with what has these names in the archive.
         for (part, prefix) in [("usr", "usr/"), ("bin", "bin/")] {
@@ -470,6 +510,7 @@ fn collect(folder: &Path, prefix: &str, files: &mut Vec<(String, Owned)>) -> Res
 }
 
 /// Starts Hyle with the Unix programs, runs these lines in the shell, and prints what they print.
+/// Without a line, it runs the tests of programs that use the whole screen.
 ///
 /// # Errors
 /// Fails if Hyle does not start, or if a line does not end.
@@ -482,6 +523,10 @@ pub fn try_out(lines: &[String]) -> Result {
         &[],
     )?;
     person.wait_for_start()?;
+    if lines.is_empty() {
+        let parts = crate::screens::test(&mut person)?;
+        println!("{parts} parts work");
+    }
     for line in lines {
         println!("$ {line}");
         for row in person.run_within(line, LINE)? {
@@ -539,7 +584,7 @@ fn passed(name: &str, row: &str) -> Option<u32> {
 }
 
 /// Returns the paths of everything in a folder, in the order of the alphabet.
-fn inside(folder: &Path) -> Result<Vec<PathBuf>> {
+pub fn inside(folder: &Path) -> Result<Vec<PathBuf>> {
     let failed = |e| format!("cannot read {}: {e}", folder.display());
     let entries = fs::read_dir(folder).map_err(failed)?;
     let paths = entries.map(|entry| entry.map(|entry| entry.path()).map_err(failed));
@@ -549,7 +594,7 @@ fn inside(folder: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Returns the last part of a path.
-fn name_of(path: &Path) -> String {
+pub fn name_of(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default();
     name.to_string_lossy().into_owned()
 }
@@ -565,7 +610,7 @@ fn new_folder(path: &Path) -> Result {
 }
 
 /// Makes a folder that is empty, whatever was there.
-fn empty(path: &Path) -> Result {
+pub fn empty(path: &Path) -> Result {
     let _ = fs::remove_dir_all(path);
     new_folder(path)
 }

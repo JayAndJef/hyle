@@ -4,7 +4,10 @@
 # outlive their parent, named pipes, and libraries that are loaded at the start.
 without=arch,chcon,chgrp,chown,chroot,df,hostid,hostname,kill,logname,mkfifo,mknod,nohup,pinky
 without=$without,runcon,stdbuf,uptime,users,who
-./configure $CONFIGURE --disable-nls --disable-acl --disable-xattr --disable-libcap \
+# What `configure` cannot try here: the library does what POSIX says about links, and there are no
+# timers from `timer_create`, so that `timeout` takes `setitimer`.
+gl_cv_func_fchmodat_works=yes ac_cv_func_timer_settime=no \
+    ./configure $CONFIGURE --disable-nls --disable-acl --disable-xattr --disable-libcap \
     --without-selinux --without-libgmp --enable-single-binary=symlinks \
     --enable-no-install-program=$without
 # The headers that it writes itself come first. Only `make all` would do that by itself.

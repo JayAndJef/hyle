@@ -18,3 +18,17 @@
        /* musl libc */
        const char *name = nl_langinfo_l (NL_LOCALE_NAME (category), locale);
        return (struct string_with_storage) { name, STORAGE_OBJECT };
+--- a/xargs/xargs.c
++++ b/xargs/xargs.c
+@@ -1650,7 +1650,10 @@
+   if (deferred_exit_status)
+     {
+       child_error = deferred_exit_status > child_error ? deferred_exit_status : child_error;
+-      exit (child_error);
++      /* If `all` is set, `exit` has called this. musl stops a program that calls it a second time,
++         and `wait_for_proc_all` ends with the right code anyway. */
++      if (!all)
++        exit (child_error);
+     }
+ }
+ 
