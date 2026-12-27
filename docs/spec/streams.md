@@ -110,7 +110,7 @@ Error: the caller is no user of the stream: `NotFound`.
 | Request | The stream | The program | 0 | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-This also succeeds if there is no such program, or if the caller has not created it. Then the server keeps nothing, because the admission could never count. Admitting the same program twice changes nothing.
+This also succeeds if there is no such program, or if nobody who uses this server has created it. Then the server keeps nothing, because the admission could never count. If another client has created the program, the admission stays until the first request of that program, and [does not count then](#admitting-a-program). Admitting the same program twice changes nothing.
 
 Errors, in order:
 
