@@ -938,3 +938,64 @@ A copied file is safe as soon as `cp` ends. Linux writes it a few seconds later,
 - **The price is RAM:** `init` keeps 3 MiB more free for the file server. A computer with a disk, USB and a network card now needs 200 MiB instead of 192. Copying 10 tiny files also takes 125 ms instead of 114.
 
 *Added in M15.*
+
+## 113. Unix programs run on `musl`, and POSIX says what must be true
+
+Programs such as `bash` and `vim` expect a C library and an operating system like Unix. They get `musl` 1.2.6, and below it a layer of ours that turns its calls into requests to Hyle's servers.
+
+- **The standard is POSIX 2024, and not "what `musl` does" or "what Linux does".** [Unix programs](../spec/unix.md) names every difference. So the library can be exchanged later, and no program defines by accident what Hyle does. Extras from Linux come in one by one, each for a program that needs it.
+- **What is missing fails.** It never pretends to have worked.
+- **This is an exception to [decision 68](#68-a-few-libraries-from-others-only-without-adapters),** which forbids a layer between us and a library. It goes only for Unix programs. No server, and none of our own tools, uses `musl` or the layer.
+- **Why not `relibc`,** the C library of Redox in Rust: in a try-out on Linux, `sed` with `s/a/b/` failed with it, and it needs a nightly compiler. With `musl`, both `sed` and "Hello" worked, with few files changed.
+- **Why not our own:** it would take far longer, and `musl` has been used for years.
+
+*Decided in M16.*
+
+## 114. The root program copies programs, and all copies share one limit
+
+`fork` makes a second program that is the same as the first one. The root program [does that](../spec/copies.md) with ordinary Untyped memory and Pages. The kernel does not change.
+
+- **A copy has memory of its own at once.** Linux shares it until one of the two writes. That saves time and RAM, but needs a fault for each Page, and a rule for who pays if there is no RAM left at that moment. Here, `fork` fails or everything is there. If `bash` is too slow with it, we measure first.
+- **All copies count towards the limit of their original,** which is their pot. If each copy got a part, as our own shell gives parts to its programs, a shell would have to guess how much its commands need. If each got a limit of its own, copying would be a way around the limit.
+- **A pot has at most 64 programs,** so one that copies itself without end cannot take the places of all others.
+- **Only programs with the permission `copies` can do it,** and never one with a device or a service. A copy has at most what its original has.
+- **A program that replaces itself keeps its number.** Streams and permissions depend on it. So the root program must be sure that nothing of the old program is left, and that the mark for untrusted files comes before the new code runs.
+
+*Decided in M16.*
+
+## 115. The library for Unix programs never uses a request that waits
+
+A program has one Thread. If that waits for the answer of a server, it can hear nothing else, and so no signal. So streams got [requests that answer at once](../spec/streams.md), with the error `NotYet`. The library waits only for its one Notification, which stands for streams, signals, ended programs and the alarm alike.
+
+- **`poll` and `select` follow from that,** and so do time limits.
+- **The price** is one more request each time when there is nothing to read yet.
+- **Programs for Hyle stay as they are.** `read` and `write` that wait are simpler, and enough for them.
+
+*Decided in M16.*
+
+## 116. A signal can end a program at any time, but a handler runs only in the library
+
+A signal that nobody handles [ends the program](../spec/copies.md#signals) at once, also in the middle of a calculation. A handler runs only when the program calls [certain functions](../spec/unix.md#signals).
+
+- **Why:** to interrupt a program between any two instructions, somebody must stop its Thread, change its registers and later put them back. The root program could do that, but it is the hardest part of signals on every system, and few programs need it.
+- **The price:** a loop in `bash` that calls no command, such as `while :; do :; done`, may not notice Ctrl+C. Ctrl+\ ends everything.
+- **Nothing can be stopped and go on later.** So Ctrl+Z and `fg` do not work.
+
+*Decided in M16.*
+
+## 117. What becomes part of a C program has the MIT licence
+
+Hyle has the GPL, version 3 or later. The layer below `musl` ends up inside of each Unix program. Some of them, such as `vim` and `git`, have licences that may not fit to the GPL 3. So the layer has the MIT licence, and so does what it uses: `abi`, `protocol`, and parts of `runtime`. The kernel, the root program and the servers keep the GPL, because a program only sends messages to them.
+
+*Decided in M16.*
+
+## 118. Files for Unix programs are in `/usr`, and links never lead out of what a program sees
+
+`vim` and `git` bring hundreds of files. They come with the image, like `/bin`. Only `init` can change them, so [the shell trusts them](../spec/untrusted-programs.md).
+
+- **They have a folder of their own,** so that the small image, and the one in the browser, can leave them out.
+- **They are always in RAM,** as `/bin` is. That is simple, and costs RAM.
+- **[Symbolic links](../spec/files.md#links) come with them.** A link with a `/` at its start begins at the top folder of the program that uses it. So nobody can put a link into a folder that leads another program, or themselves, to files outside of what it sees.
+- **No hard links.** One file with several names would need rules for `/usb`, `/bin` and what `remove` means.
+
+*Decided in M16.*
