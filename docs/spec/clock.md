@@ -57,7 +57,7 @@ Errors, in order: more than 2^32 − 1: `InvalidArgument` with 1. 30 programs ar
 
 It follows [the rules for signals](protocol.md#hearing-of-something-later). The server signals when the alarm of this program is due.
 
-Errors, in order: no capability has arrived, or it cannot be signalled: `InvalidArgument` with 5. 64 other programs listen: `LimitReached`.
+Errors, in order: no capability has arrived, or it cannot be signalled: `InvalidArgument` with 5. 256 other programs listen: `LimitReached`.
 
 ## alarm
 
