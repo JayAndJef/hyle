@@ -94,6 +94,7 @@ The numbers 1 to 99 mean the same for every server:
 | 6 | `LimitReached` | The client has used up what it may have, or the server what it can keep for all clients. The same request can work later |
 | 7 | `OutOfMemory` | The computer has no free RAM left for this |
 | 8 | `Gone` | The server has ended, or has given up this request |
+| 9 | `NotYet` | The server would have to let the client wait, and the request is one that never waits. The server signals when it makes sense to ask again, if its page says so |
 
 If several errors apply, the first one in this order counts: `UnknownOperation`, a word that is not used and not 0, wrong arguments from word 1 to the capability, and then the others in the order in which the page of the protocol lists them. A badge that [the root program gives nobody](#who-is-asking) counts before all of them.
 

@@ -181,7 +181,7 @@ Errors, in order: no port: `InvalidArgument` with 1. The caller may not: `NotAll
 | Request | The listener | 0 | 0 | 0 |
 | Answer | The stream | The address of the other computer | Its port | 0 |
 
-It returns the oldest connection, also one that has ended in between, for whatever reason. `read` then says what has happened. It waits without a limit. Errors, in order: the caller has no such listener: `NotFound`. It is a user of 32 streams, or 30 programs wait: `LimitReached`. A connection that waits counts already, so none can be too many here.
+It returns the oldest connection, also one that has ended in between, for whatever reason. `read` then says what has happened. It waits without a limit. Errors, in order: the caller has no such listener: `NotFound`. It is a user of 64 streams, or 30 programs wait: `LimitReached`. A connection that waits counts already, so none can be too many here.
 
 ## stop_listening
 

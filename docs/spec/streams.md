@@ -1,12 +1,12 @@
 # Streams
 
-A stream is a row of bytes that a program reads or writes in pieces: the text that somebody types, the contents of a file, or what a program prints. This page specifies the requests for that, protocol 5, version 2.
+A stream is a row of bytes that a program reads or writes in pieces: the text that somebody types, the contents of a file, or what a program prints. This page specifies the requests for that, protocol 5, version 3.
 
 There is no server only for streams. [The file server](files.md), [the terminals](terminal.md), [the pipes](pipes.md) and [the network](network.md) each speak this protocol, next to one of their own. So a program that can print does not need to know whether its text goes to a screen or into a file.
 
 What holds for all servers is in [The protocol for servers](protocol.md).
 
-**Not done:** waiting for several streams at once. Nothing keeps one program from using up all places of a server together with programs that it has started.
+**Not done:** nothing keeps one program from using up all places of a server together with programs that it has started.
 
 ## Numbers and users
 
@@ -18,7 +18,7 @@ A program can use a stream only if it is one of its **users**. It becomes one in
 - The server's own protocol says so, as for the program that controls a terminal.
 - Another user has [admitted](#admitting-a-program) it.
 
-For everybody else, the stream does not exist: the answer is `NotFound`. A program can be a user of 32 streams of one server.
+For everybody else, the stream does not exist: the answer is `NotFound`. A program can be a user of 64 streams of one server.
 
 **All users share one position.** If two programs write into the same file through one stream, the second one goes on where the first has stopped. A program that opens the file again gets a stream of its own, with its own position.
 
@@ -36,10 +36,10 @@ A program gets its first streams from the one that starts it. These are the usua
 
 **Only the creator counts.** If a request comes from a program for which admissions wait, the server first asks the root program for [its creator](process-server.md#creator). Then it carries out those from the creator, and forgets all others for this program. Otherwise a program could guess the next number, and tell the server something about a program that is not its own.
 
-An admission belongs to the program that has given it, until it is used. It ends with that program. Each program can have 64 admissions waiting at one server.
+An admission belongs to the program that has given it, until it is used. It ends with that program. Each program can have 256 admissions waiting at one server.
 
 - If the program uses the stream already, nothing changes.
-- If it is a user of 32 streams, the server forgets the admission.
+- If it is a user of 64 streams, the server forgets the admission.
 - A creator can also admit a program that runs already. That counts from the next request of the program on.
 - A server without room for another client answers the request in step 4 with `LimitReached`. The admissions stay.
 
@@ -55,6 +55,10 @@ An admission belongs to the program that has given it, until it is used. It ends
 | 19 | `0x5_0013` | [`admit`](#admit) | Lets another program use a stream |
 | 20 | `0x5_0014` | [`take_back`](#take_back) | Ends admissions that were not used |
 | 21 | `0x5_0015` | [`kind`](#kind) | Says what is behind a stream |
+| 22 | `0x5_0016` | [`read_now`](#read_now-and-write_now) | Like `read`, but never waits |
+| 23 | `0x5_0017` | [`write_now`](#read_now-and-write_now) | Like `write`, but never waits |
+| 24 | `0x5_0018` | [`ready`](#ready) | Says whether a stream can be read or written now |
+| 25 | `0x5_0019` | [`listen`](#listen) | Says where the caller hears that a stream is ready |
 
 The page of the server says whether `read` and `write` wait there. For files, they never do. The buffer is the same one that the server's own protocol uses.
 
@@ -112,7 +116,7 @@ Errors, in order:
 
 1. The program is 0 or above 2^48 − 1, or is the caller: `InvalidArgument` with 2.
 2. The caller is no user of the stream: `NotFound`.
-3. The caller has 64 admissions waiting at this server, or the server has nearly no memory left: `LimitReached`.
+3. The caller has 256 admissions waiting at this server, or the server has nearly no memory left: `LimitReached`.
 
 ## take_back
 
@@ -133,6 +137,65 @@ Ends everything that the caller has admitted this program to and that the progra
 A program can use this to leave out colours in a file, or to notice that it reads from the file into which it writes. It must expect other numbers in word 1 later.
 
 Error: the caller is no user of the stream: `NotFound`.
+
+## Requests that do not wait
+
+A program that waits in `read` hears nothing else: no other stream, and no signal. These four requests let it wait for several things at once, with one Notification for all of them.
+
+1. It calls [`listen`](#listen) once at each server, with a capability for its Notification.
+2. It asks with `read_now`, `write_now` or `ready`.
+3. If the answer is that the stream is not ready, the server **remembers the question,** and signals once as soon as the answer would be another one.
+4. The program waits for its Notification, and asks again.
+
+**One question of each kind is remembered** for each program and stream: one for reading, and one for writing. Asking again changes nothing. A question is forgotten when the server has signalled, when the program closes the stream, and when it ends. Without `listen`, nothing is remembered.
+
+A signal is no promise: somebody else can have read the bytes before the program asks. Then the answer is `NotYet` again, and the question is remembered again.
+
+**A stream is ready for reading** if `read` would not wait. That is so at the end too, and if it would fail. **It is ready for writing** if `write_now` would take at least one byte of a long text, or would fail. Files are always ready, also those on [a stick](files.md#usb), where the four requests can take as long as the stick does.
+
+## read_now and write_now
+
+The words and errors are those of [`read`](#read) and [`write`](#write), with one more at the end: if the server would let the program wait, the answer is [`NotYet`](protocol.md#errors), and never `LimitReached` for this reason.
+
+If others wait in `read` for the same stream, the bytes that come next are for them.
+
+**`write_now` with up to 4,096 bytes into a pipe takes all of them or none.** So such a text is never mixed with that of another program. If there is too little room for it, the answer is `NotYet`, and the signal comes when there is enough.
+
+## ready
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The stream | 1 for reading, 2 for writing, 3 for both | 0 | 0 |
+| Answer | The same numbers for what is ready, or 0 | 1 if the other end is gone, otherwise 0 | 0 | 0 |
+
+What the program has asked for and what is not ready is remembered. **The other end is gone** for a pipe without a writer or without a reader, and for [a connection](network.md#the-connection-as-a-stream) that has ended. A direction for which the stream is not made is never ready.
+
+Errors, in order: word 2 is not 1, 2 or 3: `InvalidArgument` with 2. The caller is no user of the stream: `NotFound`.
+
+## listen
+
+| | Word 1 | Word 2 | Word 3 | Word 4 | Capability |
+|---|---|---|---|---|---|
+| Request | 0 | 0 | 0 | 0 | A Notification with the Write right |
+| Answer | 0 | 0 | 0 | 0 | |
+
+It follows [the rules for signals](protocol.md#hearing-of-something-later). It has nothing to do with a `listen` of the server's own protocol, such as [that of a terminal](terminal.md#listen).
+
+Error: no capability has arrived, or it cannot be signalled: `InvalidArgument` with 5.
+
+### Example
+
+Program 32 waits for a pipe and a terminal at once. It has called `listen` at both.
+
+| Step | Program | Server | Request | Answer |
+|---|---|---|---|---|
+| 1 | 32 | `pipes` | `ready(1, 1)` | 0, 0. `pipes` remembers it |
+| 2 | 32 | `terminal/1` | `ready(1, 1)` | 0, 0. The terminal remembers it |
+| 3 | 32 | | Waits for its Notification | |
+| 4 | 31 | `pipes` | `write_now(2, 6)` | 6. `pipes` signals program 32 |
+| 5 | 32 | `pipes` | `ready(1, 1)` | 1, 0 |
+| 6 | 32 | `terminal/1` | `ready(1, 1)` | 0, 0 |
+| 7 | 32 | `pipes` | `read_now(1, 65536)` | 6 |
 
 ## Example
 

@@ -181,7 +181,7 @@ Errors, in order:
 3. It names a folder: `IsAFolder`. It ends with `/`: `NotAFolder`.
 4. The file does not exist, and `how` does not have 8: `NotFound`. It exists, and `how` has 32: `AlreadyExists`.
 5. The caller may not change something here, and `how` has 2: `NotAllowed`.
-6. The caller is a user of 32 streams: `LimitReached`.
+6. The caller is a user of 64 streams: `LimitReached`.
 7. There is no room for a new file: `Full`.
 
 ## list
@@ -294,7 +294,7 @@ Errors, in order:
 2. Both paths, first the one of the top folder. One does not exist: `NotFound`. One is a file: `NotAFolder`.
 3. The current folder does not lie in the top folder, and is not the same: `InvalidArgument` with 3.
 4. Word 4 is 3, and the caller may only read: `NotAllowed`.
-5. The caller has [64 admissions](streams.md#admitting-a-program) waiting: `LimitReached`. Those from `admit` count too.
+5. The caller has [256 admissions](streams.md#admitting-a-program) waiting: `LimitReached`. Those from `admit` count too.
 
 ## set_folder
 
