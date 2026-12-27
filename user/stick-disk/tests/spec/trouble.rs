@@ -245,6 +245,8 @@ fn an_error_about_an_earlier_command() {
                 // The stick checks that the table is read before the second attempt.
                 assert_eq!(answer, Ok(()), "{format:#x} {sense:x?} at {code:#x}");
                 assert!(stick.borrow().resets.is_empty());
+                // "After an error about an earlier command, the `flush` fails in any case."
+                assert_eq!(files.flush().await, Err(DISK_FAILED), "{sense:x?}");
                 files.assert_works().await;
             };
             serve(|_| {}, test);

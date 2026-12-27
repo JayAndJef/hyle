@@ -131,6 +131,14 @@ enum Event {
     DeferredInTheOtherFormat,
 }
 
+impl Event {
+    /// "After an error about an earlier command, the `flush` fails in any case, because the stick
+    /// itself says that it has lost something."
+    fn always_loses(self) -> bool {
+        matches!(self, Self::Deferred | Self::DeferredInTheOtherFormat)
+    }
+}
+
 const EVENTS: [Event; 6] = [
     Event::Deferred,
     Event::DeferredInTheOtherFormat,
@@ -190,7 +198,8 @@ fn after_a_loss_the_next_flush_fails_once() {
     }
 }
 
-/// Without such a write, nothing is lost, and `flush` works.
+/// Without such a write, nothing is lost, and `flush` works, unless the stick itself says that it has
+/// lost something.
 #[test]
 fn a_loss_of_nothing_does_not_fail_a_flush() {
     for event in EVENTS {
@@ -202,6 +211,9 @@ fn a_loss_of_nothing_does_not_fail_a_flush() {
                 files.flush().await.unwrap();
                 happen(&served, event).await;
                 files.write(8, 8).await.unwrap();
+                if event.always_loses() {
+                    assert_eq!(files.flush().await, Err(DISK_FAILED), "{event:?}");
+                }
                 assert_eq!(files.flush().await, Ok(()), "{event:?}");
                 files.read(0, 16).await.unwrap();
             },
@@ -240,7 +252,8 @@ fn a_repeated_command_for_the_cache_proves_nothing() {
                         files.write(0, 16).await.unwrap();
                     }
                     stick.borrow_mut().fail(SYNCHRONIZE, 0, 1, trouble);
-                    let expected = if has_write { Err(DISK_FAILED) } else { Ok(()) };
+                    let is_lost = has_write || matches!(trouble, Trouble::Deferred(..));
+                    let expected = if is_lost { Err(DISK_FAILED) } else { Ok(()) };
                     assert_eq!(files.flush().await, expected, "{trouble:?}");
                     files.assert_works().await;
                 },
@@ -271,7 +284,8 @@ fn a_repeated_write_is_not_lost() {
                     stick.borrow_mut().fail(WRITE, 0, 1, trouble);
                     files.begin_write(4, 4, 3).await.unwrap();
                     // The write before it can be lost. The repeated one is not.
-                    let expected = if before { Err(DISK_FAILED) } else { Ok(()) };
+                    let is_lost = before || matches!(trouble, Trouble::Deferred(..));
+                    let expected = if is_lost { Err(DISK_FAILED) } else { Ok(()) };
                     assert_eq!(files.flush().await, expected, "{trouble:?}");
                     assert_eq!(files.finish(3).await, Ok(()), "{trouble:?}");
                     files.assert_works().await;
@@ -452,5 +466,45 @@ fn a_new_client_hears_of_a_loss() {
                 assert!(world.now() < 1_000 * MS);
             },
         );
+    }
+}
+
+/// "Otherwise it succeeds as soon as all writes have ended. With a stick that does not know this
+/// command, that holds for every write since the last such failure."
+#[test]
+fn a_stick_that_does_not_know_the_command_never_covers_a_write() {
+    for cache in [Cache::Unknown, Cache::Refuses, Cache::Hangs] {
+        for event in EVENTS {
+            serve(
+                move |stick| stick.cache = cache,
+                move |served| async move {
+                    let Served { stick, files, .. } = &served;
+                    let syncs = stick.borrow().count(SYNCHRONIZE);
+                    let failed = Err(DISK_FAILED);
+                    files.write(0, 8).await.unwrap();
+                    // These say nothing about a power cut.
+                    assert_eq!(files.flush().await, Ok(()));
+                    assert_eq!(files.flush().await, Ok(()));
+                    happen(&served, event).await;
+                    assert_eq!(files.flush().await, failed, "{cache:?} {event:?}");
+                    // Now somebody knows of it, so the same write does not count again.
+                    assert_eq!(files.flush().await, Ok(()), "{cache:?} {event:?}");
+                    // This reads the table too, so that the event does not come there.
+                    files.read(60, 1).await.unwrap();
+                    happen(&served, event).await;
+                    let expected = if event.always_loses() { failed } else { Ok(()) };
+                    assert_eq!(files.flush().await, expected, "{cache:?} {event:?}");
+                    // A new write counts again, also for a new client.
+                    files.assert_works().await;
+                    served.world.end(60);
+                    let new = Files::connect(&served.world, 61, stick).await.unwrap();
+                    stick.borrow_mut().restart(served.world.now());
+                    new.read(50, 1).await.unwrap();
+                    assert_eq!(new.flush().await, failed, "{cache:?} {event:?}");
+                    new.assert_works().await;
+                    assert_eq!(stick.borrow().count(SYNCHRONIZE), syncs);
+                },
+            );
+        }
     }
 }

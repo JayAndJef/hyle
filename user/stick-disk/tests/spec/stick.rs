@@ -222,8 +222,10 @@ pub struct Stick {
     /// Whether it has ever carried out SYNCHRONIZE CACHE, and whether it must not get it again.
     has_synchronized: bool,
     is_sync_forbidden: bool,
-    /// How often it has not answered in time to SYNCHRONIZE CACHE.
+    /// How often it has not answered in time to SYNCHRONIZE CACHE, and how often it has refused it
+    /// in a way that needs a reset.
     silent_syncs: usize,
+    refused_syncs: usize,
     pub is_gone: bool,
     pub left: Option<(u64, Left)>,
 }
@@ -277,6 +279,7 @@ impl Stick {
             has_synchronized: false,
             is_sync_forbidden: false,
             silent_syncs: 0,
+            refused_syncs: 0,
             is_gone: false,
             left: None,
         }
@@ -1032,9 +1035,12 @@ impl Stick {
         let is_refused =
             reply.ending == Ending::Refused && matches!(task, Task::Send { bytes: 31 });
         if last.code == SYNCHRONIZE && self.judge.offered().is_none() {
-            // "It does not know it, and never gets it again."
+            // "If the second attempt ends in the same way, the stick does not know the command."
             self.silent_syncs += usize::from(reply.ending == Ending::TookTooLong);
-            self.is_sync_forbidden |= is_refused || self.silent_syncs == 2;
+            self.refused_syncs += usize::from(is_refused);
+            if self.silent_syncs == 2 || self.refused_syncs == 2 {
+                self.forbid_sync();
+            }
         }
         let is_status = reply.ending == Ending::Worked
             && reply.bytes.len() == 13
@@ -1077,7 +1083,10 @@ impl Stick {
                 && sense == UNKNOWN_COMMAND
                 && !matches!(format, 0x71 | 0x73)
             {
-                self.is_sync_forbidden |= self.judge.offered().is_none();
+                // "It does not know it, and never gets it again."
+                if self.judge.offered().is_none() {
+                    self.forbid_sync();
+                }
             }
             if sense != (0, 0) {
                 self.judge
@@ -1087,12 +1096,20 @@ impl Stick {
             if sense.0 == 6 || is_deferred {
                 self.must_read_table();
             }
+            if is_deferred && self.was_home {
+                self.judge.has_lost_something();
+            }
             if self.was_home && (sense == CARD_CHANGED || sense == NO_CARD) {
                 self.hides_card = false;
                 self.judge
                     .kill(now, format!("the stick has said {sense:x?}"));
             }
         }
+    }
+
+    fn forbid_sync(&mut self) {
+        self.is_sync_forbidden = true;
+        self.judge.never_covers();
     }
 
     fn must_read_table(&mut self) {
