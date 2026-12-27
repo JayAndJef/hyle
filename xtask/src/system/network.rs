@@ -582,7 +582,7 @@ fn without_a_card() -> Result {
     let mut person = start(Build::Release, Iommu::Amd, &devices)?;
     person.expect(
         "net || echo failed",
-        &["net: the network server: not found", "failed"],
+        &["net: there is no network here, and log says why", "failed"],
     )?;
     let serial = person.machine.serial()?;
     let is_quiet = !serial.contains("ERROR");

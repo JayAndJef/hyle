@@ -45,8 +45,6 @@ fn net_leaves_out_what_there_is_not() {
 
 #[test]
 fn net_says_what_is_wrong_with_the_server() {
-    let world = World::new();
-    world.fails("net", "net: the network server: not found");
     let online = Online::new();
     online.net.server().card = Err(Error::LimitReached);
     let ran_net = online.world.run("net");
@@ -175,10 +173,32 @@ fn host_shows_all_addresses() {
         let message = format!("host: {name}: {why}");
         online.world.fails(&format!("host {name}"), &message);
     }
-    // Without a server, nobody can say that there is no such name.
-    online.world.end(NET);
-    let message = "host: the network server: not found";
-    online.world.fails("host e.org", message);
+}
+
+/// Nobody can say then that there is no such name.
+#[test]
+fn without_a_server_all_four_name_the_log() {
+    let without = World::new();
+    let ended = Online::new();
+    ended.world.end(NET);
+    for world in [&without, &ended.world] {
+        for (line, tool) in [
+            ("net", "net"),
+            ("ping 10.0.2.2", "ping"),
+            ("ping a.org", "ping"),
+            ("host e.org", "host"),
+            ("fetch 10.0.2.2", "fetch"),
+            ("fetch a.org", "fetch"),
+        ] {
+            let message = format!("{tool}: there is no network here, and log says why");
+            world.fails(line, &message);
+        }
+    }
+    // An end during a request is another case.
+    let online = Online::new();
+    online.net.server().refusal = Some(Error::Gone);
+    let message = "net: the network server: the server has ended, or has no random numbers";
+    online.world.fails("net", message);
 }
 
 #[test]
