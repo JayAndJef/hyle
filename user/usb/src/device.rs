@@ -70,6 +70,8 @@ pub(crate) enum Doubt {
     Failed,
     /// It is a hub, and perhaps not everything behind it is known.
     Hub,
+    /// It is a hub with more ports than the driver can use.
+    Ports,
     /// It has storage that the driver does not use.
     Storage,
 }
@@ -80,6 +82,7 @@ impl fmt::Display for Doubt {
             Self::Silent => "it has not said what it is",
             Self::Stick => "it is a stick that does not work yet",
             Self::Hub => "it is a hub, and something behind it can be missing",
+            Self::Ports => "it is a hub with more than 15 ports, and Hyle does not see the others",
             Self::Storage => "it has storage that Hyle cannot use",
             Self::Unread => "its description is too long or wrong, and the rest can be storage",
             Self::Many => "it has more than 8 configurations, and the others can have storage",

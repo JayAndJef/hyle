@@ -247,7 +247,8 @@ A stick can be in the middle of a command then, and wait for data. The next comm
 - one that has failed three times before it has said what it is, or although it is a stick or a hub. The log names its port,
 - a stick or a hub for which there is no room,
 - a sixth hub in a row, or a hub whose configuration is of no use,
-- a hub of USB 3 whose half for USB 2 does not come. The driver switches its port on again every second, and finds it again. The log says so once for each hub. If the controller has a hub inside, nobody knows which halves belong together. Then there must be as many hubs of USB 2 as ports that are off,
+- a hub of USB 3 whose half for USB 2 does not come. The driver switches its port on again every second, and finds it again. The log says so once for each hub. Only a hub counts as the other half: a keyboard at the port of USB 2 of the same hole does not. If the controller has a hub inside, nobody knows which halves belong together. Then there must be as many hubs of USB 2 as ports that are off,
+- a hub with more than 15 ports. The driver cannot see the others, and a stick can be there,
 - one with storage that the driver does not use, such as a keyboard with a reader for cards, or a disk that speaks only UAS. The keyboard still works,
 - one whose description the driver has not read to its end. A configuration is longer than 16,384 bytes or makes no sense from some place on, there are more than 8, or a further one could not be read. The rest can be storage, and a keyboard still works,
 - one that the controller could not let go of before it was offered.
@@ -271,6 +272,7 @@ WARN usb/1: port 3: keeps Hyle from choosing a stick, because it has storage tha
 | `it has not said what it is` | It has failed three times, or is not ready yet |
 | `it is a stick that does not work yet` | It has said that it is a stick, and was not offered |
 | `it is a hub, and something behind it can be missing` | The hub fails, or its configuration is of no use |
+| `it is a hub with more than 15 ports, and Hyle does not see the others` | The controller cannot tell further ports apart |
 | `it has storage that Hyle cannot use` | A part in any configuration is for storage |
 | `its description is too long or wrong, and the rest can be storage` | A configuration has more than 16,384 bytes, or makes no sense from some place on |
 | `it has more than 8 configurations, and the others can have storage` | The driver reads only 8 |

@@ -1336,6 +1336,79 @@ fn a_hub_without_its_other_half_is_never_looked_at() {
     }
 }
 
+/// Only a hub can be the other half of a hub. Whatever else is at the port of USB 2 at the same hole,
+/// the driver goes on as if nothing were there.
+#[test]
+fn only_a_hub_is_the_other_half() {
+    let others = || {
+        // One that says only at its third attempt what it is, and one that is no keyboard.
+        let mut slow = Device::keyboard();
+        slow.tricks.extend([(0, Trick::Never), (1, Trick::Never)]);
+        [Device::keyboard(), Device::printer(), stick(1), slow]
+    };
+    for (number, other) in others().into_iter().enumerate() {
+        for later in [0, 300, 1_000, 2_500] {
+            let mut computer = Computer::with_disks(Build::default(), |world| {
+                world.paper.plug(&[2], Some(Device::fast_hub()));
+                world.paper.plug(&[7], Some(stick(7)));
+                let other = other.clone();
+                world.after(1_000 * later, |world| {
+                    world.paper.plug(&[6], Some(other));
+                });
+            });
+            computer.wait(20_000);
+            assert_eq!(computer.looked(), [0; 0], "{number}, {later}");
+            let log = computer.log();
+            let is_line = |line: &&String| line.contains("port 2: ");
+            let lines: Vec<_> = log.iter().filter(is_line).collect();
+            assert_eq!(lines, [crate::ports::HALF_IS_MISSING], "{number}, {later}");
+            if number == 0 {
+                computer.try_keyboard(&[6]);
+            }
+            // The driver notices when the hub is pulled out, and also when the right half comes.
+            if later == 0 {
+                computer.pull(&[2]);
+            } else {
+                computer.pull(&[6]);
+                computer.plug(&[6], Device::hub(Speed::High, 4));
+                computer.plug(&[6, 1], stick(3));
+            }
+            computer.time_until_looked();
+            assert_eq!(computer.models().contains(&3), later != 0);
+        }
+    }
+    // Nobody knows what it is. So the log has a line about this device, and none about the hub.
+    let mut computer = with_copy(Device::printer());
+    computer.pull(&[5]);
+    computer.plug(&[2], Device::fast_hub());
+    computer.plug(&[6], failing(stick(1), 0, &Trick::Stall));
+    computer.wait(20_000);
+    assert_eq!(computer.looked(), [0; 0]);
+    let log = computer.log();
+    assert!(!log.iter().any(|line| line.contains("port 2: ")), "{log:?}");
+    assert!(log.iter().any(|line| line.contains("port 6: keeps")));
+}
+
+/// "Only the first 15 ports of a hub count." The right stick can be at another one.
+#[test]
+fn a_hub_with_more_than_15_ports_is_never_looked_at() {
+    with_copy(Device::hub(Speed::High, 15)).time_until_looked();
+    for ports in [16, 31] {
+        let mut computer = with_copy(Device::hub(Speed::High, ports));
+        computer.plug(&[5, 16], stick(3));
+        computer.wait(20_000);
+        assert_eq!(computer.looked(), [0; 0]);
+        // What is at the other ports works.
+        assert_eq!(computer.models(), [1, 7]);
+        let reason = "it is a hub with more than 15 ports, and Hyle does not see the others";
+        let line = format!("{DOUBT}{reason}");
+        let log = computer.log();
+        assert_eq!(log.iter().filter(|other| **other == line).count(), 1);
+        computer.pull(&[5]);
+        computer.time_until_looked();
+    }
+}
+
 /// While a hub answers slowly, a connection fails at a port of USB 3. No event tells that.
 #[test]
 fn a_connection_can_fail_right_before_the_call() {

@@ -15,7 +15,7 @@
 
 use alloc::vec::Vec;
 
-use crate::device::{Device, State, Stick};
+use crate::device::{Device, Doubt, State, Stick};
 use crate::driver::Usb;
 use crate::hardware::Hardware;
 use crate::path::Path;
@@ -141,7 +141,9 @@ impl<H: Hardware, C> Usb<H, C> {
         for device in &self.devices {
             let is_open = match device.state {
                 // The driver can be asking it right now, and that is no reason.
-                State::Hub(hub) => hub.without_power != 0 || hub.failures != 0,
+                State::Hub(hub) => {
+                    hub.without_power != 0 || hub.failures != 0 || has_hidden_ports(device)
+                }
                 _ => is_open(device),
             };
             // The log has a line about a hub of USB 3 without its other half already.
@@ -158,10 +160,15 @@ impl<H: Hardware, C> Usb<H, C> {
     }
 }
 
+/// Returns whether a device is a hub with ports that the driver cannot use. The right stick can be there.
+fn has_hidden_ports(device: &Device) -> bool {
+    device.doubt == Some(Doubt::Ports)
+}
+
 /// Returns whether `usb-disks` perhaps still has to hear of a device, or of one behind it.
 fn is_open(device: &Device) -> bool {
     match device.state {
-        State::Hub(hub) => hub.is_busy(),
+        State::Hub(hub) => hub.is_busy() || has_hidden_ports(device),
         // It was offered, whatever happens with it now.
         _ if device.skips_disks => false,
         State::Stick(Stick { owner }) => owner.is_none(),
