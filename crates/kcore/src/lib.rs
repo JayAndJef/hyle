@@ -25,7 +25,6 @@ pub mod cap;
 pub mod clock;
 mod container;
 pub mod device;
-pub mod elf;
 pub mod invariants;
 pub mod iommu;
 pub mod machine;

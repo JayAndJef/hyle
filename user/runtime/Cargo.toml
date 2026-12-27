@@ -2,7 +2,9 @@
 name = "runtime"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+# All of it can become a part of a C program, and has the MIT licence, except for the stand-in for
+# the kernel (`src/stand_in`) and the tests.
+license = "MIT AND GPL-3.0-or-later"
 publish.workspace = true
 
 [features]
@@ -18,8 +20,7 @@ stand-in = []
 
 [dependencies]
 abi = { path = "../../crates/abi" }
-# Only for its reader of ELF files, which has no part of the kernel in it.
-kcore = { path = "../../crates/kcore" }
+elf = { path = "../../crates/elf" }
 protocol = { path = "../../crates/protocol" }
 
 [dev-dependencies]

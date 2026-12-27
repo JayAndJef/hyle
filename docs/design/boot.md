@@ -221,14 +221,14 @@ pub fn table_size(ram: u64) -> SizeBits;
 
 ## Reading the first program
 
-`kcore::elf` reads an ELF file. The file comes from the same disc as the kernel and is trusted like it, but a damaged file must lead to a clear error and never to an access outside it.
+The crate `elf` reads an ELF file. The file comes from the same disc as the kernel and is trusted like it, but a damaged file must lead to a clear error and never to an access outside it.
 
 ```rust,ignore
-// kcore::elf
+// elf
 pub struct Program<'a> { /* the file */ }
 impl<'a> Program<'a> {
     /// Checks the header and every segment.
-    pub fn new(file: &'a [u8]) -> Result<Self, BootError>;
+    pub fn new(file: &'a [u8]) -> Result<Self, Damage>;
     /// Returns the address of the first instruction.
     pub fn entry(&self) -> u64;
     /// Returns segment number `index`, or `None` after the last one.

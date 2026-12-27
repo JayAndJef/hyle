@@ -5,10 +5,10 @@
 use core::fmt;
 
 use abi::{BootInfo, PciArea, Screen, UntypedBlock};
+use elf::{Damage, Program, Segment};
 use kcore::acpi::Controllers;
 use kcore::addr::{PhysAddr, ProgramAddr, SizeBits};
 use kcore::boot::{Block, BootError, DeviceMemory, FreeRam, table_size};
-use kcore::elf::{Program, Segment};
 use kcore::invariants::{Violation, check_all};
 use kcore::iommu::{IommuFormat, Kept, Kind, amd, intel};
 use kcore::machine::{Machine, TableFormat};
@@ -87,8 +87,10 @@ pub enum Failure {
     Firmware(Problem),
     /// The CPU lacks something the kernel needs.
     Cpu(&'static str),
-    /// The RAM or the program's file has a problem.
+    /// The RAM has a problem.
     Input(BootError),
+    /// The program's file has a problem.
+    Program(Damage),
     /// A page table could not be built.
     Map(MapError),
     /// The core refused something.
@@ -103,6 +105,7 @@ impl fmt::Display for Failure {
             Self::Bootloader(reason) | Self::Cpu(reason) => f.write_str(reason),
             Self::Firmware(reason) => write!(f, "{reason}"),
             Self::Input(reason) => write!(f, "{reason:?}"),
+            Self::Program(reason) => write!(f, "{reason:?}"),
             Self::Map(reason) => write!(f, "{reason}"),
             Self::Core(reason) => write!(f, "the core refused a boot object: {reason:?}"),
             Self::Rule(violation) => write!(f, "the first state breaks a rule: {violation:?}"),
@@ -113,6 +116,12 @@ impl fmt::Display for Failure {
 impl From<BootError> for Failure {
     fn from(reason: BootError) -> Self {
         Self::Input(reason)
+    }
+}
+
+impl From<Damage> for Failure {
+    fn from(reason: Damage) -> Self {
+        Self::Program(reason)
     }
 }
 

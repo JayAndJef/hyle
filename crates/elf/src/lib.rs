@@ -1,5 +1,8 @@
-//! Reading the first program from an ELF file, the usual format of programs on
-//! Linux.
+//! Reading a program from an ELF file, the usual format of programs on Linux.
+//!
+//! The kernel reads the first program with this crate, and every program that starts others
+//! uses it too. Unix programs do so as well, so it has the MIT licence, and uses no other
+//! crate.
 //!
 //! The file starts with a header of 64 bytes. It says where the segment table is.
 //! Each entry of that table has 56 bytes and describes one part of the file: where
@@ -11,9 +14,20 @@
 //! this module panic or read outside the file. Numbers in the file can lie at any
 //! address, aligned or not.
 
-use crate::addr::SizeBits;
-use crate::boot::BootError;
-use crate::bytes::{bytes_at, u16_at, u32_at, u64_at};
+#![no_std]
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::missing_docs_in_private_items
+    )
+)]
+
+/// The size of a Page in bytes.
+const PAGE: u64 = 4096;
 
 /// The size of the header at the start of the file.
 const HEADER: usize = 64;
@@ -28,6 +42,52 @@ const LOWEST: u64 = 0x1000;
 /// The address that every segment must end at or before. That leaves room above
 /// it for what the kernel adds, such as the stack.
 const LIMIT: u64 = 0x7fff_0000_0000;
+
+/// Why a file cannot become a program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Damage {
+    /// The file does not start with the four bytes that mark an ELF file. It is
+    /// not a program, or it is damaged.
+    NotElf,
+    /// The file ends before its headers or one of its segments do. It was
+    /// probably cut short, so build or copy it again.
+    CutShort,
+    /// The program is for a 32-bit processor. Build it for `x86_64`.
+    Not64Bit,
+    /// The program is for a processor that stores the highest byte of a number
+    /// first. Build it for `x86_64`.
+    NotLittleEndian,
+    /// The program is for another kind of processor. Build it for `x86_64`.
+    WrongProcessor,
+    /// The file has a version of the ELF format other than 1, the only one there
+    /// is. It is damaged.
+    UnknownVersion,
+    /// The program has no fixed addresses: it is a library, an unlinked object
+    /// file, or a program that can run anywhere. Link it with fixed addresses,
+    /// for example with `-C relocation-model=static`.
+    NotFixedAddress,
+    /// The entries of the segment table do not have 56 bytes. The file is
+    /// damaged.
+    WrongEntrySize,
+    /// A segment has more bytes in the file than it has in RAM. The file is
+    /// damaged.
+    SegmentTooSmall,
+    /// A segment does not start at a multiple of 4,096. Align the sections in the
+    /// program's linker script.
+    SegmentNotAligned,
+    /// A segment does not lie between `0x1000` and `0x7fff_0000_0000`. Change the
+    /// start address in the program's linker script.
+    SegmentOutOfRange,
+    /// Two segments have bytes in the same 4 KiB, which can have only one kind of
+    /// access. Align the sections in the program's linker script.
+    SegmentsOverlap,
+    /// A segment is both writable and executable. Separate code and variables in
+    /// the program's linker script.
+    WritableAndExecutable,
+    /// The first instruction does not lie in an executable segment. Check the
+    /// entry point in the program's linker script.
+    EntryNotExecutable,
+}
 
 /// A part of the program that goes to one place with one kind of access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,26 +109,26 @@ impl Segment<'_> {
     /// because [`Segment::check`] keeps every segment far below the last address.
     const fn end_of_pages(&self) -> u64 {
         let end = self.address.saturating_add(self.size);
-        match end.checked_next_multiple_of(SizeBits::PAGE.bytes()) {
+        match end.checked_next_multiple_of(PAGE) {
             Some(end) => end,
             None => u64::MAX,
         }
     }
 
     /// Fails unless the segment can be loaded, whatever the others are.
-    const fn check(&self) -> Result<(), BootError> {
-        if !self.address.is_multiple_of(SizeBits::PAGE.bytes()) {
-            return Err(BootError::SegmentNotAligned);
+    const fn check(&self) -> Result<(), Damage> {
+        if !self.address.is_multiple_of(PAGE) {
+            return Err(Damage::SegmentNotAligned);
         }
         let fits = match self.address.checked_add(self.size) {
             Some(end) => self.address >= LOWEST && end <= LIMIT,
             None => false,
         };
         if !fits {
-            return Err(BootError::SegmentOutOfRange);
+            return Err(Damage::SegmentOutOfRange);
         }
         if self.writable && self.executable {
-            return Err(BootError::WritableAndExecutable);
+            return Err(Damage::WritableAndExecutable);
         }
         Ok(())
     }
@@ -83,7 +143,7 @@ impl Segment<'_> {
 ///
 /// # Examples
 /// ```no_run
-/// use kcore::elf::Program;
+/// use elf::Program;
 ///
 /// # let file: &[u8] = &[];
 /// let program = Program::new(file).unwrap();
@@ -118,7 +178,7 @@ impl<'a> Program<'a> {
     /// - In each segment: `CutShort`, `SegmentTooSmall`, `SegmentNotAligned`,
     ///   `SegmentOutOfRange`, `WritableAndExecutable`, `SegmentsOverlap`.
     /// - At the end: `EntryNotExecutable`. A program without segments fails here.
-    pub fn new(file: &'a [u8]) -> Result<Self, BootError> {
+    pub fn new(file: &'a [u8]) -> Result<Self, Damage> {
         let program = Self::read_header(file)?;
         let mut entry_found = false;
         let mut index = 0;
@@ -130,7 +190,7 @@ impl<'a> Program<'a> {
                     if let Some(other) = program.load_entry(earlier)?
                         && segment.shares_page_with(&other)
                     {
-                        return Err(BootError::SegmentsOverlap);
+                        return Err(Damage::SegmentsOverlap);
                     }
                     earlier = earlier.saturating_add(1);
                 }
@@ -144,7 +204,7 @@ impl<'a> Program<'a> {
         if entry_found {
             Ok(program)
         } else {
-            Err(BootError::EntryNotExecutable)
+            Err(Damage::EntryNotExecutable)
         }
     }
 
@@ -174,33 +234,33 @@ impl<'a> Program<'a> {
     }
 
     /// Checks the header, and finds the segment table without looking into it.
-    fn read_header(file: &'a [u8]) -> Result<Self, BootError> {
+    fn read_header(file: &'a [u8]) -> Result<Self, Damage> {
         if bytes_at(file, 0) != Some(*b"\x7fELF") {
-            return Err(BootError::NotElf);
+            return Err(Damage::NotElf);
         }
         let Some(header) = file.get(..HEADER) else {
-            return Err(BootError::CutShort);
+            return Err(Damage::CutShort);
         };
         // The bytes 4 to 6 say how to read everything after them.
         if bytes_at(header, 4) != Some([2]) {
-            return Err(BootError::Not64Bit);
+            return Err(Damage::Not64Bit);
         }
         if bytes_at(header, 5) != Some([1]) {
-            return Err(BootError::NotLittleEndian);
+            return Err(Damage::NotLittleEndian);
         }
         if bytes_at(header, 6) != Some([1]) || read_u32(header, 20)? != 1 {
-            return Err(BootError::UnknownVersion);
+            return Err(Damage::UnknownVersion);
         }
         // 2 is a program with fixed addresses.
         if read_u16(header, 16)? != 2 {
-            return Err(BootError::NotFixedAddress);
+            return Err(Damage::NotFixedAddress);
         }
         // 62 is x86-64.
         if read_u16(header, 18)? != 62 {
-            return Err(BootError::WrongProcessor);
+            return Err(Damage::WrongProcessor);
         }
         if usize::from(read_u16(header, 54)?) != ENTRY {
-            return Err(BootError::WrongEntrySize);
+            return Err(Damage::WrongEntrySize);
         }
         Ok(Self {
             file,
@@ -215,10 +275,10 @@ impl<'a> Program<'a> {
     ///
     /// Checks that the entry and its bytes lie in the file, and that the bytes fit
     /// into the segment. [`Segment::check`] does the rest.
-    fn load_entry(&self, index: usize) -> Result<Option<Segment<'a>>, BootError> {
+    fn load_entry(&self, index: usize) -> Result<Option<Segment<'a>>, Damage> {
         let start = self.table.saturating_add(index.saturating_mul(ENTRY));
         let Some(entry) = self.file.get(start..start.saturating_add(ENTRY)) else {
-            return Err(BootError::CutShort);
+            return Err(Damage::CutShort);
         };
         // 1 is the kind "load".
         if read_u32(entry, 0)? != 1 {
@@ -229,7 +289,7 @@ impl<'a> Program<'a> {
         let size_in_file = read_u64(entry, 32)?;
         let size = read_u64(entry, 40)?;
         if size_in_file > size {
-            return Err(BootError::SegmentTooSmall);
+            return Err(Damage::SegmentTooSmall);
         }
         if size == 0 {
             return Ok(None);
@@ -240,7 +300,7 @@ impl<'a> Program<'a> {
         } else {
             let len = usize::try_from(size_in_file).unwrap_or(usize::MAX);
             let Some(bytes) = self.file.get(offset..offset.saturating_add(len)) else {
-                return Err(BootError::CutShort);
+                return Err(Damage::CutShort);
             };
             bytes
         };
@@ -254,24 +314,36 @@ impl<'a> Program<'a> {
     }
 }
 
+/// Returns the `N` bytes at `offset`, or `None` if they are not all there.
+fn bytes_at<const N: usize>(from: &[u8], offset: usize) -> Option<[u8; N]> {
+    let bytes = from.get(offset..offset.checked_add(N)?)?;
+    <[u8; N]>::try_from(bytes).ok()
+}
+
 /// Reads a number of 2 bytes, lowest byte first.
-fn read_u16(from: &[u8], offset: usize) -> Result<u16, BootError> {
-    u16_at(from, offset).ok_or(BootError::CutShort)
+fn read_u16(from: &[u8], offset: usize) -> Result<u16, Damage> {
+    bytes_at(from, offset)
+        .map(u16::from_le_bytes)
+        .ok_or(Damage::CutShort)
 }
 
 /// Reads a number of 4 bytes, lowest byte first.
-fn read_u32(from: &[u8], offset: usize) -> Result<u32, BootError> {
-    u32_at(from, offset).ok_or(BootError::CutShort)
+fn read_u32(from: &[u8], offset: usize) -> Result<u32, Damage> {
+    bytes_at(from, offset)
+        .map(u32::from_le_bytes)
+        .ok_or(Damage::CutShort)
 }
 
 /// Reads a number of 8 bytes, lowest byte first.
-fn read_u64(from: &[u8], offset: usize) -> Result<u64, BootError> {
-    u64_at(from, offset).ok_or(BootError::CutShort)
+fn read_u64(from: &[u8], offset: usize) -> Result<u64, Damage> {
+    bytes_at(from, offset)
+        .map(u64::from_le_bytes)
+        .ok_or(Damage::CutShort)
 }
 
 /// Reads a position in the file. One that does not fit in a pointer is outside
 /// every file.
-fn read_offset(from: &[u8], offset: usize) -> Result<usize, BootError> {
+fn read_offset(from: &[u8], offset: usize) -> Result<usize, Damage> {
     Ok(usize::try_from(read_u64(from, offset)?).unwrap_or(usize::MAX))
 }
 

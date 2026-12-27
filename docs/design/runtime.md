@@ -148,7 +148,7 @@ If a step after `create` fails, the program is stopped and its result fetched. S
 
 **A file may have 64 entries in its segment table.** The check compares each segment with all others. A file of 4 MB can have 65,535 entries, which would be over two billion comparisons.
 
-The check is `kcore::elf`, which the kernel uses for the first program. So every program that starts others contains a part of `kcore`.
+The check is the crate `elf`, which the kernel uses for the first program too.
 
 ## Slots with a purpose
 

@@ -9,7 +9,7 @@ build = "../runtime/link.rs"
 [features]
 # Builds the program itself, which only runs on Hyle. Without it, there is only the
 # library, which can be tested on any system.
-program = ["dep:archive", "dep:kcore", "dep:runtime"]
+program = ["dep:archive", "dep:elf", "dep:runtime"]
 # Adds the module `fake`, with which tests run the library without a kernel.
 fake = []
 
@@ -23,8 +23,7 @@ bench = false
 [dependencies]
 abi = { path = "../../crates/abi" }
 archive = { path = "../../crates/archive", optional = true }
-# Only for its reader of ELF files.
-kcore = { path = "../../crates/kcore", optional = true }
+elf = { path = "../../crates/elf", optional = true }
 protocol = { path = "../../crates/protocol" }
 runtime = { path = "../runtime", features = ["program"], optional = true }
 

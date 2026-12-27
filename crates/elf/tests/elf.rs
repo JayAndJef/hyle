@@ -1,8 +1,7 @@
-//! Tests of `kcore::elf` with files made by hand, damaged files and random bytes.
+//! Tests of the crate `elf` with files made by hand, damaged files and random bytes.
 #![expect(clippy::unwrap_used, reason = "a helper that fails must stop the test")]
 
-use kcore::boot::BootError;
-use kcore::elf::{Program, Segment};
+use elf::{Damage, Program, Segment};
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 
@@ -126,7 +125,7 @@ fn program() -> Vec<u8> {
 }
 
 /// Returns the error for a file, or `None` if it is accepted.
-fn error(file: &[u8]) -> Option<BootError> {
+fn error(file: &[u8]) -> Option<Damage> {
     Program::new(file).err()
 }
 
@@ -209,9 +208,9 @@ fn a_file_that_ends_early_is_refused() {
     let file = program();
     for len in 0..file.len() {
         let expected = if len < 4 {
-            BootError::NotElf
+            Damage::NotElf
         } else {
-            BootError::CutShort
+            Damage::CutShort
         };
         assert_eq!(error(&file[..len]), Some(expected), "{len} bytes");
     }
@@ -220,44 +219,32 @@ fn a_file_that_ends_early_is_refused() {
 /// Damages each field of the header. A field that the kernel does not use may
 /// have any value.
 #[test]
-#[cfg_attr(miri, ignore = "many files, and `elf.rs` has no unsafe code")]
+#[cfg_attr(miri, ignore = "many files, and the crate has no unsafe code")]
 fn each_field_of_the_header_is_checked_or_not_used() {
-    let refused: [(usize, &[u8], BootError); 21] = [
-        (0, &[0], BootError::NotElf),
-        (1, b"elf", BootError::NotElf),
-        (4, &[1], BootError::Not64Bit),
-        (4, &[0], BootError::Not64Bit),
-        (5, &[2], BootError::NotLittleEndian),
-        (6, &[0], BootError::UnknownVersion),
+    let refused: [(usize, &[u8], Damage); 21] = [
+        (0, &[0], Damage::NotElf),
+        (1, b"elf", Damage::NotElf),
+        (4, &[1], Damage::Not64Bit),
+        (4, &[0], Damage::Not64Bit),
+        (5, &[2], Damage::NotLittleEndian),
+        (6, &[0], Damage::UnknownVersion),
         // 1 is an unlinked file, 3 a library or a program without fixed addresses.
-        (16, &[1], BootError::NotFixedAddress),
-        (16, &[3], BootError::NotFixedAddress),
-        (17, &[1], BootError::NotFixedAddress),
+        (16, &[1], Damage::NotFixedAddress),
+        (16, &[3], Damage::NotFixedAddress),
+        (17, &[1], Damage::NotFixedAddress),
         // 3 is 32-bit x86, and 183 is 64-bit ARM.
-        (18, &[3], BootError::WrongProcessor),
-        (18, &[183], BootError::WrongProcessor),
-        (20, &[2], BootError::UnknownVersion),
-        (
-            24,
-            &0x40_0005_u64.to_le_bytes(),
-            BootError::EntryNotExecutable,
-        ),
-        (
-            24,
-            &0x3f_ffff_u64.to_le_bytes(),
-            BootError::EntryNotExecutable,
-        ),
-        (
-            24,
-            &0x40_1000_u64.to_le_bytes(),
-            BootError::EntryNotExecutable,
-        ),
-        (32, &u64::MAX.to_le_bytes(), BootError::CutShort),
-        (32, &(u64::MAX - 55).to_le_bytes(), BootError::CutShort),
-        (54, &[32], BootError::WrongEntrySize),
-        (54, &[0], BootError::WrongEntrySize),
-        (56, &[0], BootError::EntryNotExecutable),
-        (56, &[0xff, 0xff], BootError::CutShort),
+        (18, &[3], Damage::WrongProcessor),
+        (18, &[183], Damage::WrongProcessor),
+        (20, &[2], Damage::UnknownVersion),
+        (24, &0x40_0005_u64.to_le_bytes(), Damage::EntryNotExecutable),
+        (24, &0x3f_ffff_u64.to_le_bytes(), Damage::EntryNotExecutable),
+        (24, &0x40_1000_u64.to_le_bytes(), Damage::EntryNotExecutable),
+        (32, &u64::MAX.to_le_bytes(), Damage::CutShort),
+        (32, &(u64::MAX - 55).to_le_bytes(), Damage::CutShort),
+        (54, &[32], Damage::WrongEntrySize),
+        (54, &[0], Damage::WrongEntrySize),
+        (56, &[0], Damage::EntryNotExecutable),
+        (56, &[0xff, 0xff], Damage::CutShort),
     ];
     for (at, new, expected) in refused {
         assert_eq!(error(&damaged(at, new)), Some(expected), "{new:x?} at {at}");
@@ -272,36 +259,33 @@ fn each_field_of_the_header_is_checked_or_not_used() {
 
 /// Damages each field of the entry for the variables, which is the last one.
 #[test]
-#[cfg_attr(miri, ignore = "many files, and `elf.rs` has no unsafe code")]
+#[cfg_attr(miri, ignore = "many files, and the crate has no unsafe code")]
 fn each_field_of_a_segment_is_checked_or_not_used() {
     let entry = HEADER + 2 * ENTRY;
     let number = |at: usize, value: u64| damaged(entry + at, &value.to_le_bytes());
     let refused = [
         // Only its flags differ from code.
-        (damaged(entry + 4, &[7]), BootError::WritableAndExecutable),
-        (damaged(entry + 4, &[3]), BootError::WritableAndExecutable),
-        (number(8, contents_at(3) + 6), BootError::CutShort),
-        (number(8, u64::MAX), BootError::CutShort),
-        (number(8, u64::MAX - 2), BootError::CutShort),
-        (number(16, 0x40_1001), BootError::SegmentNotAligned),
-        (number(16, 0x40_1800), BootError::SegmentNotAligned),
-        (number(16, 0), BootError::SegmentOutOfRange),
-        (number(16, LIMIT - 0x2000), BootError::SegmentOutOfRange),
-        (number(16, u64::MAX - 0xfff), BootError::SegmentOutOfRange),
-        (number(16, 0x40_0000), BootError::SegmentsOverlap),
+        (damaged(entry + 4, &[7]), Damage::WritableAndExecutable),
+        (damaged(entry + 4, &[3]), Damage::WritableAndExecutable),
+        (number(8, contents_at(3) + 6), Damage::CutShort),
+        (number(8, u64::MAX), Damage::CutShort),
+        (number(8, u64::MAX - 2), Damage::CutShort),
+        (number(16, 0x40_1001), Damage::SegmentNotAligned),
+        (number(16, 0x40_1800), Damage::SegmentNotAligned),
+        (number(16, 0), Damage::SegmentOutOfRange),
+        (number(16, LIMIT - 0x2000), Damage::SegmentOutOfRange),
+        (number(16, u64::MAX - 0xfff), Damage::SegmentOutOfRange),
+        (number(16, 0x40_0000), Damage::SegmentsOverlap),
         // It ends in the page of the code.
-        (number(16, 0x3f_e000), BootError::SegmentsOverlap),
-        (number(32, 4), BootError::CutShort),
-        (number(32, 0x2345), BootError::CutShort),
-        (number(32, 0x2346), BootError::SegmentTooSmall),
-        (number(32, u64::MAX), BootError::SegmentTooSmall),
-        (number(40, 2), BootError::SegmentTooSmall),
-        (number(40, 0), BootError::SegmentTooSmall),
-        (number(40, u64::MAX), BootError::SegmentOutOfRange),
-        (
-            number(40, LIMIT - 0x40_1000 + 1),
-            BootError::SegmentOutOfRange,
-        ),
+        (number(16, 0x3f_e000), Damage::SegmentsOverlap),
+        (number(32, 4), Damage::CutShort),
+        (number(32, 0x2345), Damage::CutShort),
+        (number(32, 0x2346), Damage::SegmentTooSmall),
+        (number(32, u64::MAX), Damage::SegmentTooSmall),
+        (number(40, 2), Damage::SegmentTooSmall),
+        (number(40, 0), Damage::SegmentTooSmall),
+        (number(40, u64::MAX), Damage::SegmentOutOfRange),
+        (number(40, LIMIT - 0x40_1000 + 1), Damage::SegmentOutOfRange),
     ];
     for (index, (file, expected)) in refused.iter().enumerate() {
         assert_eq!(error(file), Some(*expected), "case {index}");
@@ -364,13 +348,13 @@ fn empty_segments_are_harmless() {
     assert_eq!(program.segment(0).unwrap().address, 0x5000);
     assert_eq!(program.segment(1), None);
     let only_nothing = file(3, &[nothing], &[]);
-    assert_eq!(error(&only_nothing), Some(BootError::EntryNotExecutable));
+    assert_eq!(error(&only_nothing), Some(Damage::EntryNotExecutable));
 }
 
 #[test]
 fn segments_in_the_same_page_are_refused() {
     let code = Entry::empty(EXECUTE, 0x5000, 0x1001);
-    let same = Some(BootError::SegmentsOverlap);
+    let same = Some(Damage::SegmentsOverlap);
     // The code uses one byte of the page at 0x6000.
     let after = Entry::empty(READ, 0x6000, 1);
     assert_eq!(error(&file(0x5000, &[code, after], &[])), same);
