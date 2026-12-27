@@ -67,7 +67,7 @@ You give them to a program of your own in the command line, for this one command
 
 ## Example
 
-`fetch 10.0.2.2/hello` gets a page of 24 bytes. `net` sends "I want to connect" to port 80 of 10.0.2.2, and gets "yes". `fetch` writes its question into stream 7, and reads the answer: some lines about the page, an empty line, and the page itself. The next `read` returns 0, because the web server has said that nothing more comes. `fetch` prints the 24 bytes, and closes the stream.
+`fetch 10.0.2.2/hello` gets a page of 25 bytes. `net` sends "I want to connect" to port 80 of 10.0.2.2, and gets "yes". `fetch` writes its question into stream 7, and reads the answer: some lines about the page, an empty line, and the page itself. The next `read` returns 0, because the web server has said that nothing more comes. `fetch` prints the 25 bytes, and closes the stream.
 
 ## What is missing
 

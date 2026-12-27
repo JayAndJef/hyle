@@ -135,6 +135,17 @@ In all other cases, `usb` gets `disks=no`, or no such word, which means the same
 
 `init` asks `pci` for a device of the maker `0x1af4` with the model `0x1041` or `0x1000`, which is a network card of a virtual computer. It uses the first one, and the log says if there are others. If `system.conf` has `network = no`, or the archive lacks one of the files `random`, `net` and `virtio-net`, it uses none.
 
+**If there is no network, the log says why,** in one line at the start:
+
+| Why | The line of `init` |
+|---|---|
+| There is a network card, but none that Hyle knows. That is so on every real computer today | `there is no network, because Hyle has no driver for the network card 8086:15f3 at 00:1f.6`. The numbers are the maker, the model and the place of the first one |
+| There is no network card | `there is no network card` |
+| `network = no` | `there is no network, because system.conf says so` |
+| A file is missing | `ERROR there is no network, because the archive has no file net` |
+
+A network card is a device of the class 2.
+
 **Nobody waits for the network.** As soon as the shells have started, `init` starts `random`, `net` and `virtio-net`, and waits for none of them: they find each other by themselves. It gives `virtio-net` the registers and the device as [the driver of a disk](#the-disk) gets them. What fails here is only written to the log. `init` also never asks `net` anything.
 
 **If `random` ends with [the code 2](random.md#where-the-numbers-come-from),** the processor has no good source of random numbers. Then `init` stops `net`, stops `virtio-net` and resets its card, and leaves all three stopped until the computer restarts. The log says why. Their shares of the time stay unused.
