@@ -22,6 +22,7 @@ The design follows [seL4](https://sel4.systems), a microkernel whose behaviour h
 
 | Folder | What it holds |
 |---|---|
+| `crates/elf` | Reading a program from its file, for the kernel and for everybody who starts programs |
 | `crates/kcore` | The kernel's logic. It touches no hardware, so its tests run on an ordinary computer |
 | `crates/abi` | Definitions shared by the kernel and programs, such as system call numbers |
 | `crates/archive` | Writing and reading the [archive](spec/archive.md), the file with other programs |
@@ -44,6 +45,8 @@ The design follows [seL4](https://sel4.systems), a microkernel whose behaviour h
 | `user/stick` | [The server for USB sticks](spec/stick.md), which makes files out of [their sectors](design/stick.md) |
 | `user/stick-disk` | [The server for `/home` on a USB stick](spec/stick-disk.md). It serves [the blocks of one partition](design/stick-disk.md) |
 | `user/stick-common` | What `user/stick` and `user/stick-disk` have in common: commands for a stick, orders for `usb`, and waiting for both |
+| `user/unix` | [The layer](design/unix.md) between the C library and the servers, for [Unix programs](spec/unix.md) |
+| `ports` | [How to get and build](https://github.com/JayAndJef/hyle/blob/main/ports/README.md) the programs of others, such as `bash` and `vim`. Their sources are not in the repository |
 | `user/usb` | [The driver for USB controllers](spec/usb.md) and the keyboards and sticks behind them. [From a USB keyboard to a key](design/usb.md) explains how it works |
 | `user/virtio-net` | [The driver for the network card](spec/network-cards.md#virtio-net) of virtual computers, and [how a packet gets through it](design/virtio-net.md) |
 | `user/driver-clock` | How a driver measures time and wakes itself, also while there is no clock |

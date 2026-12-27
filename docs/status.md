@@ -1,6 +1,6 @@
 # Status
 
-**M0 to M15 are finished.** Hyle starts into a shell on its own screen. It has four terminals, a keyboard, files on a disk, an editor and [28 other tools](spec/tools.md). `cargo xtask run` opens it in a window. So far, it has only run in QEMU. [Start Hyle on a real computer](guide/real-computer.md) says how to try it elsewhere.
+**M0 to M16 are finished.** Hyle starts into a shell on its own screen. It has four terminals, a keyboard, files on a disk, an editor and [28 other tools](spec/tools.md). `cargo xtask run` opens it in a window. So far, it has only run in QEMU. [Start Hyle on a real computer](guide/real-computer.md) says how to try it elsewhere.
 
 **Try this:** `help`, `ls -l /bin`, `edit a`, `cat a | wc`, `ps | grep shell`. Alt+2 shows the second terminal. Start `spin` there, and stop it with Ctrl+C. Then `reboot`, and `cat a` again. `log` shows what the kernel and the servers have written, and `shutdown` switches the computer off.
 
@@ -11,6 +11,8 @@
 **USB keyboards and sticks work,** also behind a hub, and while Hyle runs. The files of [a stick](how/usb-stick.md) with the file system FAT are in `/usb`. Try it with `cargo xtask run --usb --stick FILE`. **Hyle can also start from a stick and keep `/home` on it:** [`cargo xtask stick`](guide/real-computer.md#hyle-on-a-usb-stick) makes the image.
 
 **The network works** with the card of a virtual computer: `net` shows the own address, and `ping`, `host` and `fetch` use it. [A page from the network](how/network.md) explains who takes part. Try it with `cargo xtask run --network`, which reaches the internet. Only programs with [a permission](spec/shell.md#programs-that-may-use-the-network) get a connection. There is no encryption yet, and no driver for the card of a real computer.
+
+**Unix programs work, if they are compiled for Hyle.** `bash`, `make`, `vim`, `nano`, `less`, the C compiler `tcc`, and more than 100 small commands are there. Try `cargo xtask run --unix`, and then `bash` or `vim a`. The first time, it gets the sources from the internet and builds them. [Unix programs](spec/unix.md) says what they can rely on, and [a page about the inside](design/unix.md) how it works. The usual image, and the one in the browser, do not contain them.
 
 A second image boots the kernel with a program that tests the kernel alone.
 
@@ -38,6 +40,7 @@ A second image boots the kernel with a program that tests the kernel alone.
 | M13 | Drivers: [NVMe disks](design/nvme.md) with [partitions](spec/partitions.md), [USB](design/usb.md) with keyboards, hubs and [sticks](design/stick.md), also with [`/home`](design/stick-disk.md) on one. Disks take several requests at once |
 | M14 | [The network](design/net.md): a driver for virtual cards, TCP/IP, names, [random numbers](spec/random.md), permissions for each program, and the tools `net`, `ping`, `host` and `fetch` |
 | M15 | A look at [what a user waits for](#how-long-you-wait), and [larger requests for files](decisions/index.md#112-a-change-to-a-file-is-stored-when-its-answer-comes-and-requests-are-larger) |
+| M16 | [Unix programs](spec/unix.md): the C library `musl` with [a layer for Hyle](design/unix.md), [copies of programs](spec/copies.md) and signals, `/usr` and `/tmp`, links, and a terminal that knows what `vim` needs |
 
 ## How long you wait
 
@@ -57,6 +60,8 @@ A second image boots the kernel with a program that tests the kernel alone.
 | `fetch` of 25 bytes | 18 ms | 19 ms |
 
 **What still feels slow is many small files,** with about 12 ms for each. About half of that is waiting, because [each change is stored at once](design/disk-files.md#what-it-costs). A real disk can take longer to store something, and nobody has measured that.
+
+**Scripts are slow:** `bash` needs 10 to 18 ms to start a program, and about 6 ms for a subshell. Linux needs about 1 ms for each on the same computer. [Where the time goes](design/unix.md#what-it-costs) says why.
 
 **How long a call takes,** as `cargo xtask measure` shows it in a virtual computer with Zen 4:
 
@@ -85,7 +90,11 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 - **Only `init` can give away [processor time](spec/process-server.md#processor-time).** A shell cannot divide its own among its tools. So a line that computes slows down the other programs of the same terminal.
 - What `init` can give away is all given. A new server needs a part of what another one has.
 - If the share of a program is used up, the servers that it asks [pay with their own](spec/processor-time.md). So a program that prints without end also uses up the share of its terminal, but no other one.
-- A program has one Thread, and cannot learn its own number.
+- A program has one Thread. Only Unix programs can learn their own number.
+- **What a Unix program has started ends with it.** So there is no `nohup`, and a script must `wait` for what it starts with `&`. That also goes for each side of a pipe: `for f in *; do cat "$f" & done | wc -l` loses text in Hyle without a `wait` before `done`.
+- **Unix programs need much RAM,** because [copies share nothing](design/unix.md). A copy of `bash` counts about 3 MB, and all programs of one line in the shell together can have about 1/12 of the RAM. The test with the most programs at once, 41, runs with 3 GiB.
+- Unix programs have no network yet. Stopping them with Ctrl+Z, and debugging them, does not work.
+- Our own shell cannot start programs in the background, and does not know `/dev/null`. `bash` does.
 - The root program keeps 7 to 11 % of the RAM that it gets from the kernel. Most of it is for slots, of which each 4 KiB need two.
 - If a server hangs before it offers its service, `init` waits for 30 seconds and goes on without it. If it hangs later, in the middle of a request of `init`, then `init` waits for it for ever.
 - **The network works only in QEMU so far,** and with one card at a time. On a real computer, `log` says that there is no driver for its card. A stranger who sends about 80 beginnings of connections in each second can [keep others](spec/network.md#limits) from a program that listens. If `random` hangs, `net` hangs too.
@@ -130,7 +139,7 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 - **The kernel that the user gets has few tests of its own.** It lacks the feature `testing`, so it cannot report a result. The gate `laptop` starts it with UEFI, and uses the shell, `log` and `shutdown`. The gate `stops` lets it stop because there is no `init`. All other tests use a kernel with that feature.
 - **The text of the kernel on the screen** is read in QEMU with two sizes of the screen, during the start and after a stop. Both sizes are whole numbers of characters, and the start never fills the screen. Tests on the host cover the rest. The tests do not look at the time in which the last program and the kernel could both draw.
 - **Only QEMU has switched off so far.** Tests on the host cover other computers, with tables on paper that were written from the manual. Firmware of real computers may do it in a way that nobody has thought of.
-- **The largest archive tried is the real one,** with 49 files, and one more in the image for tests. Archives that the kernel must refuse are not tried. Neither is a computer without a screen.
+- **The largest archive tried is the one with the Unix programs.** Archives that the kernel must refuse are not tried. Neither is a computer without a screen.
 - **The random tests of the root program use a kernel on paper,** `Fake`. It refuses what the real kernel would refuse, as far as its authors thought of it. The code that makes the real system calls is tested only by `user/system-test` in QEMU.
 - **That a server can be late** because its share is used up is tested on the host: each one offers its service only after a while, and `init` must wait. In QEMU, it depends on the speed of the computer whether that ever happens.
 - **The test that presses keys shows that others go on,** and not that each one gets exactly its share. There are at most 21 programs that compute, in three terminals. Only a terminal hangs there, and no other server.
@@ -138,6 +147,9 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 - **The test that presses keys** knows only the characters on the screen, and not their colours. It tries each part once in each build, and nothing that happens at a bad moment, such as a crash while another program starts. Only tests on the host cover that. Its power cut only ends QEMU, so what the disk still had in its cache is not lost there. Of the settings of the user, it tries `time-zone` and a wrong `font`.
 - **The page on which Hyle runs in a browser** has one test, `web/test.mjs`, which no gate runs. GitHub runs it before it publishes the site. It uses only Chrome, while Firefox was tried by hand, and shows that Hyle starts and that the shell hears the keys. It does not look at the picture.
 - **GitHub runs only `cargo xtask check`,** and only after a merge into `main`. Miri, the proofs, the random sequences and QEMU run only when somebody starts `cargo xtask ci` locally.
+- **`bash` is compared with the one of the computer that runs the test.** The gate `unix` runs 32 scripts on both, and the output must be the same. Its tools can have other versions than those in Hyle, so on another computer the gate could fail without a mistake in Hyle. It has only run on one, with Arch Linux.
+- **`vim`, `nano` and `less` are tried once in each run,** with about 10 steps each: write, change, store, search, leave. The test reads the characters on the screen, and not the colours.
+- **The gate `posix` checks what the page says about each function,** with tests written for Hyle. None of the known collections of tests for POSIX has run yet.
 - **The random test of the runtime uses a stand-in for the kernel,** with 3 Replies, 4 programs and up to 40 steps. It knows no priorities and no rights. In QEMU, a server on the runtime runs in one fixed sequence. A Thread that ends in the middle of its request appears there once.
 - **Miri does not run the tests of the runtime.** Its unsafe code is assembly, which Miri cannot run.
 - **Fast access to the memory of the screen is tested only for the right bits** in the PageTables, and that what was written can be read back. QEMU ignores caching, so whether it is fast shows only on a real computer.
