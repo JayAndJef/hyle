@@ -20,7 +20,7 @@ A pipe has two [streams](streams.md#numbers-and-users): one for writing and one 
 
 An admission counts as a user until it is used or taken back. So a pipe does not end before the program that was admitted has begun. **Whoever makes a pipe should close its own ends,** or a reader waits for bytes that can only come from itself.
 
-A program that never uses its stream keeps its admission, also after its end. So whoever has admitted it calls [`take_back`](streams.md#take_back) as soon as it has ended, while the others still run. In `sleep 1 | cat`, `cat` would wait for ever otherwise, because `sleep` never writes.
+A program that never uses its stream keeps its admission until it ends. `pipes` [hears of its end](streams.md#admitting-a-program), and forgets the admission. So in `sleep 1 | cat`, `cat` ends after a second, although `sleep` never writes.
 
 If several programs read, each byte goes to one of them. Whoever has waited longest gets its answer first.
 

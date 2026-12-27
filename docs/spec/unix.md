@@ -194,7 +194,7 @@ These are not in POSIX. Each is here because a program needs it, and no other on
 | | |
 |---|---|
 | Descriptors of a program | 256, of which at most 64 lead to the same server |
-| Programs in a session | As many as its [pot](copies.md#the-pot) has room for |
+| Programs in a session | 64, or fewer if the [pot](copies.md#the-pot) has no room for more |
 | Words and environment for `exec` | 256 KiB together |
 | A write into a pipe that is never split (`PIPE_BUF`) | 4,096 bytes |
 | Bytes that a pipe holds | 65,536 |

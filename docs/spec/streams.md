@@ -32,11 +32,11 @@ A program gets its first streams from the one that starts it. These are the usua
 2. It calls `admit` for each stream that the program may use, at the server of that stream.
 3. It writes the numbers of the streams into the start page, and starts the program.
 4. The program sends its first request to the server, no matter which one. The server finds the admissions, and the program is a user of all these streams from then on.
-5. When the program has ended, the creator calls `take_back` at every server where it has admitted it. This ends the admissions that were never used.
+5. If the program never starts, or shall not use a stream any more that it has not touched, the creator calls `take_back`. When the program has ended, that is not needed, but does no harm.
 
 **Only the creator counts.** If a request comes from a program for which admissions wait, the server first asks the root program for [its creator](process-server.md#creator). Then it carries out those from the creator, and forgets all others for this program. Otherwise a program could guess the next number, and tell the server something about a program that is not its own.
 
-An admission belongs to the program that has given it, until it is used. It ends with that program. Each program can have 256 admissions waiting at one server.
+An admission belongs to the program that has given it, until it is used. It ends with that program, and with the one that is admitted. So the server [watches](process-server.md#watch) both. Each program can have 256 admissions waiting at one server.
 
 - If the program uses the stream already, nothing changes.
 - If it is a user of 64 streams, the server forgets the admission.
@@ -151,7 +151,7 @@ A program that waits in `read` hears nothing else: no other stream, and no signa
 
 A signal is no promise: somebody else can have read the bytes before the program asks. Then the answer is `NotYet` again, and the question is remembered again.
 
-**A stream is ready for reading** if `read` would not wait. That is so at the end too, and if it would fail. **It is ready for writing** if `write_now` would take at least one byte of a long text, or would fail. Files are always ready, also those on [a stick](files.md#usb), where the four requests can take as long as the stick does.
+**A stream is ready for reading** if `read` would not wait. That is so at the end too, and if the server has lost what is behind the stream. **It is ready for writing** if `write_now` would take at least one byte of a long text, or would fail. **For a pipe, 4,096 bytes must be free,** so that a short text always fits. Each question about writing that a pipe remembers waits for that. Files are always ready, also those on [a stick](files.md#usb), where the four requests can take as long as the stick does.
 
 ## read_now and write_now
 
@@ -159,7 +159,7 @@ The words and errors are those of [`read`](#read) and [`write`](#write), with on
 
 If others wait in `read` for the same stream, the bytes that come next are for them.
 
-**`write_now` with up to 4,096 bytes into a pipe takes all of them or none.** So such a text is never mixed with that of another program. If there is too little room for it, the answer is `NotYet`, and the signal comes when there is enough.
+**`write_now` with up to 4,096 bytes into a pipe takes all of them or none.** So such a text is never mixed with that of another program. If there is too little room for it, the answer is `NotYet`. A longer text can be taken in part, as with `write`.
 
 ## ready
 
@@ -168,7 +168,7 @@ If others wait in `read` for the same stream, the bytes that come next are for t
 | Request | The stream | 1 for reading, 2 for writing, 3 for both | 0 | 0 |
 | Answer | The same numbers for what is ready, or 0 | 1 if the other end is gone, otherwise 0 | 0 | 0 |
 
-What the program has asked for and what is not ready is remembered. **The other end is gone** for a pipe without a writer or without a reader, and for [a connection](network.md#the-connection-as-a-stream) that has ended. A direction for which the stream is not made is never ready.
+What the program has asked for and what is not ready is remembered. **The other end is gone** for a pipe without a writer or without a reader, and for [a connection](network.md#the-connection-as-a-stream) that has ended. A direction for which the stream is not made is never ready, and is not remembered.
 
 Errors, in order: word 2 is not 1, 2 or 3: `InvalidArgument` with 2. The caller is no user of the stream: `NotFound`.
 
@@ -181,7 +181,7 @@ Errors, in order: word 2 is not 1, 2 or 3: `InvalidArgument` with 2. The caller 
 
 It follows [the rules for signals](protocol.md#hearing-of-something-later). It has nothing to do with a `listen` of the server's own protocol, such as [that of a terminal](terminal.md#listen).
 
-Error: no capability has arrived, or it cannot be signalled: `InvalidArgument` with 5.
+Errors, in order: no capability has arrived, or it cannot be signalled: `InvalidArgument` with 5. The server has no room for another client: `LimitReached`.
 
 ### Example
 

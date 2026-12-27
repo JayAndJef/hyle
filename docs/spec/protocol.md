@@ -10,7 +10,7 @@ Each server has a page of its own that lists its requests. The crate `protocol` 
 
 | Word | Meaning |
 |---|---|
-| **Program** | One AddressSpace with its Thread, started by the root program |
+| **Program** | One AddressSpace with its Thread, started by the root program. It can [replace both](copies.md#what-become-does) and keep its number |
 | **Root program** | The first program. It starts all others and gives them memory |
 | **`init`** | The first program that the root program starts. It decides which others run |
 | **Server** | A program that answers requests. The root program is one too |
@@ -141,7 +141,7 @@ Four words are too few for the contents of a file. For such data, a client and a
 
 There is one buffer for each client and server, also if the server offers several protocols. It counts towards the memory of the server, so the server decides how large it is and how many it gives out. The page of a protocol gives the smallest size. If the server can give out no more, it answers `LimitReached`.
 
-- **It is full of zeros at first,** also if another client had these Pages before. Otherwise it would show what that client has written.
+- **It is full of zeros at first,** also if another client had these Pages before. Only a program that has [replaced itself](copies.md#what-become-does) finds what it has left there. Otherwise it would show what that client has written.
 - **It lasts until the client or the server ends.** Asking again returns the same number. The client can unmap the buffer and map it again, but not give it back.
 - A request that needs the buffer gets `NotAllowed` if the client has not asked for one yet. That counts before any mistake in a place or a length. A place or a length outside the buffer is an `InvalidArgument`. If each of the two would fit alone, but not together, the later of their words is the wrong one.
 
