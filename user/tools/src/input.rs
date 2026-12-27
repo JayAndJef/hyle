@@ -15,6 +15,10 @@ use crate::tree::Tree;
 /// How many bytes are read at once. So many fit into the buffer of a server.
 pub const PIECE: usize = 1 << 16;
 
+/// How many bytes tools write into a file at once: as many as fit into the buffer of `files`. On a
+/// disk, storing takes as long for one byte as for all of these.
+pub const LARGE_PIECE: usize = 1 << 18;
+
 /// The name of `stdin` where a tool shows the names of files, as on Linux.
 pub const STDIN_NAME: &str = "standard input";
 

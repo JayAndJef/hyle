@@ -29,7 +29,6 @@ use files::DiskFiles;
 use protocol::Error;
 use protocol::files::{DISK_FAILED, FULL};
 use runtime::stand_in::StandIn;
-use runtime::stand_in::root::RootStandIn;
 
 use crate::check::check;
 use crate::common::*;
@@ -124,8 +123,6 @@ struct Counts {
 
 struct Run<'w, 'a> {
     init: Program<'w, 'a>,
-    /// The root program for the servers after a cut.
-    root: &'w StandIn<RootStandIn>,
     disk: &'w Paper,
     dice: &'w mut Dice,
     counts: &'w mut Counts,
@@ -225,10 +222,14 @@ impl Run<'_, '_> {
             let nameless = check(&disk);
             assert!(nameless <= 40);
             let files = DiskFiles::open(disk.clone(), 16).unwrap();
-            let world = World::with(self.root, 50, Some(files));
+            let root = StandIn::root();
+            let world = World::with(&root, 50, Some(files));
             world.clock.set(self.now);
             let tree = read_tree(&world.init());
             assert_eq!(check(&disk), 0, "files without a name are left");
+            drop(world);
+            // There are hundreds of these computers.
+            root.server().give_memory_back();
             let found = possible.iter().position(|other| *other == tree);
             let differences: Vec<_> = possible.iter().map(|it| difference(it, &tree)).collect();
             assert!(found.is_some(), "expected or found: {differences:#?}");
@@ -477,9 +478,6 @@ fn run(seed: u64, plan: Plan, counts: &mut Counts) {
     let mut now = START;
     for _ in 0..plan.starts {
         let root = StandIn::root();
-        // Memory that a stand-in for the root program has given out stays until the test process
-        // ends. So the servers after these cuts share one.
-        let after_cuts = StandIn::root();
         disk.take_moments();
         let files = DiskFiles::open(disk.clone(), [0, 3, 40, 300][seed as usize % 4]).unwrap();
         let world = World::with(&root, 50, Some(files));
@@ -490,7 +488,6 @@ fn run(seed: u64, plan: Plan, counts: &mut Counts) {
         let possible = expected.take();
         let mut run = Run {
             init,
-            root: &after_cuts,
             disk: &disk,
             dice: &mut dice,
             counts,
@@ -567,7 +564,7 @@ fn a_power_cut_never_leaves_half_of_a_request() {
     let counts = run_many(12, |_| Plan {
         blocks: 6_000,
         faults: Faults::default(),
-        most: 65_536,
+        most: 262_144,
         steps: 40,
         starts: 3,
     });
@@ -576,7 +573,7 @@ fn a_power_cut_never_leaves_half_of_a_request() {
 
 #[test]
 fn a_power_cut_after_failures_never_leaves_half_of_a_request() {
-    let counts = run_many(12, |seed| Plan {
+    let counts = run_many(16, |seed| Plan {
         blocks: 6_000,
         faults: Faults {
             reads: [0, 40, 0][seed as usize % 3],
@@ -584,7 +581,7 @@ fn a_power_cut_after_failures_never_leaves_half_of_a_request() {
             flushes: [4, 0, 3][seed as usize % 3],
             ends: [0, 0, 0, 60][seed as usize % 4],
         },
-        most: 65_536,
+        most: 262_144,
         steps: 40,
         starts: 3,
     });
@@ -601,7 +598,7 @@ fn a_power_cut_on_a_full_disk_never_leaves_half_of_a_request() {
             flushes: [0, 8][seed as usize % 2],
             ends: 0,
         },
-        most: 65_536,
+        most: 262_144,
         steps: 60,
         starts: 3,
     });

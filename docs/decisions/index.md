@@ -915,3 +915,21 @@ Opening connections and accepting them are two permissions, and each one is a na
 - **No weak replacement.** Times and counters alone can be guessed. A network that looks safe and is not would be worse than none.
 
 *Added in M14.*
+
+## 112. A change to a file is stored when its answer comes, and requests are larger
+
+A copied file is safe as soon as `cp` ends. Linux writes it a few seconds later, and a program that needs more calls `fsync`. We keep the stricter promise of [the file server](../spec/files.md), and make it cheaper: a program can send 256 KiB in one request instead of 64 KiB.
+
+**Storing was the slowest thing that a user noticed.** Each request that changes something [flushes the disk twice](../design/disk-files.md#what-it-costs), and that takes as long for one byte as for 256 KiB. In a virtual computer on a laptop:
+
+| | Requests of 64 KiB | Requests of 256 KiB | Without waiting for the disk at all |
+|---|---|---|---|
+| `cp` of 10 MiB | 0.74 to 0.83 s | 0.17 s | 0.17 s |
+| `cp` of 10 files with 64 bytes | 0.17 s | 0.17 s | 0.07 s |
+
+- **Why not later, as on Linux:** RedoxFS uses the blocks that one change has freed again in the very next one. If the disk does not store them in order, a power cut can then damage files that nobody has touched. For large files, there is also nothing left to gain.
+- **What stays slow:** many tiny files, with about 16 ms for each. One change for several requests could solve that. It needs an answer to what happens if one of them fails, and an operation such as `fsync`.
+- **Why 256 KiB:** requests of 1 MiB were no faster.
+- **Why only 16 programs get the large buffer:** with 64 Pages for all 128 programs, the buffers would take 32 MiB. So they take at most 11 MiB instead of 8. More programs than that rarely use files at the same time, and the others work as before.
+
+*Added in M15.*

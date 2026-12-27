@@ -1014,7 +1014,7 @@ impl Model {
             Request::Buffer(_) => {
                 used = 2;
                 let program = self.programs.get_mut(&who).unwrap();
-                assert_eq!((*program.buffer.get_or_insert(one), two), (one, 16));
+                assert_eq!((*program.buffer.get_or_insert(one), two), (one, 64));
             }
             Request::Open { path, how } => {
                 used = 2;

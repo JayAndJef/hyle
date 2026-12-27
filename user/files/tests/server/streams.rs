@@ -94,7 +94,7 @@ fn reading_goes_on_where_it_has_stopped() {
     let (stream, size) = init.open("/a", FOR_READING).unwrap();
     assert_eq!(size, 100_000);
     let mut read = Vec::new();
-    for most in [1, 2, 4_095, 4_096, 4_097, 65_536, 65_536] {
+    for most in [1, 2, 4_095, 4_096, 4_097, 65_536, 262_144] {
         let part = init.read(stream, most).unwrap();
         assert!(!part.is_empty());
         read.extend(part);
@@ -153,14 +153,14 @@ fn errors_of_read_and_write_come_in_the_order_of_the_page() {
     let stranger = world.program(21, 1);
     for (label, wrong_way) in [(READ, writer), (WRITE, reader)] {
         // 1. The buffer.
-        for count in [0, 1, 65_537] {
+        for count in [0, 1, 262_145] {
             assert_eq!(
                 without_buffer.ask(label, &[1_000, count]),
                 Err(Error::NotAllowed)
             );
         }
         // 2. The number of bytes.
-        for count in [0, 65_537, 1 << 32, u64::MAX] {
+        for count in [0, 262_145, 1 << 32, u64::MAX] {
             assert_eq!(init.ask(label, &[1_000, count]), Err(wrong(2)));
             assert_eq!(init.ask(label, &[wrong_way, count]), Err(wrong(2)));
         }

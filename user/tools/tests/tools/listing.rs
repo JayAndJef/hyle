@@ -120,7 +120,7 @@ fn names_cannot_control_the_terminal() {
 #[test]
 fn a_folder_with_more_names_than_fit_into_one_answer_is_whole() {
     let world = World::new();
-    let names: Vec<_> = (0..700).map(|number| format!("{number:0200}")).collect();
+    let names: Vec<_> = (0..2_800).map(|number| format!("{number:0200}")).collect();
     for name in &names {
         world.write(name, b"");
     }

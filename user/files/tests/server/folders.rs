@@ -69,11 +69,11 @@ fn list_goes_on_behind_a_name() {
 #[test]
 fn a_long_folder_comes_in_pieces() {
     let root = StandIn::root();
-    let world = World::new(&root, 1_000);
+    let world = World::new(&root, 4_000);
     let init = world.init();
-    // Each entry takes 270 bytes, so the buffer has room for 242 of them.
-    let name = |number: u64| format!("{number:03}{}", "n".repeat(249));
-    for number in 0..600 {
+    // Each entry takes 270 bytes, so the buffer has room for 970 of them.
+    let name = |number: u64| format!("{number:04}{}", "n".repeat(248));
+    for number in 0..2_400 {
         init.make_folder(&format!("/home/{}", name(number)))
             .unwrap();
     }
@@ -82,7 +82,7 @@ fn a_long_folder_comes_in_pieces() {
     let mut pieces = 0;
     loop {
         let (items, more) = init.list_once("/home", &after).unwrap();
-        assert!(!items.is_empty() && items.len() <= 242);
+        assert!(!items.is_empty() && items.len() <= 970);
         let names = items
             .into_iter()
             .map(|item| String::from_utf8(item.name).unwrap());
@@ -100,7 +100,7 @@ fn a_long_folder_comes_in_pieces() {
         }
     }
     assert!(pieces >= 3);
-    assert_eq!(found, (0..600).map(name).collect::<Vec<_>>());
+    assert_eq!(found, (0..2_400).map(name).collect::<Vec<_>>());
 }
 
 #[test]

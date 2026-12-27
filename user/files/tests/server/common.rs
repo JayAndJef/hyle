@@ -22,7 +22,7 @@ pub const START: u64 = 1_000;
 pub const PAGE: u64 = 4_096;
 
 /// The size of the buffer in bytes.
-pub const BUFFER_SIZE: usize = 16 * 4_096;
+pub const BUFFER_SIZE: usize = 64 * 4_096;
 
 // The labels of the requests, as the pages list them.
 pub const OPEN: u64 = 0x6_0010;
@@ -198,7 +198,7 @@ impl Program<'_, '_> {
     /// Asks for the buffer and maps it.
     pub fn open_buffer(&mut self) {
         let [share, pages, ..] = self.ask(0x6_0001, &[]).unwrap();
-        assert_eq!(pages, 16);
+        assert!([16, 64].contains(&pages), "{pages}");
         self.map(share);
     }
 
@@ -393,11 +393,16 @@ impl Program<'_, '_> {
         Ok(self.get(count))
     }
 
+    /// Returns how many bytes fit into its buffer.
+    fn room(&self) -> usize {
+        self.buffer.as_ref().unwrap().size()
+    }
+
     /// Reads to the end.
     pub fn read_all(&self, stream: u64) -> Vec<u8> {
         let mut all = Vec::new();
         loop {
-            match self.read(stream, BUFFER_SIZE as u64).unwrap() {
+            match self.read(stream, self.room() as u64).unwrap() {
                 part if part.is_empty() => return all,
                 part => all.extend(part),
             }
@@ -418,7 +423,7 @@ impl Program<'_, '_> {
     pub fn write_all(&self, stream: u64, bytes: &[u8]) -> Result<(), (u64, Error)> {
         let mut done = 0;
         while done < bytes.len() {
-            let end = bytes.len().min(done + BUFFER_SIZE);
+            let end = bytes.len().min(done + self.room());
             match self.write(stream, &bytes[done..end]) {
                 Ok(count) => done += usize::try_from(count).unwrap(),
                 Err(error) => return Err((done as u64, error)),

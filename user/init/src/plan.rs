@@ -402,7 +402,8 @@ impl Driver {
 /// **Priorities:** a server has a higher one than its clients, and a driver has a higher one
 /// than other servers.
 ///
-/// **Memory:** a server that has a buffer for each client needs 16 Pages for each of them.
+/// **Memory:** a server that has a buffer for each client needs 16 Pages for each of them, and
+/// `files` needs 64 for each of the first 16.
 /// `pipes` needs 16 more for each pipe, and four shells with 7 commands each need 1,100 in all.
 /// A shell needs most of its share for the tools. A terminal keeps 1,000 old lines and two
 /// screens, with up to 16 bytes for each character. The smallest characters are 8 pixels wide,

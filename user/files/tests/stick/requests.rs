@@ -114,6 +114,12 @@ fn sizes_of_reads_and_writes() {
         .collect();
     init.fill("/usb/large", &data);
     assert_eq!(init.contents("/usb/large").unwrap(), data);
+    // "A place on the stick takes at most 64 KiB of each request."
+    let (stream, _) = init.open("/usb/large", 3).unwrap();
+    assert_eq!(init.write(stream, &data), Ok(65_536));
+    assert_eq!(init.write(stream, &data[65_536..]), Ok(65_536));
+    init.close(stream).unwrap();
+    assert_eq!(init.contents("/usb/large").unwrap(), data);
     let (stream, _) = init.open("/usb/large", 1).unwrap();
     let jobs = world.stick.get().jobs().len();
     for most in [0, BUFFER as u64 + 1, u64::MAX] {

@@ -18,7 +18,7 @@ use runtime::streams::Stream;
 
 use crate::address::{Address, Wrong};
 use crate::answer::{Answer, Fault};
-use crate::input::PIECE;
+use crate::input::LARGE_PIECE;
 use crate::network::{addresses, network, only_argument, report};
 use crate::output::{Output, Stop};
 use crate::path::has_no_name;
@@ -294,14 +294,14 @@ impl<'t, 'a, C: RootCalls> Target<'t, 'a, C> {
             let written = stream.write(bytes);
             written.map_err(|failure| self.report(&self.path, failure))
         };
-        let mut collected = Vec::with_capacity(PIECE);
+        let mut collected = Vec::with_capacity(LARGE_PIECE);
         while let Some(mut bytes) = answer.next().map_err(&failed)? {
             while !bytes.is_empty() {
-                let room = PIECE.saturating_sub(collected.len());
+                let room = LARGE_PIECE.saturating_sub(collected.len());
                 let (now, rest) = bytes.split_at(room.min(bytes.len()));
                 collected.extend_from_slice(now);
                 bytes = rest;
-                if collected.len() >= PIECE {
+                if collected.len() >= LARGE_PIECE {
                     send(&collected)?;
                     collected.clear();
                 }

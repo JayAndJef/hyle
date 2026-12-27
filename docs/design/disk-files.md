@@ -115,7 +115,7 @@ The reference of the module `redox` lists each mistake of the library with the f
 
 ## What it costs
 
-Each change writes about 8 blocks and a header, and flushes twice, also if it changes one byte. So a program writes a long file with large requests, of up to 64 KiB.
+Each change writes about 8 blocks and a header, and flushes twice, also if it changes one byte. So a program writes a long file with large requests, of up to 256 KiB. [Decision 112](../decisions/index.md#112-a-change-to-a-file-is-stored-when-its-answer-comes-and-requests-are-larger) says why the server does not store them later.
 
 **How much waiting several requests save:** in this table, the disk needs one unit of time for each request and for storing everything in a `flush`, and works on all requests at once. The server itself takes no time. A test measures it on a disk on paper, so a real disk gives other numbers.
 

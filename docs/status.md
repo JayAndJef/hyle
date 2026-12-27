@@ -1,6 +1,6 @@
 # Status
 
-**M0 to M14 are finished.** Hyle starts into a shell on its own screen. It has four terminals, a keyboard, files on a disk, an editor and [28 other tools](spec/tools.md). `cargo xtask run` opens it in a window. So far, it has only run in QEMU. [Start Hyle on a real computer](guide/real-computer.md) says how to try it elsewhere.
+**M0 to M15 are finished.** Hyle starts into a shell on its own screen. It has four terminals, a keyboard, files on a disk, an editor and [28 other tools](spec/tools.md). `cargo xtask run` opens it in a window. So far, it has only run in QEMU. [Start Hyle on a real computer](guide/real-computer.md) says how to try it elsewhere.
 
 **Try this:** `help`, `ls -l /bin`, `edit a`, `cat a | wc`, `ps | grep shell`. Alt+2 shows the second terminal. Start `spin` there, and stop it with Ctrl+C. Then `reboot`, and `cat a` again. `log` shows what the kernel and the servers have written, and `shutdown` switches the computer off.
 
@@ -37,6 +37,26 @@ A second image boots the kernel with a program that tests the kernel alone.
 | M12 | Ready for a real computer: [text of the kernel on the screen](spec/kernel-text.md), old lines of [the log](spec/log-server.md) with `log`, [switching off](spec/power.md) with `shutdown`, and [a folder for the EFI partition](guide/real-computer.md) |
 | M13 | Drivers: [NVMe disks](design/nvme.md) with [partitions](spec/partitions.md), [USB](design/usb.md) with keyboards, hubs and [sticks](design/stick.md), also with [`/home`](design/stick-disk.md) on one. Disks take several requests at once |
 | M14 | [The network](design/net.md): a driver for virtual cards, TCP/IP, names, [random numbers](spec/random.md), permissions for each program, and the tools `net`, `ping`, `host` and `fetch` |
+| M15 | A look at [what a user waits for](#how-long-you-wait), and [larger requests for files](decisions/index.md#112-a-change-to-a-file-is-stored-when-its-answer-comes-and-requests-are-larger) |
+
+## How long you wait
+
+These times go from the key Enter to the next prompt on the screen, as `cargo xtask measure --waiting` shows them. Each is the middle one of five, in a virtual computer on a laptop. They vary by about a third.
+
+| What | Before M15 | Now |
+|---|---|---|
+| From power on to the prompt | 0.7 s | 0.7 s |
+| From a key to its character | 7 ms | 8 ms |
+| An empty line | 9 ms | 7 ms |
+| `ls`, 10 times | 25 ms | 26 ms |
+| `cat` prints 1 MiB | 27 ms | 34 ms |
+| **`cp` of 10 MiB** | **756 ms** | **171 ms** |
+| `cat` of 10 MiB to `wc` | 39 ms | 37 ms |
+| `cp` of 10 files with 64 bytes | 165 ms | 162 ms |
+| **`fetch` of 4 MiB into a file** | **463 ms** | **331 ms** |
+| `fetch` of 25 bytes | 19 ms | 18 ms |
+
+**What still feels slow is many small files,** with about 16 ms for each, because [each change is stored at once](design/disk-files.md#what-it-costs). A real disk can take longer to store something, and nobody has measured that.
 
 **How long a call takes,** as `cargo xtask measure` shows it in a virtual computer with Zen 4:
 

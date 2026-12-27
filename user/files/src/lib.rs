@@ -152,10 +152,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use abi::SlotName;
+use protocol::common::Buffer;
 use protocol::files::{
-    self, BUFFER_PAGES, Create, DISK_FAILED, Entry, EntryKind, How, IS_A_FOLDER, MAX_CLIENTS,
-    MAX_FROM_TOP, MAX_NAME, MAX_PATH, NOT_A_FOLDER, NOT_EMPTY, OTHER_PLACE, PATH_TOO_LONG, Rights,
-    check_name, check_path,
+    self, BUFFER_PAGES, Create, DISK_FAILED, Entry, EntryKind, How, IS_A_FOLDER,
+    LARGE_BUFFER_PAGES, LARGE_BUFFERS, MAX_CLIENTS, MAX_FROM_TOP, MAX_NAME, MAX_PATH, NOT_A_FOLDER,
+    NOT_EMPTY, OTHER_PLACE, PATH_TOO_LONG, Rights, check_name, check_path,
 };
 use protocol::memory::Pages;
 use protocol::stick::{END, Outcome as Values};
@@ -176,11 +177,17 @@ use ram::Ram;
 use stick::{Done, Found, Job, Stick, StickId, StickService};
 use store::Store;
 
-/// The size of each buffer.
+/// The size of a buffer.
 const PAGES: Pages = Pages::new(BUFFER_PAGES).unwrap();
+
+/// The size of a large one.
+const LARGE: Pages = Pages::new(LARGE_BUFFER_PAGES).unwrap();
 
 /// The size of a Page in bytes.
 const PAGE: usize = 4096;
+
+/// How many bytes one job on the stick reads or writes at most.
+const MOST_ON_STICK: usize = 1 << 16;
 
 /// How many Replies the server needs: one for each request that waits for the stick, and one for
 /// the next message.
@@ -276,7 +283,7 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
                 let _ = store.make(top, name_at_top(HOME), EntryKind::Folder, time);
             }
         }
-        let size = usize::try_from(PAGES.get()).unwrap_or(0);
+        let size = usize::try_from(LARGE.get()).unwrap_or(0);
         Ok(Self {
             root,
             clients,
@@ -508,7 +515,7 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
                 version: files::VERSION,
             }),
             Request::Buffer => {
-                let buffer = self.clients.open_buffer(client, PAGES)?;
+                let buffer = self.open_buffer(client)?;
                 Ok(Answer::Buffer(buffer))
             }
             Request::Open { path, how } => {
@@ -939,6 +946,7 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
             return Err(Error::NotAllowed.into());
         }
         self.check_stick(file)?;
+        let most = most.min(MOST_ON_STICK);
         let position = stream.position();
         let read = self.do_on_stick(Job::Read {
             path: file.path.clone(),
@@ -963,6 +971,8 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
             return Err(Error::NotAllowed.into());
         }
         self.check_stick(file)?;
+        // The client sends the rest again.
+        let count = count.min(MOST_ON_STICK);
         let position = stream.position();
         // The bytes stay in the buffer of the client until the job begins.
         let written = self.do_on_stick(Job::Write {
@@ -987,6 +997,14 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
     fn check_use(&self, client: ProgramNumber, stream: u64) -> Result<(), Error> {
         let uses = self.users.uses(client, stream);
         uses.then_some(()).ok_or(Error::NotFound)
+    }
+
+    /// Returns the answer to a client that asks for its buffer. The first ones get a large one, so
+    /// that they can write much at once. It never changes afterwards.
+    fn open_buffer(&mut self, client: ProgramNumber) -> Result<Buffer, Error> {
+        let has_room = self.clients.count_buffers(LARGE) < LARGE_BUFFERS;
+        let pages = if has_room { LARGE } else { PAGES };
+        self.clients.open_buffer(client, pages)
     }
 
     /// Returns how many bytes a client wants to read or write, and checks everything that is the
@@ -1019,7 +1037,7 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
             }),
             // It is the same one for both protocols.
             Request::Buffer => {
-                let buffer = self.clients.open_buffer(client, PAGES)?;
+                let buffer = self.open_buffer(client)?;
                 Ok(Answer::Buffer(buffer))
             }
             Request::Read { stream, most } => {

@@ -212,6 +212,15 @@ impl<T: Default, const PLACES: usize, C: RootCalls> Clients<T, PLACES, C> {
         buffer.map(|(_, mapping)| mapping).ok_or(Error::NotAllowed)
     }
 
+    /// Returns how many clients have a buffer with at least so many Pages.
+    pub fn count_buffers(&self, pages: Pages) -> usize {
+        let buffers = self.places.iter().flatten();
+        let buffers = buffers.filter_map(|entry| entry.buffer.as_ref());
+        buffers
+            .filter(|(_, mapping)| mapping.pages() >= pages.get())
+            .count()
+    }
+
     /// Asks which clients have ended, frees their buffers, and passes on what the server has
     /// kept for each. Call it after each signal. If nobody has ended, nothing happens.
     ///
