@@ -40,7 +40,7 @@ After the last word, everything up to the end of the Page is 0.
 |---|---|
 | 120 to 143 | The name of the service of [the terminal of the session](unix.md#the-terminal), or 0 |
 | 144 to 151 | The number of the program itself |
-| 152 to 159 | The number of its creator |
+| 152 to 159 | The number of its creator. Neither of the two is 0 or above 2^48 − 1 |
 | 160 to 167 | The set of [signals](copies.md#operations) that the program ignores |
 | 168 to 175 | The set of signals that it blocks |
 | 176 to 191 | When its alarm is due: whole seconds since 1970 and billionths, each with 8 bytes. Both are 0 if it has none |
@@ -62,7 +62,7 @@ After the last word, everything up to the end of the Page is 0.
 | 0 to 3 | Its number |
 | 4 to 7 | What it is: 1 for a stream, 2 for a folder, 3 for `/dev/null`, 4 for `/dev/zero`, 5 for `/dev/random` |
 | 8 to 11 | The sum of 1 for reading, 2 for writing, 4 if every write goes to the end, and 8 for `O_NONBLOCK` |
-| 12 to 15 | The number of the lowest descriptor that is the same as this one, because one of them came from `dup`. Otherwise its own number |
+| 12 to 15 | The number of the lowest descriptor that is the same as this one, because one of them came from `dup`. That one stands before it in the page. Otherwise its own number |
 | 16 to 47 | The stream, as in bytes 24 to 55 of the page. 0 if it is none |
 | 48 to 51 | The length of the path, or 0 |
 | 52 to 55 | 0 |

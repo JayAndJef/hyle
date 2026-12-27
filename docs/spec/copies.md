@@ -182,7 +182,7 @@ Errors, in order:
 | Request | 0 to begin a copy, or the number from the first answer | 0 to begin, or the address from the last answer | 0 | 0 |
 | Answer | The number of the copy | The address from which to go on, or 0 if the copy is complete | 0 | 0 |
 
-Each request copies at most 256 Pages, in which the PageTables are counted, in the order of their addresses. The caller repeats it until word 2 is 0, and then uses [`begin`](process-server.md#begin). Until that, the copy is New. The first request makes the program, and need not copy anything yet. **A request that has copied something succeeds,** also if there is no room for the rest. The next one then fails.
+Each request copies at most 256 Pages in the order of their addresses. Those of the stack and new PageTables count too. The caller repeats it until word 2 is 0, and then uses [`begin`](process-server.md#begin). Until that, the copy is New. The first request makes the program, and need not copy anything yet. **A request that has copied something succeeds,** also if there is no room for the rest. The next one then fails.
 
 **The caller must not change its ranges between two of these requests.** Otherwise the copy has some of the changes and lacks others, which harms nobody else. What it writes into its memory in between is in the copy if its Page had not been copied yet. The library stores the registers first, and then uses only parts of the stack that the copy does not need.
 

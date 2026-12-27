@@ -26,15 +26,15 @@ An entry:
 | 16 to 19 | The length of its name |
 | 20 to 23 | 1 for a file, 2 for a [link](files.md#links), whose contents are its target |
 
-- **A name** has 1 to 255 characters from `!` to `~` in ASCII, so no space. [`files`](files.md#the-tree) takes at most 252 for each part. It can have parts with a `/` between two of them, such as `usr/share/awk/a`. No part is empty, `.` or `..`, or has a `:`.
-- **The names are in the order of their bytes,** and no two are the same. No name is that of a folder of another one: `usr/a` and `usr/a/b` cannot both be there. So a reader finds a name quickly. The order alone does not show the last mistake: in `usr/a`, `usr/a-b`, `usr/a/b`, another name lies between. So a reader looks for every folder of each name among all names.
-- **The target of a link** has 1 to 1,024 bytes.
+- **A name** has 1 to 255 characters from `!` to `~` in ASCII, so no space. [`files`](files.md#the-tree) takes at most 252 for each part. If one is longer, `init` leaves this file out, and says so in the log. It can have parts with a `/` between two of them, such as `usr/share/awk/a`. No part is empty, `.` or `..`, or has a `:`.
+- **The names are in the order of their bytes,** and no two are the same. No name is that of a folder of another one: `usr/a` and `usr/a/b` cannot both be there. So a reader can check all of this in one pass. It is not enough to compare each name with the one before: in `usr/a`, `usr/a-b`, `usr/a/b`, another one lies between.
+- **The target of a link** has 1 to 1,024 bytes of UTF-8, without the byte 0.
 - **Every file starts at a multiple of 4,096.** So a Page never holds parts of two files. The Pages of the archive have no capability, so whoever starts a program copies it into Pages of its own.
 - **The files lie in the order of their entries.** The first one starts at or after the end of the last name. Every other one starts at or after the end of the file before it, which is its start plus its length. This also goes for files of length 0.
 - **The size of the archive** is the start plus the length of the last file, or 24 if there are no files.
 - The bytes between the names and the first file, and between two files, are 0.
 
-A reader checks an archive completely before it gives out any file. It refuses the whole archive if one of these rules is broken: also for a wrong first number, more than 4,096 files, a kind other than 1 and 2, a sum of lengths that is not the number in bytes 16 to 23, a sum that does not fit into 64 bits, or bytes missing or left over at the end. The only exception is the last rule, about bytes that are 0: a reader does not check that. It never reads outside the bytes it was given, whatever they hold.
+A reader checks an archive completely before it gives out any file. It refuses the whole archive if one of these rules is broken: also for a wrong first number, more than 4,096 files, a kind other than 1 and 2, lengths of names whose sum is not the number in bytes 16 to 23, a file whose end does not fit into 64 bits, or bytes missing or left over at the end. The only exception is the last rule, about bytes that are 0: a reader does not check that. It never reads outside the bytes it was given, whatever they hold.
 
 ## Example
 
