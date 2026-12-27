@@ -2,7 +2,7 @@
 
 use protocol::keyboard::{Key, KeyCode};
 use protocol::screen::{self, Cell};
-use protocol::terminal::{self, Answer, Request, Size, Stop, TerminalNumber, VERSION, Way};
+use protocol::terminal::{self, Answer, Mode, Request, Size, Stop, TerminalNumber, VERSION, Way};
 use protocol::{Argument, Message, TypedRequest};
 
 use crate::{
@@ -26,7 +26,7 @@ fn terminal_requests_and_answers_are_those_of_the_page() {
         message(0x7_0000, [0; 4]),
         0,
         describe,
-        [7, 1, 0, 0],
+        [7, 2, 0, 0],
         2,
     );
     check(
@@ -103,13 +103,71 @@ fn terminal_requests_and_answers_are_those_of_the_page() {
 }
 
 #[test]
+fn terminal_requests_for_unix_programs_are_those_of_the_page() {
+    for sum in 0..16 {
+        let mode = Mode {
+            by_lines: sum & 1 != 0,
+            shows: sum & 2 != 0,
+            stops: sum & 4 != 0,
+            enter_is_10: sum & 8 != 0,
+        };
+        // Every number is allowed: the terminal only keeps it.
+        for number in [0, 7, u64::MAX] {
+            let set = Request::SetMode { mode, number };
+            let sent = message(0x7_0016, [sum, number, 0, 0]);
+            check(set, sent, 2, Answer::SetMode, [0; 4], 0);
+            let sent = message(0x7_0017, [0; 4]);
+            let answer = Answer::Mode { mode, number };
+            check(Request::Mode, sent, 0, answer, [sum, number, 0, 0], 2);
+        }
+    }
+    // "At the start, the mode is 15."
+    assert_eq!(Mode::default().number(), 15);
+    let groups = [
+        (None, 0),
+        (Some(program(1)), 1),
+        (Some(program((1 << 48) - 1)), (1 << 48) - 1),
+    ];
+    for (group, number) in groups {
+        let set = Request::SetFront { group };
+        let sent = message(0x7_0018, [number, 0, 0, 0]);
+        check(set, sent, 1, Answer::SetFront, [0; 4], 0);
+        let sent = message(0x7_0019, [0; 4]);
+        let answer = Answer::Front { group };
+        check(Request::Front, sent, 0, answer, [number, 0, 0, 0], 1);
+    }
+    let sent = message(0x7_001a, [0; 4]);
+    check(Request::Forget, sent, 0, Answer::Forget, [0; 4], 0);
+}
+
+#[test]
+fn wrong_requests_for_unix_programs_are_refused() {
+    for (label, words) in [
+        (0x7_0016, [16, 0, 0, 0]),
+        (0x7_0016, [1 << 32, 0, 0, 0]),
+        (0x7_0016, [u64::MAX, 5, 0, 0]),
+        (0x7_0018, [1 << 48, 0, 0, 0]),
+        (0x7_0018, [u64::MAX, 0, 0, 0]),
+    ] {
+        let decoded = Request::decode(&message(label, words));
+        assert_eq!(decoded, wrong(Argument::Word1), "{words:x?}");
+        // A word that is not used counts first.
+        let mut unused = message(label, words);
+        unused.words[3] = 1;
+        assert_eq!(Request::decode(&unused), wrong(Argument::Unused));
+    }
+    check_malformed(&Request::Mode, &[[16, 0, 0, 0], [u64::MAX, 0, 0, 0]]);
+    check_malformed(&Request::Front, &[[1 << 48, 0, 0, 0]]);
+}
+
+#[test]
 fn wrong_terminal_messages_are_refused() {
     for (label, word) in [(0x7_0010, 0), (0x7_0010, 1 << 48), (0x7_0012, 2)] {
         let decoded = Request::decode(&message(label, [word, 0, 0, 0]));
         assert_eq!(decoded, wrong(Argument::Word1));
     }
     check_needs_capability::<Request>(0x7_0011);
-    check_unknown::<Request>(&[0, 0x5_0010, 0x7_0002, 0x7_000f, 0x7_0016, 0x1_0007_0010]);
+    check_unknown::<Request>(&[0, 0x5_0010, 0x7_0002, 0x7_000f, 0x7_001b, 0x1_0007_0010]);
     check_malformed(&Request::NextKey, &[[0x11_0000, 0, 0, 0]]);
     check_malformed(&Request::NextStop, &[[3, 0, 0, 0]]);
     check_malformed(&Request::Size, &[[0, 1, 0, 0], [1, 0, 0, 0]]);
@@ -256,14 +314,16 @@ fn a_cell_has_the_bytes_of_the_page() {
 
 #[test]
 fn constants_are_those_of_the_pages() {
-    assert_eq!((terminal::NUMBER.get(), VERSION.get()), (7, 1));
+    assert_eq!((terminal::NUMBER.get(), VERSION.get()), (7, 2));
     assert_eq!((terminal::INPUT, terminal::OUTPUT), (1, 2));
     assert_eq!((terminal::MAX_LINE, terminal::MAX_KEYS), (1_024, 4_096));
-    assert_eq!((terminal::MAX_WAITING, terminal::MAX_CLIENTS), (8, 64));
+    assert_eq!((terminal::MAX_WAITING, terminal::MAX_CLIENTS), (8, 256));
     assert_eq!(
         (terminal::MAX_LINES_BACK, terminal::BUFFER_PAGES),
         (1_000, 16)
     );
+    let small = (terminal::SMALL_BUFFER_PAGES, terminal::LARGE_BUFFERS);
+    assert_eq!(small, (1, 32));
     let names = TerminalNumber::ALL.map(TerminalNumber::service);
     assert_eq!(
         names,

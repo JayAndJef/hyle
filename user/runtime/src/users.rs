@@ -74,7 +74,7 @@ impl<V> Users<V> {
     /// Makes sure that the program can use one more stream.
     ///
     /// # Errors
-    /// [`Error::LimitReached`] if it uses 32.
+    /// [`Error::LimitReached`] if it uses 64.
     pub fn check_room(&self, program: ProgramNumber) -> Result<(), Error> {
         let first = (program, *ALL_STREAMS.start());
         let last = (program, *ALL_STREAMS.end());
@@ -88,7 +88,7 @@ impl<V> Users<V> {
     /// Makes a program a user of a stream. If it is one, nothing changes.
     ///
     /// # Errors
-    /// [`Error::LimitReached`] if it uses 32 others.
+    /// [`Error::LimitReached`] if it uses 64 others.
     pub fn add(&mut self, program: ProgramNumber, stream: u64) -> Result<(), Error> {
         if !self.uses(program, stream) {
             self.check_room(program)?;
@@ -116,15 +116,18 @@ impl<V> Users<V> {
         }
     }
 
-    /// Carries out `admit`, for the program `by`.
+    /// Carries out `admit`, for the program `by`. `watch` says whether the server will hear of the
+    /// end of the program, as [`Clients::expect`] does. If not, it has ended, or `by` has not
+    /// created it. Then the admission could never count, and is forgotten at once.
     ///
     /// # Errors
-    /// Those of the request, in its order.
+    /// Those of the request, in its order, and those of `watch`.
     pub fn let_in(
         &mut self,
         by: ProgramNumber,
         program: ProgramNumber,
         stream: u64,
+        watch: impl FnOnce(ProgramNumber) -> Result<bool, Error>,
     ) -> Result<(), Error> {
         if by == program {
             return Err(Error::InvalidArgument(Argument::Word2));
@@ -137,37 +140,51 @@ impl<V> Users<V> {
             return Ok(());
         }
         self.check_admissions(by)?;
-        self.entry(program, by).streams.insert(stream);
-        self.count_one(stream);
+        if self.has_waiting(program) || watch(program)? {
+            self.entry(program, by).streams.insert(stream);
+            self.count_one(stream);
+        }
         Ok(())
     }
 
     /// Notes what else a program is admitted to. It replaces what `by` has said before, until
-    /// the program uses it.
+    /// the program uses it. `watch` is as for [`let_in`](Self::let_in).
     ///
     /// # Errors
-    /// [`Error::LimitReached`] if 64 admissions of `by` wait.
+    /// [`Error::LimitReached`] if 256 admissions of `by` wait, and those of `watch`.
     pub fn let_into(
         &mut self,
         by: ProgramNumber,
         program: ProgramNumber,
         view: V,
+        watch: impl FnOnce(ProgramNumber) -> Result<bool, Error>,
     ) -> Result<(), Error> {
         let old = self.waiting.get(&(program, by));
         if old.is_none_or(|waiting| waiting.view.is_none()) {
             self.check_admissions(by)?;
         }
-        self.entry(program, by).view = Some(view);
+        if self.has_waiting(program) || watch(program)? {
+            self.entry(program, by).view = Some(view);
+        }
         Ok(())
     }
 
-    /// Carries out `take_back`, for the program `by`.
-    pub fn take_back(&mut self, by: ProgramNumber, program: u64, ended: impl FnMut(u64)) {
-        let program = ProgramNumber::new(program);
-        let waiting = program.and_then(|program| self.waiting.remove(&(program, by)));
-        if let Some(waiting) = waiting {
-            self.release(waiting.streams, ended);
-        }
+    /// Carries out `take_back`, for the program `by`. Returns the program if nothing waits for it
+    /// any more. Pass that to [`Clients::stop_expecting`], or the server watches it for nothing.
+    pub fn take_back(
+        &mut self,
+        by: ProgramNumber,
+        program: u64,
+        ended: impl FnMut(u64),
+    ) -> Vec<ProgramNumber> {
+        let Some(program) = ProgramNumber::new(program) else {
+            return Vec::new();
+        };
+        let Some(waiting) = self.waiting.remove(&(program, by)) else {
+            return Vec::new();
+        };
+        self.release(waiting.streams, ended);
+        self.idle([program])
     }
 
     /// Returns whether admissions wait for a program. Then the server has to call
@@ -224,10 +241,14 @@ impl<V> Users<V> {
         view
     }
 
-    /// Forgets a program that has ended: its uses, and what it has admitted others to. What waits
-    /// for it stays until its creator takes that back or ends, whether or not the server has
-    /// known the program.
-    pub fn forget(&mut self, program: ProgramNumber, mut ended: impl FnMut(u64)) {
+    /// Forgets a program that has ended: its uses, what it has admitted others to, and what waits
+    /// for it. It need not have been a client. Returns the programs that it had admitted and for
+    /// which nothing waits any more, as [`take_back`](Self::take_back) does.
+    pub fn forget(
+        &mut self,
+        program: ProgramNumber,
+        mut ended: impl FnMut(u64),
+    ) -> Vec<ProgramNumber> {
         let first = (program, *ALL_STREAMS.start());
         let last = (program, *ALL_STREAMS.end());
         let used: Vec<_> = self.uses.range(first..=last).copied().collect();
@@ -235,13 +256,21 @@ impl<V> Users<V> {
             self.uses.remove(&one);
             self.release([one.1], &mut ended);
         }
-        let is_over = |(_, from): &(ProgramNumber, ProgramNumber)| *from == program;
+        let is_over = |(to, from): &(ProgramNumber, ProgramNumber)| [*to, *from].contains(&program);
         let over: Vec<_> = self.waiting.keys().copied().filter(is_over).collect();
-        for place in over {
-            if let Some(waiting) = self.waiting.remove(&place) {
+        for place in &over {
+            if let Some(waiting) = self.waiting.remove(place) {
                 self.release(waiting.streams, &mut ended);
             }
         }
+        let others = over.iter().map(|(to, _)| *to);
+        self.idle(others.filter(|to| *to != program))
+    }
+
+    /// Returns those of these programs for which nothing waits.
+    fn idle(&self, programs: impl IntoIterator<Item = ProgramNumber>) -> Vec<ProgramNumber> {
+        let programs = programs.into_iter();
+        programs.filter(|one| !self.has_waiting(*one)).collect()
     }
 
     /// Returns who has given admissions that wait for this program.

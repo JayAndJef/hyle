@@ -6,8 +6,9 @@ use alloc::vec::Vec;
 use core::num::NonZeroU64;
 
 use protocol::files::{
-    Answer, Entries, Entry, EntryKind, How, MAX_FROM_TOP, MAX_PATH, NUMBER, Position, Request,
-    Rights, TOO_FAR,
+    Answer, Details, Entries, Entry, EntryKind, How, LongEntries, LongEntry, MAX_FROM_TOP,
+    MAX_LINKS, MAX_PATH, Moment, NOT_A_LINK, NUMBER, Origin, Place, Position, Request, Rights,
+    TOO_FAR, TOO_MANY_LINKS, Thing, What,
 };
 use protocol::{Argument, Error, Failure, ProgramNumber};
 
@@ -71,6 +72,27 @@ pub struct Listed {
     pub time: u64,
 }
 
+/// A file, folder or link in the list of [`Files::entries`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member {
+    /// Its name.
+    pub name: String,
+    /// What it is.
+    pub thing: Thing,
+    /// The size of a file, the length of the target of a link, or 0.
+    pub size: u64,
+    /// The time of the last change.
+    pub time: Moment,
+    /// Its number, which is not 0.
+    pub number: u64,
+}
+
+/// Names the file of a stream in a request.
+fn what_of<C>(stream: Stream<'_, C>) -> Result<What, Failure> {
+    let number = NonZeroU64::new(stream.number());
+    Ok(What::Stream(number.ok_or(Error::NotFound)?))
+}
+
 impl<'a, C: RootCalls> Files<'a, C> {
     /// Uses the server behind this link.
     #[must_use]
@@ -89,8 +111,22 @@ impl<'a, C: RootCalls> Files<'a, C> {
     /// # Errors
     /// Those of `open`.
     pub fn open(&self, path: &str, how: How) -> Result<Opened<'a, C>, Failure> {
+        self.open_or_refuse(path, how, true)
+    }
+
+    /// Does the same, but if the path ends with a link, `follow` says whether to open its target
+    /// or to fail.
+    ///
+    /// # Errors
+    /// Those of `open`.
+    pub fn open_or_refuse(
+        &self,
+        path: &str,
+        how: How,
+        follow: bool,
+    ) -> Result<Opened<'a, C>, Failure> {
         let path = self.put(path)?;
-        match self.link.ask(&Request::Open { path, how })? {
+        match self.link.ask(&Request::Open { path, how, follow })? {
             Answer::Open { stream, size } => Ok(Opened {
                 stream: Stream::new(self.link, stream),
                 size,
@@ -275,26 +311,306 @@ impl<'a, C: RootCalls> Files<'a, C> {
         }
     }
 
+    /// Changes the position in a stream relative to something, for all its users. Returns the new
+    /// position, and the size of the file.
+    ///
+    /// # Errors
+    /// Those of `seek`.
+    pub fn seek(
+        &self,
+        stream: Stream<'_, C>,
+        by: i64,
+        from: Origin,
+    ) -> Result<(u64, u64), Failure> {
+        let stream = stream.number();
+        match self.link.ask(&Request::Seek { stream, by, from })? {
+            Answer::Seek { position, size } => Ok((position, size)),
+            _ => Err(Failure::Malformed),
+        }
+    }
+
+    /// Reads at a place, and leaves the position as it is. Otherwise as [`Stream::read`].
+    ///
+    /// # Errors
+    /// Those of `read_at`.
+    pub fn read_at(
+        &self,
+        stream: Stream<'_, C>,
+        place: u64,
+        bytes: &mut [u8],
+    ) -> Result<usize, Failure> {
+        stream.read_with(bytes, |most| {
+            let stream = stream.number();
+            match self.link.ask(&Request::ReadAt {
+                stream,
+                most,
+                place,
+            })? {
+                Answer::ReadAt { count } => Ok(count),
+                _ => Err(Failure::Malformed),
+            }
+        })
+    }
+
+    /// Writes as much of `bytes` at a place as one request can take, and leaves the position as
+    /// it is. Returns how much that is. 0 means that `bytes` is empty.
+    ///
+    /// # Errors
+    /// Those of `write_at`.
+    pub fn write_at(
+        &self,
+        stream: Stream<'_, C>,
+        place: u64,
+        bytes: &[u8],
+    ) -> Result<usize, Failure> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        stream.write_with(bytes, |count| {
+            let stream = stream.number();
+            match self.link.ask(&Request::WriteAt {
+                stream,
+                count,
+                place,
+            })? {
+                Answer::WriteAt { count } => Ok(count),
+                _ => Err(Failure::Malformed),
+            }
+        })
+    }
+
+    /// Makes a file shorter or longer. One request adds at most 1 MiB.
+    ///
+    /// # Errors
+    /// Those of `set_size`, and [`TOO_FAR`] for a size that no file can have.
+    pub fn set_size(&self, stream: Stream<'_, C>, size: u64) -> Result<(), Failure> {
+        let size = Position::new(size).ok_or(TOO_FAR)?;
+        let stream = stream.number();
+        self.link.ask(&Request::SetSize { stream, size }).map(drop)
+    }
+
+    /// Returns all about what a path leads to. If it ends with a link, `follow` says whether its
+    /// target is meant.
+    ///
+    /// # Errors
+    /// Those of `look_at`.
+    pub fn look_at(&self, path: &str, follow: bool) -> Result<Details, Failure> {
+        let what = self.put_what(path, follow)?;
+        self.details(what)
+    }
+
+    /// Does the same for the file of a stream.
+    ///
+    /// # Errors
+    /// Those of `look_at`.
+    pub fn look_at_stream(&self, stream: Stream<'_, C>) -> Result<Details, Failure> {
+        self.buffer()?;
+        self.details(what_of(stream)?)
+    }
+
+    /// Fetches what [`look_at`](Self::look_at) returns.
+    fn details(&self, what: What) -> Result<Details, Failure> {
+        let Answer::LookAt = self.link.ask(&Request::LookAt { what })? else {
+            return Err(Failure::Malformed);
+        };
+        let mut bytes = [0; Details::SIZE];
+        let read = self.buffer()?.read(0, &mut bytes);
+        read.map_err(|_| Failure::Malformed)?;
+        Details::from_bytes(&bytes).ok_or(Failure::Malformed)
+    }
+
+    /// Changes the time of the last change of what a path leads to. If it ends with a link,
+    /// `follow` says whether its target is meant.
+    ///
+    /// # Errors
+    /// Those of `set_time`.
+    pub fn set_time(&self, path: &str, follow: bool, time: Moment) -> Result<(), Failure> {
+        let what = self.put_what(path, follow)?;
+        self.link.ask(&Request::SetTime { what, time }).map(drop)
+    }
+
+    /// Does the same for the file of a stream.
+    ///
+    /// # Errors
+    /// Those of `set_time`.
+    pub fn set_time_of_stream(&self, stream: Stream<'_, C>, time: Moment) -> Result<(), Failure> {
+        let what = what_of(stream)?;
+        self.link.ask(&Request::SetTime { what, time }).map(drop)
+    }
+
+    /// Makes a link to `target`.
+    ///
+    /// # Errors
+    /// Those of `make_link`.
+    pub fn make_link(&self, target: &str, path: &str) -> Result<(), Failure> {
+        let (target, path) = self.put_both(target, path)?;
+        self.link.ask(&Request::MakeLink { target, path }).map(drop)
+    }
+
+    /// Returns where a link leads. A disk that was filled on another system can hold bytes that
+    /// are no text.
+    ///
+    /// # Errors
+    /// Those of `read_link`.
+    pub fn read_link(&self, path: &str) -> Result<Vec<u8>, Failure> {
+        let path = self.put(path)?;
+        match self.link.ask(&Request::ReadLink { path })? {
+            Answer::ReadLink { target } => self.take(target),
+            _ => Err(Failure::Malformed),
+        }
+    }
+
+    /// Returns the path of the file behind all links with which this path ends. It need not exist. So
+    /// a program can replace the file, and not the link.
+    ///
+    /// The path of a link and its target can be too long together for a request. Then this looks for a
+    /// shorter path, which begins at the top. `room` says how many bytes the caller wants to add.
+    /// Only if there is no shorter one is the path longer than [`MAX_PATH`] without them.
+    ///
+    /// # Errors
+    /// - Those of `read_link`, apart from `NotALink` and `NotFound`.
+    /// - [`TOO_MANY_LINKS`] after 40 of them.
+    pub fn behind_links(&self, path: &str, room: usize) -> Result<String, Failure> {
+        let mut path = String::from(path);
+        for _ in 0..=MAX_LINKS {
+            let target = match self.read_link(&path) {
+                Ok(target) => target,
+                Err(Failure::Error(error)) if [Error::NotFound, NOT_A_LINK].contains(&error) => {
+                    return Ok(path);
+                }
+                Err(failure) => return Err(failure),
+            };
+            // The server could not follow another one either.
+            let target = str::from_utf8(&target).map_err(|_| Error::NotFound)?;
+            if target.starts_with('/') {
+                path.clear();
+            } else {
+                path.truncate(path.rfind('/').map_or(0, |end| end.saturating_add(1)));
+            }
+            let folder = path.len();
+            path.push_str(target);
+            if path.len().saturating_add(room) > MAX_PATH {
+                path = self.shorter(&path, folder)?;
+            }
+        }
+        Err(TOO_MANY_LINKS.into())
+    }
+
+    /// Returns another path to the same thing, from the top on and without links to folders. The path
+    /// can be split at `middle` into two that fit into a request.
+    fn shorter(&self, path: &str, middle: usize) -> Result<String, Failure> {
+        let end = path.rfind('/').map_or(0, |end| end.saturating_add(1));
+        let (folder, name) = path.split_at_checked(end).ok_or(Failure::Malformed)?;
+        let (first, second) = folder.split_at_checked(middle).unwrap_or((folder, ""));
+        let start = self.folder()?;
+        let steps = [first, second].into_iter().filter(|step| !step.is_empty());
+        let moved = steps.into_iter().try_for_each(|step| self.set_folder(step));
+        let found = moved.and_then(|()| self.folder());
+        // The caller must notice nothing, also after an error.
+        self.set_folder(&start)?;
+        let mut shorter = found?;
+        if !shorter.ends_with('/') {
+            shorter.push('/');
+        }
+        shorter.push_str(name);
+        Ok(shorter)
+    }
+
+    /// Returns everything that is in a folder, with links and numbers, in the order of the bytes
+    /// of the names.
+    ///
+    /// # Errors
+    /// Those of `entries`.
+    pub fn entries(&self, path: &str) -> Result<Vec<Member>, Failure> {
+        let mut all: Vec<Member> = Vec::new();
+        loop {
+            let after = all.last().map_or("", |last| last.name.as_str());
+            let (path, after) = self.put_both(path, after)?;
+            let answer = self.link.ask(&Request::Entries { path, after })?;
+            let Answer::Entries { bytes, more } = answer else {
+                return Err(Failure::Malformed);
+            };
+            let bytes = self.take(bytes)?;
+            let before = all.len();
+            for entry in LongEntries::new(&bytes) {
+                let LongEntry {
+                    name,
+                    thing,
+                    size,
+                    time,
+                    number,
+                } = entry.ok_or(Failure::Malformed)?;
+                let is_right = all.last().is_none_or(|last| last.name.as_str() < name);
+                if !is_right {
+                    return Err(Failure::Malformed);
+                }
+                all.push(Member {
+                    name: name.into(),
+                    thing,
+                    size,
+                    time,
+                    number,
+                });
+            }
+            if !more {
+                return Ok(all);
+            }
+            // Otherwise this would never end.
+            if all.len() == before {
+                return Err(Failure::Malformed);
+            }
+        }
+    }
+
+    /// Returns how many Pages the place of a path has for files, how many of them are free, and
+    /// which place it is.
+    ///
+    /// # Errors
+    /// Those of `space_at`.
+    pub fn space_at(&self, path: &str) -> Result<(u64, u64, Place), Failure> {
+        let path = self.put(path)?;
+        match self.link.ask(&Request::SpaceAt { path })? {
+            Answer::SpaceAt { pages, free, place } => Ok((pages, free, place)),
+            _ => Err(Failure::Malformed),
+        }
+    }
+
+    /// Puts a path into the buffer, for a request that can also be about a stream.
+    fn put_what(&self, path: &str, follow: bool) -> Result<What, Failure> {
+        // An empty path would mean a stream.
+        let length = NonZeroU64::new(self.put(path)?);
+        let length = length.ok_or(Error::InvalidArgument(Argument::Word1))?;
+        Ok(What::Path { length, follow })
+    }
+
     /// Reads a whole file.
     ///
     /// # Errors
     /// Those of `open` and `read`.
     pub fn read_all(&self, path: &str) -> Result<Vec<u8>, Failure> {
-        let Opened { stream, size } = self.open(path, How::Read)?;
+        let opened = self.open(path, How::Read)?;
+        let result = self.read_rest(&opened);
+        opened.stream.close()?;
+        result
+    }
+
+    /// Reads an open file from its position to its end, and leaves it open.
+    ///
+    /// # Errors
+    /// Those of `read`.
+    pub fn read_rest(&self, opened: &Opened<'_, C>) -> Result<Vec<u8>, Failure> {
+        let Opened { stream, size } = *opened;
         // The server is trusted with a number, but not with all memory of this program.
         let guess = usize::try_from(size).unwrap_or(0).min(1 << 24);
         let mut contents = Vec::with_capacity(guess);
         // A small file needs no more memory than it is long: a shell with little left loads tools.
         let mut part = vec![0; self.buffer()?.size().min(guess.max(1 << 12))];
-        let result = loop {
-            match stream.read(&mut part) {
-                Ok(0) => break Ok(contents),
-                Ok(count) => contents.extend(part.iter().take(count)),
-                Err(failure) => break Err(failure),
+        loop {
+            match stream.read(&mut part)? {
+                0 => return Ok(contents),
+                count => contents.extend(part.iter().take(count)),
             }
-        };
-        stream.close()?;
-        result
+        }
     }
 
     /// Returns the buffer.

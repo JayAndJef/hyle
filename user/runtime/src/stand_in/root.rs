@@ -1184,7 +1184,12 @@ impl RootStandIn {
             }
             programs::Request::Watch { program } => {
                 let number = ProgramNumber::new(program).ok_or(Error::NotFound)?;
-                self.running(number)?;
+                // A new one counts too, so that a server hears of the end of a program that
+                // somebody has admitted. If nobody has seen it, it runs.
+                let is_new = self.programs.get(&number);
+                if !is_new.is_some_and(|new| !new.has_begun && new.ending.is_none()) {
+                    self.running(number)?;
+                }
                 let client = self.running(client)?;
                 let watched = count(client.watched.iter().chain(&client.gone));
                 if watched >= MAX_WATCHED && !client.watched.contains(&number) {

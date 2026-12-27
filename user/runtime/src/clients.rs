@@ -1,5 +1,7 @@
 //! What a server keeps for each of its clients, and how it hears that one has ended.
 
+use alloc::vec::Vec;
+
 use abi::SlotName;
 use protocol::common::Buffer;
 use protocol::memory::{Access, Pages, SharedAccess};
@@ -75,7 +77,7 @@ pub struct Clients<T, const PLACES: usize, C = SystemCalls> {
     /// Gives memory, and says who has ended.
     root: Root<C>,
     /// The clients. No two entries have the same number.
-    places: [Option<Client<T>>; PLACES],
+    places: Vec<Option<Client<T>>>,
 }
 
 /// A client for which the server keeps something.
@@ -102,7 +104,9 @@ impl<T: Default, const PLACES: usize, C: RootCalls> Clients<T, PLACES, C> {
         root.listen(notification)?;
         Ok(Self {
             root,
-            places: [const { None }; PLACES],
+            // All at once, so that no client can fail later because of this. On the stack, the table
+            // of a server with 256 places would need a good part of it.
+            places: (0..PLACES).map(|_| None).collect(),
         })
     }
 
@@ -247,6 +251,37 @@ impl<T: Default, const PLACES: usize, C: RootCalls> Clients<T, PLACES, C> {
             let _ = self.root.unmap(mapping);
         }
         Some(entry.kept)
+    }
+
+    /// Watches a program that is to become a client later, such as one that somebody has admitted.
+    /// Its end then comes with [`next_gone`](Self::next_gone). Returns `false` if it does not run,
+    /// or if none of the clients has created it.
+    ///
+    /// # Errors
+    /// [`Error::LimitReached`] if the server watches too many.
+    pub fn expect(&self, program: ProgramNumber) -> Result<bool, Error> {
+        match self.root.watch(program) {
+            Ok(()) => Ok(true),
+            Err(Failure::Error(Error::LimitReached)) => Err(Error::LimitReached),
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// Ends what [`expect`](Self::expect) has begun, because the program is not to become a client
+    /// any more. If it is one, nothing changes.
+    ///
+    /// A server that watches a program for a reason of its own must not pass it here.
+    pub fn stop_expecting(&mut self, program: ProgramNumber) {
+        if self.entry(program).is_none() {
+            // It can have ended a moment ago. Then `next_gone` names it, and nobody knows it.
+            let _ = self.root.unwatch(program);
+        }
+    }
+
+    /// Returns the next program that has ended, also one that is no client. A server that calls
+    /// this has to call [`forget_one`](Self::forget_one) too.
+    pub fn next_gone(&self) -> Option<ProgramNumber> {
+        self.root.next_gone().ok().flatten()
     }
 
     /// Returns the entry of a client.

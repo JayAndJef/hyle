@@ -84,6 +84,20 @@ impl<C: RootCalls> Links<C> {
         Err(Error::LimitReached.into())
     }
 
+    /// Fills all buffers with zeros. The servers keep them, and
+    /// [another program](crate::root::Root::become_program) could read them otherwise.
+    pub fn clear_buffers(&self) {
+        for link in self.links.iter().filter_map(OnceCell::get) {
+            for buffer in link.buffer.get().into_iter().chain(&*link.spare.borrow()) {
+                let mut place = 0;
+                // The end of the buffer ends this.
+                while buffer.write(place, &[0; 256]).is_ok() {
+                    place = place.saturating_add(256);
+                }
+            }
+        }
+    }
+
     /// Gives up the connection to a service, with its buffer. The next request connects again.
     ///
     /// Only a program that outlives its servers needs this, such as `init`: a link with a buffer

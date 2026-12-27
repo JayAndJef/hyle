@@ -468,13 +468,19 @@ fn how_by_the_page(how: u64) -> Option<How> {
     let has = |bit: u64| how & bit != 0;
     let is_wrong = how >= 64
         || (!has(1) && !has(2))
-        || (how & 0b11_1100 != 0 && !has(2))
+        || (how & 0b01_0100 != 0 && !has(2))
         || (has(32) && !has(8));
     if is_wrong {
         return None;
     }
     if !has(2) {
-        return Some(How::Read);
+        return Some(if has(8) {
+            How::MakeAndRead {
+                must_be_new: has(32),
+            }
+        } else {
+            How::Read
+        });
     }
     let create = match (has(8), has(32)) {
         (false, _) => Create::Never,

@@ -4,7 +4,7 @@ use kcore::boot::BootError;
 use kcore::elf::{Program, Segment};
 use protocol::memory::{Access, Address, Limit, MAP_END, MAP_START, PAGE_SIZE, PROGRAM_PAGES};
 use protocol::programs::{Permission, Priority, StartAddress};
-use protocol::start_page::{self, Streams};
+use protocol::start_page::{self, Descriptor, Streams, UnixStart, write_unix};
 use protocol::{Error, Failure, Name, ProgramNumber};
 
 use super::memory::in_64_bits;
@@ -19,6 +19,16 @@ pub const MAX_ENTRIES: u16 = 64;
 
 /// Where the header of a file holds the number of entries, in 2 bytes.
 const ENTRIES_AT: usize = 56;
+
+/// Byte 7 of the header of a Unix program. In all others, it is 0.
+const UNIX_MARK: u8 = 72;
+
+/// Returns whether this is the file of a Unix program, as `docs/spec/unix.md` describes them. Everybody can
+/// write the mark into a file, so it only says how the program wants to be started.
+#[must_use]
+pub fn is_unix(file: &[u8]) -> bool {
+    file.get(7) == Some(&UNIX_MARK)
+}
 
 /// The size of a Page in bytes.
 const PAGE: usize = 4096;
@@ -78,11 +88,11 @@ struct Checked<'a> {
 }
 
 impl<'a> Checked<'a> {
-    /// Checks a file, and that it fits into `limit`.
+    /// Checks a file, and that it fits into `limit` if there is one.
     ///
     /// # Errors
     /// Says what is wrong with it.
-    fn new(file: &'a [u8], limit: Limit) -> Result<Self, StartError> {
+    fn new(file: &'a [u8], limit: Option<Limit>) -> Result<Self, StartError> {
         let entries = file.get(ENTRIES_AT..).and_then(|rest| rest.first_chunk());
         // A file without this number is too short, which the next check reports.
         if entries.is_some_and(|entries| u16::from_le_bytes(*entries) > MAX_ENTRIES) {
@@ -101,7 +111,7 @@ impl<'a> Checked<'a> {
             needed = needed.saturating_add(segment.size.div_ceil(PAGE_SIZE));
         }
         // The root program would say so too, but only after it has copied that much.
-        if needed > limit.get() {
+        if limit.is_some_and(|limit| needed > limit.get()) {
             return Err(StartError::Failed(Error::LimitReached.into()));
         }
         let start = StartAddress::new(program.entry()).ok_or(StartError::OutsideMemory)?;
@@ -192,9 +202,42 @@ impl<C: RootCalls> Root<C> {
             program: file,
             start,
             end,
-        } = Checked::new(file, settings.limit)?;
+        } = Checked::new(file, Some(settings.limit))?;
         let program = self.create(settings.limit, settings.priority, settings.avx512)?;
         self.finish(program, file, settings.services)
+            .inspect_err(|_| self.give_up(program))?;
+        Ok(Loaded {
+            program,
+            start,
+            end,
+        })
+    }
+
+    /// Makes a program from an ELF file in the [pot](Self::create_here) of this one, for `exec` and
+    /// `posix_spawn`. It may use no service yet.
+    ///
+    /// # Errors
+    /// As for [`start`](Self::start), but with the errors of [`create_here`](Self::create_here).
+    ///
+    /// # Examples
+    /// ```no_run
+    /// # use protocol::programs::Priority;
+    /// # use runtime::root::{Root, StartError};
+    /// # fn example(file: &[u8]) -> Result<(), StartError> {
+    /// let root = Root::new();
+    /// let loaded = root.load_here(file, Priority::new(5).unwrap())?;
+    /// root.begin(loaded.program, loaded.start, 0)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn load_here(&self, file: &[u8], priority: Priority) -> Result<Loaded, StartError> {
+        let Checked {
+            program: file,
+            start,
+            end,
+        } = Checked::new(file, None)?;
+        let program = self.create_here(priority, false)?;
+        self.finish(program, file, &[])
             .inspect_err(|_| self.give_up(program))?;
         Ok(Loaded {
             program,
@@ -232,19 +275,42 @@ impl<C: RootCalls> Root<C> {
         streams: &Streams,
         words: impl IntoIterator<Item = &'a str> + Clone,
     ) -> Result<u64, Failure> {
-        let mut filler = Filler {
+        let mut filler = self.filler(loaded);
+        let size = start_page::write(streams, words, |bytes| filler.add(bytes));
+        filler.finish(size)?;
+        Ok(loaded.end.get())
+    }
+
+    /// Does the same for a Unix program, whose start page also has an environment and descriptors.
+    ///
+    /// # Errors
+    /// Those of [`give_words`](Self::give_words).
+    pub fn give_unix_start<'a>(
+        &self,
+        loaded: &Loaded,
+        start: &UnixStart,
+        words: impl IntoIterator<Item = &'a [u8]> + Clone,
+        environment: impl IntoIterator<Item = &'a [u8]> + Clone,
+        descriptors: impl IntoIterator<Item = Descriptor<'a>> + Clone,
+    ) -> Result<u64, Failure> {
+        let mut filler = self.filler(loaded);
+        let size = write_unix(start, words, environment, descriptors, |bytes| {
+            filler.add(bytes);
+        });
+        filler.finish(size)?;
+        Ok(loaded.end.get())
+    }
+
+    /// Returns what copies bytes behind the contents of a new program.
+    const fn filler(&self, loaded: &Loaded) -> Filler<'_, C> {
+        Filler {
             root: self,
             program: loaded.program,
             address: loaded.end.get(),
             page: Page([0; PAGE]),
             length: 0,
             result: Ok(()),
-        };
-        let size = start_page::write(streams, words, |bytes| filler.add(bytes));
-        size.ok_or(Error::LimitReached)?;
-        filler.flush();
-        filler.result?;
-        Ok(loaded.end.get())
+        }
     }
 
     /// Gives a new program its memory and its permissions.
@@ -341,6 +407,13 @@ impl<C: RootCalls> Filler<'_, C> {
                 self.flush();
             }
         }
+    }
+
+    /// Copies the last Page. `size` is how many bytes there were, or `None` if they were too many.
+    fn finish(mut self, size: Option<usize>) -> Result<(), Failure> {
+        size.ok_or(Error::LimitReached)?;
+        self.flush();
+        self.result
     }
 
     /// Copies the Page, if it has anything.

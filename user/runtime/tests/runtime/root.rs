@@ -719,6 +719,30 @@ fn nobody_connects_to_a_service_of_its_own() {
     assert!(server.connect(name("other"), &mut slots).is_ok());
 }
 
+/// "A program of a client counts here from its `create` on, also when it is New."
+#[test]
+fn a_new_program_can_be_watched() {
+    let stand_in = StandIn::root();
+    let [server, creator] = [7, 12].map(|n| Root::with_calls(stand_in.client(n)));
+    server.listen(stand_in.notification()).unwrap();
+    let limit = memory::Limit::new(100).unwrap();
+    let new = || {
+        let priority = Priority::new(5).unwrap();
+        creator.create(limit, priority, false).unwrap()
+    };
+    let (first, second) = (new(), new());
+    for program in [first, second] {
+        assert_eq!(server.watch(program), Ok(()));
+    }
+    creator.stop(second).unwrap();
+    assert_eq!(server.next_gone(), Ok(Some(second)));
+    assert_eq!(server.watch(second), Err(failure(Error::NotFound)));
+    // It also ends with its creator.
+    stand_in.end(12);
+    assert_eq!(server.next_gone(), Ok(Some(first)));
+    assert_eq!(server.next_gone(), Ok(None));
+}
+
 #[test]
 fn a_program_watches_256_others_at_most() {
     let stand_in = StandIn::root();

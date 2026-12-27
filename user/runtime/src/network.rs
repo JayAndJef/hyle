@@ -1,16 +1,17 @@
 //! Connections to other computers, as a client of the server [`net`](protocol::network).
 //!
-//! A connection is a [`Stream`], so it is read and written like a file. This module adds
-//! [`Stream::finish`] and [`Stream::ends`], which only connections have.
+//! A connection is a [`Stream`], so it is read and written like a file, also without waiting. This
+//! module adds [`Stream::finish`] and [`Stream::ends`], which only connections have.
 
 use core::net::Ipv4Addr;
 use core::num::NonZeroU16;
 
+use abi::SlotName;
 use protocol::network::{
     Answer, End, Host, LISTEN_SERVICE, MAX_ADDRESSES, NUMBER, Request, SERVICE, State, from_buffer,
 };
 use protocol::network_cards::CardNumber;
-use protocol::{Argument, Error, Failure, Name, ProgramNumber};
+use protocol::{Argument, Error, Failure, Name, ProgramNumber, streams};
 
 use crate::calls::SystemCalls;
 use crate::links::{Link, Links};
@@ -27,7 +28,8 @@ const _: () = assert!(MAX_ADDRESSES == 4, "it is the limit of the protocol");
 /// **If the server `net` crashes, this goes on with the next one.** `init` starts that one
 /// after a moment, and until then there is [`Error::NotFound`]. All connections and listeners of
 /// the last server are gone: every request for them fails with [`Error::Gone`], and never
-/// reaches the next server. So a program that listens calls [`listen`](Self::listen) again then.
+/// reaches the next server. So a program that listens calls [`listen`](Self::listen) again then, and
+/// also [`listen_to_streams`](Self::listen_to_streams).
 ///
 /// # Errors
 /// Every function can fail with these errors, and with those that `docs/spec/network.md` lists
@@ -168,6 +170,20 @@ impl<'a, C: RootCalls> Network<'a, C> {
             }),
             _ => Err(Failure::Malformed),
         }
+    }
+
+    /// Says where this program hears that a connection is ready, after [`Stream::read_now`],
+    /// [`Stream::write_now`] or [`Stream::ready`] has said "not yet". It counts for all connections of
+    /// this program. The server signals once at the start.
+    ///
+    /// It has nothing to do with [`listen`](Self::listen).
+    ///
+    /// # Errors
+    /// Those of `listen` in `docs/spec/streams.md`.
+    pub fn listen_to_streams(&self, notification: SlotName) -> Result<(), Failure> {
+        let request = streams::Request::Listen { notification };
+        self.with_server(|server| self.link.ask_at(Some(server), &request))
+            .map(drop)
     }
 
     /// Finds the addresses for a name, and puts them into `places`. Returns those that it has

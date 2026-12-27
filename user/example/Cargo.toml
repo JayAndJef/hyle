@@ -24,7 +24,7 @@ test = false
 
 [dependencies]
 protocol = { path = "../../crates/protocol" }
-runtime = { path = "../runtime" }
+runtime = { path = "../runtime", features = ["heap"] }
 
 [dev-dependencies]
 runtime = { path = "../runtime", features = ["stand-in"] }

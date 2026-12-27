@@ -2,7 +2,7 @@
 
 use abi::SlotName;
 use protocol::keyboard::Key;
-use protocol::terminal::{Answer, Request, Size, Stop, Way};
+use protocol::terminal::{Answer, Mode, Request, Size, Stop, Way};
 use protocol::{Failure, ProgramNumber};
 
 use crate::calls::SystemCalls;
@@ -91,5 +91,51 @@ impl<'a, C: RootCalls> Terminal<'a, C> {
             Answer::Size(size) => Ok(size),
             _ => Err(Failure::Malformed),
         }
+    }
+
+    /// Chooses lines or bytes, and more. The terminal only keeps `number`.
+    ///
+    /// # Errors
+    /// `NotAllowed` if this program uses no stream of the terminal.
+    pub fn set_mode(&self, mode: Mode, number: u64) -> Result<(), Failure> {
+        self.link.ask(&Request::SetMode { mode, number }).map(drop)
+    }
+
+    /// Returns the mode, and the number that came with it.
+    ///
+    /// # Errors
+    /// As for [`set_mode`](Self::set_mode).
+    pub fn mode(&self) -> Result<(Mode, u64), Failure> {
+        match self.link.ask(&Request::Mode)? {
+            Answer::Mode { mode, number } => Ok((mode, number)),
+            _ => Err(Failure::Malformed),
+        }
+    }
+
+    /// Says which group of programs is in front, or `None`.
+    ///
+    /// # Errors
+    /// As for [`set_mode`](Self::set_mode).
+    pub fn set_front(&self, group: Option<ProgramNumber>) -> Result<(), Failure> {
+        self.link.ask(&Request::SetFront { group }).map(drop)
+    }
+
+    /// Returns which group of programs is in front.
+    ///
+    /// # Errors
+    /// As for [`set_mode`](Self::set_mode).
+    pub fn front(&self) -> Result<Option<ProgramNumber>, Failure> {
+        match self.link.ask(&Request::Front)? {
+            Answer::Front { group } => Ok(group),
+            _ => Err(Failure::Malformed),
+        }
+    }
+
+    /// Throws away what was typed and that nobody has read.
+    ///
+    /// # Errors
+    /// As for [`set_mode`](Self::set_mode).
+    pub fn forget(&self) -> Result<(), Failure> {
+        self.link.ask(&Request::Forget).map(drop)
     }
 }

@@ -15,7 +15,7 @@ testing = []
 [dependencies]
 abi = { path = "../../crates/abi" }
 protocol = { path = "../../crates/protocol" }
-runtime = { path = "../runtime" }
+runtime = { path = "../runtime", features = ["heap"] }
 
 [lints]
 workspace = true

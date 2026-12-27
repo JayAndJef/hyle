@@ -21,7 +21,7 @@ abi = { path = "../../crates/abi" }
 # Turns the codes of the keyboard into keys.
 pc-keyboard = "=0.9.0"
 protocol = { path = "../../crates/protocol" }
-runtime = { path = "../runtime" }
+runtime = { path = "../runtime", features = ["heap"] }
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }

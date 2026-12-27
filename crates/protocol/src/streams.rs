@@ -5,6 +5,8 @@
 
 use core::num::{NonZeroU16, NonZeroU64};
 
+use abi::SlotName;
+
 use crate::badge::ProgramNumber;
 use crate::common::{BUFFER, Buffer, DESCRIBE, Description};
 use crate::error::{Argument, Error, Failure};
@@ -14,7 +16,7 @@ use crate::message::{Message, TypedAnswer, TypedRequest};
 pub const NUMBER: NonZeroU16 = NonZeroU16::new(5).unwrap();
 
 /// The version that this module describes.
-pub const VERSION: NonZeroU64 = NonZeroU64::new(2).unwrap();
+pub const VERSION: NonZeroU64 = NonZeroU64::new(3).unwrap();
 
 /// The number of [`Request::Read`].
 pub const READ: u16 = 16;
@@ -34,14 +36,32 @@ pub const TAKE_BACK: u16 = 20;
 /// The number of [`Request::Kind`].
 pub const KIND: u16 = 21;
 
-/// How many Pages the buffer has at least.
+/// The number of [`Request::ReadNow`].
+pub const READ_NOW: u16 = 22;
+
+/// The number of [`Request::WriteNow`].
+pub const WRITE_NOW: u16 = 23;
+
+/// The number of [`Request::Ready`].
+pub const READY: u16 = 24;
+
+/// The number of [`Request::Listen`].
+pub const LISTEN: u16 = 25;
+
+/// How many Pages the buffer has, unless a server has many clients.
 pub const BUFFER_PAGES: u64 = 16;
 
 /// The most streams of one server that a program can use.
-pub const MAX_STREAMS: usize = 32;
+pub const MAX_STREAMS: usize = 64;
 
 /// The most admissions of one program that can wait at one server.
-pub const MAX_ADMISSIONS: usize = 64;
+pub const MAX_ADMISSIONS: usize = 256;
+
+/// How many programs can [listen](Request::Listen) at one server, if it has the slots.
+pub const MAX_LISTENERS: usize = 192;
+
+/// A pipe takes a text of up to this many bytes as a whole, or refuses it for now.
+pub const WHOLE: u64 = 4_096;
 
 /// Everything that a client can ask.
 ///
@@ -104,6 +124,34 @@ pub enum Request {
     Kind {
         /// Its number.
         stream: u64,
+    },
+    /// Like [`Request::Read`], but never waits: then the answer is
+    /// [`Error::NotYet`].
+    ReadNow {
+        /// The number of the stream.
+        stream: u64,
+        /// How many bytes at most.
+        most: u64,
+    },
+    /// Like [`Request::Write`], but never waits.
+    WriteNow {
+        /// The number of the stream.
+        stream: u64,
+        /// How many bytes.
+        count: u64,
+    },
+    /// Asks whether a stream can be read or written now. If not, the server signals the caller
+    /// once when that changes.
+    Ready {
+        /// The number of the stream.
+        stream: u64,
+        /// Which of the two the caller wants to know.
+        direction: Direction,
+    },
+    /// Says where the caller hears that a stream is ready.
+    Listen {
+        /// The slot of a capability for a Notification with the Write right.
+        notification: SlotName,
     },
 }
 
@@ -232,6 +280,25 @@ pub enum Answer {
         /// What it is for.
         direction: Direction,
     },
+    /// Like [`Answer::Read`].
+    ReadNow {
+        /// How many bytes there are. 0 means the end.
+        count: u64,
+    },
+    /// Like [`Answer::Write`].
+    WriteNow {
+        /// How many bytes the server has taken, at least 1.
+        count: u64,
+    },
+    /// What is ready of that for which the caller has asked.
+    Ready {
+        /// This much, or `None`.
+        ready: Option<Direction>,
+        /// Whether the other end is gone.
+        is_gone: bool,
+    },
+    /// The caller gets signals from now on.
+    Listen,
 }
 
 impl TypedRequest for Request {
@@ -247,6 +314,12 @@ impl TypedRequest for Request {
             Self::Admit { stream, program } => (ADMIT, [stream, program.get(), 0, 0]),
             Self::TakeBack { program } => (TAKE_BACK, [program, 0, 0, 0]),
             Self::Kind { stream } => (KIND, [stream, 0, 0, 0]),
+            Self::ReadNow { stream, most } => (READ_NOW, [stream, most, 0, 0]),
+            Self::WriteNow { stream, count } => (WRITE_NOW, [stream, count, 0, 0]),
+            Self::Ready { stream, direction } => (READY, [stream, direction.number(), 0, 0]),
+            Self::Listen { notification } => {
+                return Message::request(NUMBER, LISTEN, [0; 4]).with_capability(notification);
+            }
         };
         Message::request(NUMBER, operation, words)
     }
@@ -287,6 +360,27 @@ impl TypedRequest for Request {
                 let [stream] = message.arguments()?;
                 Self::Kind { stream }
             }
+            READ_NOW => {
+                let [stream, most] = message.arguments()?;
+                Self::ReadNow { stream, most }
+            }
+            WRITE_NOW => {
+                let [stream, count] = message.arguments()?;
+                Self::WriteNow { stream, count }
+            }
+            READY => {
+                let [stream, direction] = message.arguments()?;
+                let direction = Direction::from_number(direction)
+                    .ok_or(Error::InvalidArgument(Argument::Word2))?;
+                Self::Ready { stream, direction }
+            }
+            LISTEN => {
+                let [] = message.arguments()?;
+                let notification = message.capability;
+                let notification =
+                    notification.ok_or(Error::InvalidArgument(Argument::Capability))?;
+                Self::Listen { notification }
+            }
             _ => return Err(Error::UnknownOperation),
         })
     }
@@ -303,8 +397,15 @@ impl TypedAnswer for Answer {
             }
             .encode(),
             Self::Buffer(buffer) => buffer.encode(),
-            Self::Read { count } | Self::Write { count } => Message::success([count, 0, 0, 0]),
-            Self::Close | Self::Admit | Self::TakeBack => Message::success([0; 4]),
+            Self::Read { count }
+            | Self::Write { count }
+            | Self::ReadNow { count }
+            | Self::WriteNow { count } => Message::success([count, 0, 0, 0]),
+            Self::Close | Self::Admit | Self::TakeBack | Self::Listen => Message::success([0; 4]),
+            Self::Ready { ready, is_gone } => {
+                let ready = ready.map_or(0, Direction::number);
+                Message::success([ready, u64::from(is_gone), 0, 0])
+            }
             Self::Kind { kind, direction } => {
                 let (kind, detail) = kind.words();
                 Message::success([kind, direction.number(), detail, 0])
@@ -313,7 +414,8 @@ impl TypedAnswer for Answer {
     }
 
     /// An answer with more bytes than the client has asked for is [`Failure::Malformed`], and
-    /// so is one to [`Request::Write`] with none.
+    /// so is one to [`Request::Write`] with none, and one that says that something is ready for
+    /// which the client has not asked.
     fn decode(request: &Request, message: &Message) -> Result<Self, Failure> {
         let done = |answer| message.results().map(|[]| answer);
         match *request {
@@ -329,6 +431,38 @@ impl TypedAnswer for Answer {
                     .then_some(Self::Read { count })
                     .ok_or(Failure::Malformed)
             }
+            Request::ReadNow { most, .. } => {
+                let [count] = message.results()?;
+                let is_right = count <= most;
+                is_right
+                    .then_some(Self::ReadNow { count })
+                    .ok_or(Failure::Malformed)
+            }
+            Request::WriteNow { count: most, .. } => {
+                let [count] = message.results()?;
+                let is_right = (1..=most).contains(&count);
+                is_right
+                    .then_some(Self::WriteNow { count })
+                    .ok_or(Failure::Malformed)
+            }
+            Request::Ready { direction, .. } => {
+                let [ready, is_gone] = message.results()?;
+                let is_gone = match is_gone {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Failure::Malformed),
+                };
+                let ready = match ready {
+                    0 => None,
+                    number => {
+                        let ready = Direction::from_number(number);
+                        let ready = ready.filter(|_| number & direction.number() == number);
+                        Some(ready.ok_or(Failure::Malformed)?)
+                    }
+                };
+                Ok(Self::Ready { ready, is_gone })
+            }
+            Request::Listen { .. } => done(Self::Listen),
             Request::Write { count: most, .. } => {
                 let [count] = message.results()?;
                 let is_right = (1..=most).contains(&count);
