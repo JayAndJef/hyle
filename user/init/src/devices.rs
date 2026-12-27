@@ -55,8 +55,11 @@ pub(crate) struct Devices {
     drivers: Vec<Past>,
     /// The driver that runs only for a while.
     trial: Option<Trial>,
-    /// Whether the last one of these was stopped early, so that the disk comes first.
+    /// Whether the last one of these was stopped early, so that `pci` or the disk comes first.
     is_interrupted: bool,
+    /// The devices that nobody uses any more, but that `pci` could not switch off, because it had
+    /// ended.
+    left_on: Vec<Place>,
 }
 
 impl Devices {
@@ -175,6 +178,26 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         self.ask_pci(&Request::TakeBack { place }).map(drop)
     }
 
+    /// Has a device switched off that Hyle does not use any more. If `pci` has ended, the next one
+    /// does it.
+    pub(crate) fn take_back_for_good(&mut self, place: Place) {
+        if self.take_back(place).is_err() {
+            self.devices.left_on.push(place);
+        }
+    }
+
+    /// Lets a new `pci` switch off what the old one could not. If it does not answer yet, the next
+    /// step tries it again.
+    pub(crate) fn take_back_rest(&mut self) {
+        if self.devices.left_on.is_empty() || self.number(Program::Pci).is_none() {
+            return;
+        }
+        self.settle_for(Program::Pci);
+        for place in mem::take(&mut self.devices.left_on) {
+            self.take_back_for_good(place);
+        }
+    }
+
     /// Frees the RAM of all drivers that this device has had.
     pub(crate) fn free_drivers(&mut self, place: Place) {
         let drivers = mem::take(&mut self.devices.drivers).into_iter();
@@ -284,6 +307,7 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
             }
             if self.number(program).is_none() {
                 // It was stopped, because `pci` has ended.
+                self.devices.is_interrupted = true;
                 return Ok(End::Failed);
             }
             if may_serve && self.answers(program) {
@@ -330,6 +354,9 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
     /// Returns whether it has worked, or `None` if a server has ended that comes first. Then the
     /// reset is still due. In the other cases, the device must be [taken back](Self::take_back)
     /// once more.
+    ///
+    /// If `pci` ends right after the reset, only a failure at a USB controller counts, because that
+    /// is the end of its driver. Another reset does no harm in the other cases.
     pub(crate) fn reset_device(
         &mut self,
         program: Program,
@@ -339,7 +366,9 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
     ) -> Result<Option<bool>, Problem> {
         self.take_back(place)?;
         let is_reset = self.try_driver(program, settings, false, patience)? == End::Ended(0);
-        if self.devices.is_interrupted || self.number(Program::Pci).is_none() {
+        let is_final = !is_reset && program != Program::Disk;
+        let is_lost = !is_final && self.number(Program::Pci).is_none();
+        if self.devices.is_interrupted || is_lost {
             return Ok(None);
         }
         // Otherwise their RAM stays unused, until a later reset works.

@@ -50,6 +50,11 @@ pub(crate) fn is_card(device: &Device) -> bool {
     device.maker == VIRTIO && CARDS.contains(&device.model)
 }
 
+/// Returns whether a reset has worked that has ended like this.
+fn has_worked(ending: Ending) -> bool {
+    ending == (Ending::Exited { code: 0 })
+}
+
 /// A run of the driver that only resets the card.
 #[derive(Debug)]
 struct Reset {
@@ -115,12 +120,22 @@ impl Network {
         is_reset
     }
 
-    /// Forgets a reset, because `pci` has ended. It is due again as soon as there is a new one.
+    /// Forgets a reset, because `pci` has ended. It is due again as soon as there is a new one. Only
+    /// one that has failed by itself stays, because that is the end of the driver.
     pub(crate) fn pci_has_ended(&mut self) {
         self.pci_end = None;
-        if let Some(card) = &mut self.card {
+        if self.failed_reset().is_none()
+            && let Some(card) = &mut self.card
+        {
             card.reset = None;
         }
+    }
+
+    /// Returns where the card is, if its reset has failed and nobody has looked at that yet.
+    fn failed_reset(&self) -> Option<Place> {
+        let card = self.card.as_ref()?;
+        let ending = card.reset.as_ref()?.ending?;
+        (!has_worked(ending)).then_some(card.place)
     }
 
     /// Returns until when somebody has to wait, if that is so.
@@ -200,17 +215,19 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
             self.give_up(program);
             return Ok(());
         };
-        if !self.can_ask_pci() {
+        // `init` can have heard of a failed reset in this very round.
+        self.end_card();
+        if self.is_given_up(program) || !self.can_ask_pci() {
             return Ok(());
         }
         let card = self.network.card.as_mut();
         let ending = card.and_then(|card| card.reset.take()?.ending);
+        let is_reset = ending.is_some_and(has_worked);
         let is_useless = self.network.card.as_ref().is_some_and(|one| one.is_useless);
         let drivers = self.devices.drivers_of(place);
-        if let Some(ending) = ending {
-            if !self.finish_reset(place, ending)? {
-                return Ok(());
-            }
+        if is_reset {
+            self.free_drivers(place);
+            self.take_back(place)?;
         } else if is_useless && drivers == 1 {
             // This driver has never switched the card on, and no other one was there since the last
             // reset.
@@ -291,31 +308,27 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         Ok(())
     }
 
-    /// Does what follows from the end of a reset. Returns whether it has worked. If not, the driver
-    /// stays stopped until the computer restarts.
-    fn finish_reset(&mut self, place: Place, ending: Ending) -> Result<bool, Failure> {
-        let is_limited = self.devices.has_limit(place);
-        let is_reset = ending == (Ending::Exited { code: 0 });
-        // Otherwise the card may still write into their RAM.
-        if is_reset || is_limited {
+    /// Leaves the driver stopped until the computer restarts, if a reset has failed. This does not
+    /// wait for `pci`, which can have ended too.
+    pub(crate) fn end_card(&mut self) {
+        let Some(place) = self.network.failed_reset() else {
+            return;
+        };
+        if let Some(card) = &mut self.network.card {
+            card.reset = None;
+        }
+        let ram = if self.devices.has_limit(place) {
             self.free_drivers(place);
-        }
-        if is_reset {
-            self.take_back(place)?;
-            return Ok(true);
-        }
-        let ram = if is_limited {
             ""
         } else {
+            // The card may still write into it.
             ", and the RAM of its driver stays unused"
         };
         self.note(&format!(
             "ERROR the network card {place} cannot be reset, so virtio-net is not started again{ram}"
         ));
         self.give_up(Program::VirtioNet);
-        // Only so that it is off. Nothing else can be done if this fails.
-        let _ = self.take_back(place);
-        Ok(false)
+        self.take_back_for_good(place);
     }
 
     /// Stops a reset if the disk must be started again. It is still due then, and has not failed.
