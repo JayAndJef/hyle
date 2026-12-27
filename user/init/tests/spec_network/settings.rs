@@ -41,11 +41,14 @@ fn time(started: &Started, name: &str) -> u64 {
     root.time(number).unwrap().get()
 }
 
-/// The lines of the log about `system.conf`.
+/// What `init` says for `network = no`, which is no mistake.
+const SAYS_NO: &str = "init: there is no network, because system.conf says so";
+
+/// The lines of the log about mistakes in `system.conf`.
 fn mistakes(started: &Started) -> usize {
     let log = started.log();
     log.lines()
-        .filter(|line| line.contains("system.conf"))
+        .filter(|line| line.contains("system.conf") && *line != SAYS_NO)
         .count()
 }
 
@@ -92,6 +95,9 @@ fn yes_and_no() {
             assert_eq!(started.runs(name), !says_no, "{text}\n{}", started.report());
         }
         assert_eq!(mistakes(&started), count, "{text}\n{}", started.report());
+        let log = started.log();
+        let said = log.lines().filter(|line| *line == SAYS_NO).count();
+        assert_eq!(said, usize::from(says_no), "{text}\n{log}");
         assert_eq!(time(&started, "shell/1"), if says_no { 125 } else { 117 });
     }
 }

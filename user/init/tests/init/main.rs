@@ -57,8 +57,11 @@ const LIMIT: u64 = 60_000;
 /// What the servers on paper have heard, and which programs run.
 #[derive(Default)]
 struct Notes {
-    /// What is in the log.
+    /// What is in the log, apart from the line that there is no network card. Most computers here have
+    /// none, and their tests are about something else.
     log: String,
+    /// How often that line came.
+    lacks_card: u32,
     /// The root program, if a test wants to know [`created`](Self::created).
     root: Option<&'static StandIn<RootStandIn>>,
     /// How many programs `init` had made when each piece of text came to the log.
@@ -204,6 +207,10 @@ impl Server for LogOnPaper {
             },
             log::Request::Write { text } => {
                 let mut notes = self.0.borrow_mut();
+                if text.as_str() == "init: there is no network card\n" {
+                    notes.lacks_card += 1;
+                    return Ok(Outcome::Answer(log::Answer::Write));
+                }
                 notes.log.push_str(text.as_str());
                 if let Some(root) = notes.root {
                     let root = root.server();

@@ -413,12 +413,21 @@ fn without_a_card_or_a_file_there_is_no_network() {
     let (world, mut init) = started();
     assert_eq!(log(&world), "");
     check_without(&world, &mut init);
+    assert_eq!(world.notes.borrow().lacks_card, 1);
 
-    // Not allowed.
-    let world = computer(0, true);
-    let mut init = usb::start_with(&world, archive_with("", Some("network = no")));
-    assert_eq!(log(&world), "");
-    check_without(&world, &mut init);
+    // Not allowed, whichever cards there are.
+    for world in [
+        computer(0, true),
+        usb::computer(0, true),
+        with_cards(&[UNKNOWN]),
+    ] {
+        let mut init = usb::start_with(&world, archive_with("", Some("network = no")));
+        let line = "init: there is no network, because system.conf says so\n";
+        assert_eq!(log(&world), line);
+        check_without(&world, &mut init);
+        assert_eq!(log(&world).matches("no network").count(), 1);
+        assert_eq!(world.notes.borrow().lacks_card, 0);
+    }
 
     // A missing file.
     for name in NAMES {
@@ -427,10 +436,12 @@ fn without_a_card_or_a_file_there_is_no_network() {
         let line = format!("ERROR there is no network, because the archive has no file {name}");
         assert_eq!(log(&world), format!("init: {line}\n"));
         check_without(&world, &mut init);
+        assert_eq!(world.notes.borrow().lacks_card, 0);
         // Without a card, nobody misses it.
         let world = usb::computer(0, true);
         let _init = usb::start_with(&world, archive(name));
         assert_eq!(log(&world), "");
+        assert_eq!(world.notes.borrow().lacks_card, 1);
     }
 
     // No screen.
@@ -452,6 +463,61 @@ fn without_a_card_or_a_file_there_is_no_network() {
         let mut init = usb::start_with(&world, archive(""));
         assert_eq!(world.running().len(), 15);
         check_without(&world, &mut init);
+    }
+}
+
+/// The card of a real computer.
+const UNKNOWN: pci::Device = pci::Device {
+    place: pci::Place(0xfe),
+    maker: 0x8086,
+    model: 0x15f3,
+    class: 0x02_0000,
+};
+
+/// A computer with the usual disk and these cards.
+fn with_cards(cards: &[pci::Device]) -> World {
+    let world = usb::computer(0, true);
+    world.notes.borrow_mut().devices.extend(cards);
+    world
+}
+
+/// "There is a network card, but none that Hyle knows."
+#[test]
+fn the_log_names_the_first_card_without_a_driver() {
+    let line = "init: there is no network, because Hyle has no driver for the network card \
+                8086:15f3 at 00:1f.6\n";
+    let other = pci::Device {
+        place: pci::Place(0x100),
+        maker: 0x0a,
+        model: 0x0b,
+        // One without a cable.
+        class: 0x02_8000,
+    };
+    for cards in [&[UNKNOWN][..], &[UNKNOWN, other]] {
+        let world = with_cards(cards);
+        let mut init = usb::start_with(&world, archive(""));
+        assert_eq!(log(&world), line);
+        check_without(&world, &mut init);
+        // Nobody says it again, also after an end of `pci`.
+        end(&world, &mut init, "pci", PANICKED);
+        assert_eq!(log(&world).matches(line).count(), 1);
+        assert_eq!(world.notes.borrow().lacks_card, 0);
+    }
+    let world = with_cards(&[other]);
+    let _init = usb::start_with(&world, archive(""));
+    assert!(log(&world).ends_with("network card 000a:000b at 01:00.0\n"));
+
+    // With one that Hyle knows, there is a network, and nothing to say.
+    let last = pci::Device {
+        place: pci::Place(0x200),
+        ..CARD
+    };
+    for cards in [&[CARD, UNKNOWN][..], &[UNKNOWN, last]] {
+        let world = with_cards(cards);
+        let _init = usb::start_with(&world, archive(""));
+        assert_eq!(network(&world), NAMES);
+        assert_eq!(log(&world), "");
+        assert_eq!(world.notes.borrow().lacks_card, 0);
     }
 }
 
