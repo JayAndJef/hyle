@@ -248,3 +248,22 @@ fn a_clock_that_signals_for_nothing() {
     world.pass(200);
     assert_eq!(request.now(), Err(TIMED_OUT));
 }
+
+#[test]
+fn damaged_segments_do_not_count_as_a_sign_of_life() {
+    let world = World::new();
+    let program = world.program(20);
+    let (stream, flow) = by_hand(&program);
+    program.put(stream, b"?");
+    let request = program.read(stream, 10);
+    for _ in 0..5 {
+        world.pass(10_000);
+        let mut bytes = world.peer(flow).clone().data(b"damaged").bytes();
+        *bytes.last_mut().unwrap() ^= 1;
+        world.give_bytes(&bytes);
+    }
+    world.pass(9_900);
+    assert!(request.waits());
+    world.pass(200);
+    assert_eq!(request.now(), Err(TIMED_OUT));
+}

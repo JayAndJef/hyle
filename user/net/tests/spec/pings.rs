@@ -3,7 +3,7 @@
 use std::net::Ipv4Addr;
 
 use crate::lan::{FAR, FRIEND, OWN, STRANGER, to_net};
-use crate::wire::{Frame, ICMP, Icmp};
+use crate::wire::{Body, Frame, ICMP, Icmp};
 use crate::world::{LIMIT, NO_NETWORK, NOT_ALLOWED, PING, Request, TIMED_OUT, World, word, wrong};
 
 /// Starts `net`. Nobody answers to `ping` by himself.
@@ -240,4 +240,24 @@ fn a_program_that_ends() {
         .map(|one| one.ping(FRIEND, 1, 100))
         .collect();
     assert!(requests.iter().all(Request::waits));
+}
+
+#[test]
+fn a_fragment_is_no_answer() {
+    let world = silent();
+    let program = world.program(20);
+    let request = program.ping(FRIEND, 64, 10_000);
+    world.run();
+    let asked = questions(&world);
+    for fragment in [0x2000, 0x2008, 8] {
+        let mut frame = answer(FRIEND, &asked[0].1);
+        let Body::Ip(ip) = &mut frame.body else {
+            panic!("not IP");
+        };
+        ip.fragment = fragment;
+        world.give(&frame);
+        assert!(request.waits(), "{fragment:x}");
+    }
+    world.give(&answer(FRIEND, &asked[0].1));
+    assert!(request.one().is_ok());
 }

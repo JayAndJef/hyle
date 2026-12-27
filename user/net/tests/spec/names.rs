@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use crate::judge::{Asked, FIRST_PORT};
 use crate::lan::{Dice, FRIEND, NAMES, OWN, Offer, udp};
-use crate::wire::{Question, Reply, name_bytes};
+use crate::wire::{Body, Question, Reply, name_bytes};
 use crate::world::{
     LIMIT, LOOK_UP, NO_ANSWER, NO_NETWORK, NOT_ALLOWED, NOT_FOUND, Program, Request, TIMED_OUT,
     World, wrong,
@@ -624,4 +624,24 @@ fn a_program_that_ends_or_asks_again() {
         .map(|program| program.look_up(HOST))
         .collect();
     assert!(requests.iter().all(Request::waits));
+}
+
+#[test]
+fn a_fragment_is_no_answer() {
+    let world = quiet();
+    let program = world.program(20);
+    let request = ask(&program);
+    let asked = last(&world);
+    let lie = Reply::new(&asked.question, &[Ipv4Addr::new(6, 6, 6, 6)]);
+    for fragment in [0x2000, 0x2008, 8] {
+        let mut frame = udp((asked.server, 53), (OWN, asked.port), lie.bytes());
+        let Body::Ip(ip) = &mut frame.body else {
+            panic!("not IP");
+        };
+        ip.fragment = fragment;
+        world.give(&frame);
+        assert!(request.waits(), "{fragment:x}");
+    }
+    reply(&world, &asked, &Reply::new(&asked.question, &[ANSWER]));
+    assert_eq!(program.found(&request), Ok(vec![ANSWER]));
 }
