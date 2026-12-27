@@ -31,6 +31,9 @@ pub const FULL: Error = own_error(101);
 /// How many Pages the buffer has.
 pub const BUFFER_PAGES: u64 = 16;
 
+/// How many programs the server can serve at once.
+pub const MAX_CLIENTS: usize = 256;
+
 /// How many bytes a pipe holds.
 pub const PIPE_SIZE: usize = 65_536;
 

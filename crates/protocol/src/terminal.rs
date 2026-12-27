@@ -2,6 +2,8 @@
 //!
 //! `docs/spec/terminal.md` specifies it.
 
+mod widths;
+
 use core::num::{NonZeroU16, NonZeroU64};
 
 use abi::SlotName;
@@ -12,11 +14,13 @@ use crate::error::{Argument, Error, Failure};
 use crate::keyboard::Key;
 use crate::message::{Message, TypedAnswer, TypedRequest};
 
+pub use widths::width;
+
 /// The number of this protocol.
 pub const NUMBER: NonZeroU16 = NonZeroU16::new(7).unwrap();
 
 /// The version that this module describes.
-pub const VERSION: NonZeroU64 = NonZeroU64::new(1).unwrap();
+pub const VERSION: NonZeroU64 = NonZeroU64::new(2).unwrap();
 
 /// The number of [`Request::Control`].
 pub const CONTROL: u16 = 16;
@@ -36,6 +40,21 @@ pub const NEXT_STOP: u16 = 20;
 /// The number of [`Request::Size`].
 pub const SIZE: u16 = 21;
 
+/// The number of [`Request::SetMode`].
+pub const SET_MODE: u16 = 22;
+
+/// The number of [`Request::Mode`].
+pub const MODE: u16 = 23;
+
+/// The number of [`Request::SetFront`].
+pub const SET_FRONT: u16 = 24;
+
+/// The number of [`Request::Front`].
+pub const FRONT: u16 = 25;
+
+/// The number of [`Request::Forget`].
+pub const FORGET: u16 = 26;
+
 /// The stream for what is typed.
 pub const INPUT: u64 = 1;
 
@@ -44,6 +63,12 @@ pub const OUTPUT: u64 = 2;
 
 /// How many Pages the buffer has.
 pub const BUFFER_PAGES: u64 = 16;
+
+/// How many Pages it has if [`LARGE_BUFFERS`] programs have such a large one already.
+pub const SMALL_BUFFER_PAGES: u64 = 1;
+
+/// How many programs can have a large buffer at the same time.
+pub const LARGE_BUFFERS: usize = 32;
 
 /// The most bytes in a line that is typed.
 pub const MAX_LINE: usize = 1_024;
@@ -58,7 +83,7 @@ pub const MAX_KEYS: usize = 4_096;
 pub const MAX_LINES_BACK: usize = 1_000;
 
 /// How many programs a terminal can serve at once.
-pub const MAX_CLIENTS: usize = 64;
+pub const MAX_CLIENTS: usize = 256;
 
 /// Which of the four terminals.
 ///
@@ -152,6 +177,78 @@ pub enum Stop {
     CtrlBackslash,
 }
 
+/// What a terminal does with what is typed, as [`Request::SetMode`] chooses it.
+///
+/// # Examples
+/// ```
+/// use protocol::terminal::Mode;
+///
+/// assert_eq!(Mode::default().number(), 15);
+/// let raw = Mode { by_lines: false, shows: false, stops: false, enter_is_10: false };
+/// assert_eq!(Mode::from_number(0), Some(raw));
+/// assert_eq!(Mode::from_number(16), None);
+/// ```
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "these are four independent switches of the page"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Mode {
+    /// It reads by lines, and otherwise as bytes.
+    pub by_lines: bool,
+    /// It shows what is typed.
+    pub shows: bool,
+    /// Ctrl+C signals the controller, and otherwise is the character 3.
+    pub stops: bool,
+    /// Enter gives 10, and otherwise 13.
+    pub enter_is_10: bool,
+}
+
+impl Default for Mode {
+    /// The mode at the start: all four.
+    fn default() -> Self {
+        Self {
+            by_lines: true,
+            shows: true,
+            stops: true,
+            enter_is_10: true,
+        }
+    }
+}
+
+impl Mode {
+    /// Returns the sum that goes into a message.
+    #[must_use]
+    pub const fn number(self) -> u64 {
+        (if self.by_lines { 1 } else { 0 })
+            | (if self.shows { 2 } else { 0 })
+            | (if self.stops { 4 } else { 0 })
+            | (if self.enter_is_10 { 8 } else { 0 })
+    }
+
+    /// Undoes [`Mode::number`]. Returns `None` above 15.
+    #[must_use]
+    pub const fn from_number(number: u64) -> Option<Self> {
+        if number > 15 {
+            return None;
+        }
+        Some(Self {
+            by_lines: number & 1 != 0,
+            shows: number & 2 != 0,
+            stops: number & 4 != 0,
+            enter_is_10: number & 8 != 0,
+        })
+    }
+}
+
+/// Reads the number of a group, or 0 for none. Returns `None` if it is neither.
+fn group(number: u64) -> Option<Option<ProgramNumber>> {
+    match number {
+        0 => Some(None),
+        number => ProgramNumber::new(number).map(Some),
+    }
+}
+
 /// How many characters fit on the screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Size {
@@ -215,6 +312,24 @@ pub enum Request {
     NextStop,
     /// Asks how much fits on the screen.
     Size,
+    /// Chooses lines or bytes, and more.
+    SetMode {
+        /// The new mode.
+        mode: Mode,
+        /// A number that the terminal only keeps.
+        number: u64,
+    },
+    /// Asks for the mode.
+    Mode,
+    /// Says which group is in front.
+    SetFront {
+        /// The number of the group, or `None`.
+        group: Option<ProgramNumber>,
+    },
+    /// Asks which group is in front.
+    Front,
+    /// Throws away what was typed.
+    Forget,
 }
 
 /// What the server answers on success, with one variant for each [`Request`].
@@ -245,6 +360,24 @@ pub enum Answer {
     },
     /// How much fits on the screen.
     Size(Size),
+    /// The terminal has the new mode.
+    SetMode,
+    /// How the terminal works at the moment.
+    Mode {
+        /// The mode.
+        mode: Mode,
+        /// The number that came with it.
+        number: u64,
+    },
+    /// The group is in front.
+    SetFront,
+    /// Which group is in front.
+    Front {
+        /// Its number, or `None`.
+        group: Option<ProgramNumber>,
+    },
+    /// Nothing is left of what was typed.
+    Forget,
 }
 
 impl TypedRequest for Request {
@@ -262,6 +395,11 @@ impl TypedRequest for Request {
             Self::NextKey => (NEXT_KEY, [0; 4]),
             Self::NextStop => (NEXT_STOP, [0; 4]),
             Self::Size => (SIZE, [0; 4]),
+            Self::SetMode { mode, number } => (SET_MODE, [mode.number(), number, 0, 0]),
+            Self::Mode => (MODE, [0; 4]),
+            Self::SetFront { group } => (SET_FRONT, [group.map_or(0, ProgramNumber::get), 0, 0, 0]),
+            Self::Front => (FRONT, [0; 4]),
+            Self::Forget => (FORGET, [0; 4]),
         };
         Message::request(NUMBER, operation, words)
     }
@@ -310,6 +448,29 @@ impl TypedRequest for Request {
                 let [] = message.arguments()?;
                 Self::Size
             }
+            SET_MODE => {
+                let [mode, number] = message.arguments()?;
+                let mode = Mode::from_number(mode);
+                let mode = mode.ok_or(Error::InvalidArgument(Argument::Word1))?;
+                Self::SetMode { mode, number }
+            }
+            MODE => {
+                let [] = message.arguments()?;
+                Self::Mode
+            }
+            SET_FRONT => {
+                let [number] = message.arguments()?;
+                let group = group(number).ok_or(Error::InvalidArgument(Argument::Word1))?;
+                Self::SetFront { group }
+            }
+            FRONT => {
+                let [] = message.arguments()?;
+                Self::Front
+            }
+            FORGET => {
+                let [] = message.arguments()?;
+                Self::Forget
+            }
             _ => return Err(Error::UnknownOperation),
         })
     }
@@ -328,7 +489,14 @@ impl TypedAnswer for Answer {
                 .encode();
             }
             Self::Buffer(buffer) => return buffer.encode(),
-            Self::Control | Self::Listen | Self::SetKeys => [0; 4],
+            Self::Control
+            | Self::Listen
+            | Self::SetKeys
+            | Self::SetMode
+            | Self::SetFront
+            | Self::Forget => [0; 4],
+            Self::Mode { mode, number } => [mode.number(), number, 0, 0],
+            Self::Front { group } => [group.map_or(0, ProgramNumber::get), 0, 0, 0],
             Self::NextKey { key } => [Key::encode(key), 0, 0, 0],
             Self::NextStop { stop } => {
                 let stop = match stop {
@@ -374,6 +542,19 @@ impl TypedAnswer for Answer {
                 let size = Size::new(columns, rows).ok_or(Failure::Malformed)?;
                 Ok(Self::Size(size))
             }
+            Request::SetMode { .. } => done(Self::SetMode),
+            Request::Mode => {
+                let [mode, number] = message.results()?;
+                let mode = Mode::from_number(mode).ok_or(Failure::Malformed)?;
+                Ok(Self::Mode { mode, number })
+            }
+            Request::SetFront { .. } => done(Self::SetFront),
+            Request::Front => {
+                let [number] = message.results()?;
+                let group = group(number).ok_or(Failure::Malformed)?;
+                Ok(Self::Front { group })
+            }
+            Request::Forget => done(Self::Forget),
         }
     }
 }

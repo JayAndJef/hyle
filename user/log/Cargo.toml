@@ -19,7 +19,7 @@ test = false
 [dependencies]
 abi = { path = "../../crates/abi" }
 protocol = { path = "../../crates/protocol" }
-runtime = { path = "../runtime" }
+runtime = { path = "../runtime", features = ["heap"] }
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }

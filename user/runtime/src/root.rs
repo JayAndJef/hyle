@@ -19,7 +19,7 @@ use protocol::{Failure, memory as pages, programs as processes};
 use crate::calls::SystemCalls;
 use crate::client::Connection;
 
-pub use load::{Loaded, MAX_ENTRIES, Settings, StartError};
+pub use load::{Loaded, MAX_ENTRIES, Settings, StartError, is_unix};
 #[cfg(feature = "stand-in")]
 pub(crate) use memory::sealed::Sealed;
 pub use memory::{DeviceMapping, DevicePages, Mapping, RootCalls, Usage};

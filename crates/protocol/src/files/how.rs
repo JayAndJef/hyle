@@ -12,6 +12,10 @@ const CREATE: u64 = 1 << 3;
 const EMPTY: u64 = 1 << 4;
 /// The bit for failing if the file exists.
 const NEW: u64 = 1 << 5;
+/// Making a file if it is missing, only to read it.
+const READ_OR_MAKE: u64 = READ | CREATE;
+/// Making a new file only to read it.
+const READ_NEW: u64 = READ | CREATE | NEW;
 
 /// What a file is opened for.
 ///
@@ -35,13 +39,20 @@ const NEW: u64 = 1 << 5;
 /// assert_eq!((How::Read.number(), replace.number(), add.number()), (1, 26, 14));
 /// assert_eq!(How::from_number(14), Some(add));
 ///
-/// // To make a file and only read it is not allowed.
-/// assert_eq!(How::from_number(9), None);
+/// // Whoever only reads a file can make it, but not make it empty.
+/// let only_read = How::MakeAndRead { must_be_new: false };
+/// assert_eq!(How::from_number(9), Some(only_read));
+/// assert_eq!(How::from_number(17), None);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum How {
-    /// Only for reading.
+    /// Only for reading. It must exist.
     Read,
+    /// Only for reading, but the file is made if it does not exist.
+    MakeAndRead {
+        /// It must not exist yet.
+        must_be_new: bool,
+    },
     /// For writing.
     Write {
         /// Also for reading.
@@ -72,6 +83,7 @@ impl How {
     pub const fn number(self) -> u64 {
         match self {
             Self::Read => READ,
+            Self::MakeAndRead { must_be_new } => READ | CREATE | if must_be_new { NEW } else { 0 },
             Self::Write {
                 also_read,
                 append,
@@ -95,8 +107,11 @@ impl How {
     /// Undoes [`How::number`]. Returns `None` for every sum that the protocol forbids.
     #[must_use]
     pub const fn from_number(number: u64) -> Option<Self> {
-        if number == READ {
-            return Some(Self::Read);
+        match number {
+            READ => return Some(Self::Read),
+            READ_OR_MAKE => return Some(Self::MakeAndRead { must_be_new: false }),
+            READ_NEW => return Some(Self::MakeAndRead { must_be_new: true }),
+            _ => {}
         }
         let known = READ | WRITE | APPEND | CREATE | EMPTY | NEW;
         if number & !known != 0 || number & WRITE == 0 {
@@ -122,11 +137,29 @@ impl How {
         matches!(
             self,
             Self::Read
+                | Self::MakeAndRead { .. }
                 | Self::Write {
                     also_read: true,
                     ..
                 }
         )
+    }
+
+    /// Returns whether opening makes the file.
+    #[must_use]
+    pub const fn create(self) -> Create {
+        match self {
+            Self::Read => Create::Never,
+            Self::MakeAndRead { must_be_new: false } => Create::IfMissing,
+            Self::MakeAndRead { must_be_new: true } => Create::MustBeNew,
+            Self::Write { create, .. } => create,
+        }
+    }
+
+    /// Reports whether the file loses its old contents.
+    #[must_use]
+    pub const fn empties(self) -> bool {
+        matches!(self, Self::Write { empty: true, .. })
     }
 
     /// Reports whether a program can write to the stream.

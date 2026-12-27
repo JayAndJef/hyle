@@ -363,8 +363,24 @@ impl<R: TypedRequest> Call<'_, R> {
     /// between the signal and the move. Then both are gone, and `to` is empty.
     pub fn take_notification(&mut self, to: SlotName) -> Result<(), Error> {
         let from = self.arrived.ok_or(NO_CAPABILITY)?;
-        self.calls.signal(from).map_err(|_| NO_CAPABILITY)?;
+        self.try_notification_at(from)?;
         self.take_capability(to)
+    }
+
+    /// Signals the Notification that has arrived, and leaves it where it is. A server that will
+    /// refuse the request for another reason calls this first, because a wrong capability counts
+    /// before most others.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] with [`Argument::Capability`] if none has arrived, or if the
+    /// server cannot signal it.
+    pub fn try_notification(&mut self) -> Result<(), Error> {
+        self.try_notification_at(self.arrived.ok_or(NO_CAPABILITY)?)
+    }
+
+    /// Signals the Notification in this slot.
+    fn try_notification_at(&mut self, slot: SlotName) -> Result<(), Error> {
+        self.calls.signal(slot).map_err(|_| NO_CAPABILITY)
     }
 }
 

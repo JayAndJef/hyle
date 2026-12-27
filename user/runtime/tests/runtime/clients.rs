@@ -5,7 +5,7 @@ use core::num::NonZeroU16;
 
 use protocol::common::{self, BUFFER, FIRST_OWN};
 use protocol::memory::{self, Pages};
-use protocol::programs::Permission;
+use protocol::programs::{Permission, Priority};
 use protocol::{Error, Failure, Message, TypedAnswer, TypedRequest};
 use runtime::client::Connection;
 use runtime::clients::Clients;
@@ -373,4 +373,54 @@ fn a_server_learns_which_names_a_client_may_use() {
     root.end(12);
     let answer = clients.may_connect(number(12), open);
     assert_eq!(answer, Err(Error::Gone));
+}
+
+/// A program that somebody has admitted needs no place until it asks something. The server hears of
+/// its end anyway.
+#[test]
+fn a_server_hears_of_a_program_that_never_becomes_a_client() {
+    let root = StandIn::root();
+    let creator = Root::with_calls(root.client(20));
+    let calls = Root::with_calls(root.client(SERVER));
+    let mut clients = Clients::<u8, 1, _>::new(calls, root.notification()).unwrap();
+    clients.find_or_add(number(20)).unwrap();
+    // It is New, and has never run.
+    let limit = memory::Limit::new(100).unwrap();
+    let priority = Priority::new(5).unwrap();
+    let new = creator.create(limit, priority, false).unwrap();
+    assert_eq!(clients.expect(new), Ok(true));
+    assert_eq!(clients.expect(new), Ok(true), "twice changes nothing");
+    assert_eq!(clients.next_gone(), None);
+    assert_eq!(clients.find(new), None, "it is no client");
+    creator.stop(new).unwrap();
+    assert_eq!(clients.next_gone(), Some(new));
+    assert_eq!(clients.forget_one(new), None);
+    assert_eq!(clients.next_gone(), None);
+    // The one that has ended cannot be watched, and that is no error.
+    assert_eq!(clients.expect(new), Ok(false));
+}
+
+/// "The server watches 256 programs already: `LimitReached`."
+#[test]
+fn a_server_cannot_expect_more_than_256_programs() {
+    let root = StandIn::root();
+    let calls = Root::with_calls(root.client(SERVER));
+    let mut clients = Clients::<u8, 256, _>::new(calls, root.notification()).unwrap();
+    for client in 100..200 {
+        clients.find_or_add(number(client)).unwrap();
+    }
+    for program in 200..356 {
+        assert_eq!(clients.expect(number(program)), Ok(true), "{program}");
+    }
+    let more = number(356);
+    assert_eq!(clients.expect(more), Err(Error::LimitReached));
+    assert_eq!(clients.find_or_add(more), Err(Error::LimitReached));
+    // Those that it watches already can all become clients.
+    for program in 200..356 {
+        assert_eq!(clients.find_or_add(number(program)), Ok(&mut 0));
+    }
+    root.end(100);
+    assert_eq!(clients.next_gone(), Some(number(100)));
+    assert_eq!(clients.forget_one(number(100)), Some(0));
+    assert_eq!(clients.expect(more), Ok(true));
 }

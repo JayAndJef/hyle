@@ -14,7 +14,7 @@
 //! | [`client`] | Asking a server: a typed request in, a typed answer or a failure out |
 //! | [`server`] | What a server is, and the loop that connects it with the kernel |
 //! | [`stack`] | A larger stack for a program that needs one |
-//! | [`clients`] | What a server keeps for each client, with buffers, until the client ends |
+//! | `clients` | What a server keeps for each client, with buffers, until the client ends |
 //! | `users` | Who uses the streams of a server |
 //! | [`buffer`] | Copying in and out of memory that a client and a server share |
 //! | `heap` | Memory for `Box` and `Vec` |
@@ -29,7 +29,7 @@
 //!   system, they would exist twice.
 //! - `panic-handler`: prints the reason of a panic, and ends the program. Not for the first
 //!   program, which has nobody to ask for that.
-//! - `heap`: the modules `heap`, `files` and `users`, which need Rust's crate `alloc`.
+//! - `heap`: the modules `heap`, `files`, `clients`, `questions` and `users`, which need Rust's crate `alloc`.
 //! - `stand-in`: the module [`stand_in`], which needs the standard library.
 #![no_std]
 #![cfg_attr(
@@ -49,6 +49,7 @@ extern crate std;
 pub mod buffer;
 pub mod calls;
 pub mod client;
+#[cfg(feature = "heap")]
 pub mod clients;
 pub mod command;
 pub mod either;
@@ -66,6 +67,8 @@ pub mod network;
 mod output;
 #[cfg(feature = "panic-handler")]
 mod panic;
+#[cfg(feature = "heap")]
+pub mod questions;
 pub mod random;
 #[cfg(feature = "heap")]
 pub mod reserve;
