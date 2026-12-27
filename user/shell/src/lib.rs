@@ -14,6 +14,7 @@
 //! | `src/running.rs` | Running a line: which pipelines run, and redirections |
 //! | `src/pipeline.rs` | Running the programs of a pipeline: pipes, and waiting for the ends |
 //! | `src/starting.rs` | Starting one program, with everything that it gets |
+//! | `src/unix.rs` | What only Unix programs get, and Ctrl+C for them |
 //! | `src/ending.rs` | What the end of a program means |
 //! | `src/settings.rs` | Reading the words of the start page, and making the prompt |
 //! | `src/built_in.rs` | `cd`, `pwd`, `echo`, `exit` and `help` |
@@ -46,6 +47,7 @@ mod running;
 mod settings;
 mod starting;
 mod typing;
+mod unix;
 pub mod view;
 
 pub use allow::Permissions;
@@ -53,14 +55,19 @@ pub use ending::{CrashText, meaning};
 pub use running::{Shell, Signals};
 pub use settings::{Ignored, Settings};
 
-use protocol::files::{DISK_FAILED, IS_A_FOLDER, NOT_A_FOLDER, OTHER_PLACE, PATH_TOO_LONG};
+use protocol::files::{
+    DISK_FAILED, IS_A_FOLDER, NOT_A_FOLDER, OTHER_PLACE, PATH_TOO_LONG, TOO_MANY_LINKS,
+};
 use protocol::{Error, Failure};
 
 /// The folder that `~` stands for.
 pub const HOME: &str = "/home";
 
-/// The folder with the programs.
+/// The folder with our own programs.
 pub const PROGRAMS: &str = "/bin";
+
+/// The folders with programs that can be called without a `/`, in the order in which the shell looks.
+pub const FOLDERS: [&str; 2] = [PROGRAMS, "/usr/bin"];
 
 /// Says in a few words why a request has failed.
 const fn reason(failure: Failure) -> &'static str {
@@ -98,6 +105,8 @@ const fn own_reason(error: Error) -> &'static str {
         "the disk does not work"
     } else if number == OTHER_PLACE.number() {
         "it is at another place, and must be copied"
+    } else if number == TOO_MANY_LINKS.number() {
+        "too many links lead to each other"
     } else {
         "an unknown error"
     }

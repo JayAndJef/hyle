@@ -26,7 +26,7 @@ use crate::language::Command;
 use crate::reason;
 use crate::replace::TooLong;
 use crate::running::{After, Shell, Signals};
-use crate::starting::Share;
+use crate::starting::{Given, Share, Started};
 
 /// The two ends of a pipe, of which the shell is a user.
 #[derive(Clone, Copy)]
@@ -49,8 +49,8 @@ struct Ends {
 
 /// A program that has been started, and whose result nobody has fetched yet.
 struct Running<'a, C> {
-    /// Its number.
-    program: ProgramNumber,
+    /// Its number, and of which kind it is.
+    started: Started,
     /// The name of the command, for messages.
     name: String,
     /// Its three streams.
@@ -63,16 +63,37 @@ struct Running<'a, C> {
 enum Progress<'a, C> {
     /// Its program runs, or its end has not been looked at yet.
     Runs(Running<'a, C>),
-    /// It has ended, or could not be started. This is its result.
-    Over(u8),
+    /// It has ended, or could not be started.
+    Over {
+        /// Its result.
+        result: u8,
+        /// Whether it was a Unix program.
+        was_unix: bool,
+    },
 }
 
 impl<C> Progress<'_, C> {
     /// Returns the number of the program if it runs.
     const fn program(&self) -> Option<ProgramNumber> {
         match self {
-            Self::Runs(running) => Some(running.program),
-            Self::Over(_) => None,
+            Self::Runs(running) => Some(running.started.program),
+            Self::Over { .. } => None,
+        }
+    }
+
+    /// Returns whether it is a Unix program that runs, which may handle Ctrl+C.
+    const fn is_unix(&self) -> bool {
+        match self {
+            Self::Runs(running) => running.started.is_unix,
+            Self::Over { .. } => false,
+        }
+    }
+
+    /// Returns whether it is one that has never run.
+    const fn failed(result: u8) -> Self {
+        Self::Over {
+            result,
+            was_unix: false,
         }
     }
 }
@@ -184,39 +205,48 @@ impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
     ) -> Progress<'a, C> {
         let (words, mut opened) = match self.prepare(command, words) {
             Ok(prepared) => prepared,
-            Err(result) => return Progress::Over(result),
+            Err(result) => return Progress::failed(result),
         };
         let own = self.command.streams();
         // A redirection counts more than a pipe.
         let place = |file: Option<Stream<'_, C>>, pipe: Option<_>, own| {
             file.map_or(pipe.or(own), name_of_file)
         };
-        let streams = Streams {
-            stdin: place(opened.stdin, ends.stdin, own.stdin),
-            stdout: place(opened.stdout, ends.stdout, own.stdout),
-            stderr: place(opened.stderr, None, own.stderr),
+        let given = Given {
+            appends_stdout: opened.appends_stdout,
+            appends_stderr: opened.appends_stderr,
+            streams: Streams {
+                stdin: place(opened.stdin, ends.stdin, own.stdin),
+                stdout: place(opened.stdout, ends.stdout, own.stdout),
+                stderr: place(opened.stderr, None, own.stderr),
+            },
         };
         let name = words.first().cloned().unwrap_or_default();
-        let program = match self.start(&words, command.permissions, &streams, share) {
-            Ok(program) => program,
+        let started = match self.start(&words, command.permissions, &given, share) {
+            Ok(started) => started,
             Err(problem) => {
                 self.complain(opened.stderr, format_args!("{name}: {problem}"));
                 opened.close();
-                return Progress::Over(problem.result());
+                return Progress::failed(problem.result());
             }
         };
         // The shell may still need this one.
         let stderr = opened.stderr.take();
         opened.close();
+        let is_unix = started.is_unix;
         let mut running = Progress::Runs(Running {
-            program,
+            started,
             name,
-            streams,
+            streams: given.streams,
             stderr,
         });
         let root = self.command.root();
+        let program = started.program;
         match root.watch(program) {
-            Ok(()) => return running,
+            Ok(()) => {
+                share.has_unix |= is_unix;
+                return running;
+            }
             // It has ended already.
             Err(Failure::Error(Error::NotFound)) => {}
             // Nobody would say when it ends, so it must not go on.
@@ -229,10 +259,13 @@ impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
     }
 
     /// Waits until all programs have ended by themselves, or stops them if somebody presses
-    /// Ctrl+C or Ctrl+\. The result is that of the last command.
+    /// Ctrl+C or Ctrl+\. Unix programs only get a signal for Ctrl+C, and can go on. The result is
+    /// that of the last command.
     fn wait_for_all(&mut self, mut all: Vec<Progress<'a, C>>) -> After {
         let mut stop = None;
         let mut was_stopped = false;
+        // Whether a Unix program has got the signal for Ctrl+C.
+        let mut was_told = false;
         while all.iter().any(|one| one.program().is_some()) {
             match self.command.root().next_gone() {
                 Ok(Some(gone)) => {
@@ -244,27 +277,73 @@ impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
                     continue;
                 }
                 Ok(None) => {
-                    stop = self.next_stop();
-                    if stop.is_none() && self.signals.wait().is_ok() {
-                        continue;
+                    let new = self.next_stop();
+                    stop = new.or(stop);
+                    match new {
+                        None => {
+                            if self.signals.wait().is_ok() {
+                                continue;
+                            }
+                        }
+                        Some(Stop::CtrlC) if all.iter().any(Progress::is_unix) => {
+                            was_told = true;
+                            was_stopped |= self.interrupt_all(&mut all);
+                            continue;
+                        }
+                        Some(_) => {}
                     }
                 }
                 // Nobody would say when they end, so they must not go on.
                 Err(_) => {}
             }
-            was_stopped = self.stop_all(&mut all, stop);
+            was_stopped |= self.stop_all(&mut all, stop);
         }
-        let result = match all.last() {
-            Some(Progress::Over(result)) => *result,
-            _ => NOT_STARTED,
+        let (result, ends_with_unix) = match all.last() {
+            Some(Progress::Over { result, was_unix }) => (*result, *was_unix),
+            _ => (NOT_STARTED, false),
         };
+        // Ctrl+C has ended these too, although the shell has only told them.
+        let is_interrupted = |one: &Progress<'_, C>| {
+            matches!(
+                one,
+                Progress::Over {
+                    result: INTERRUPTED,
+                    was_unix: true
+                }
+            )
+        };
+        was_stopped |= was_told && all.iter().any(is_interrupted);
         // Also if somebody has pressed it and the programs were faster.
         match stop.or_else(|| self.next_stop()) {
+            // It can have handled Ctrl+C, and only its result says so.
+            Some(Stop::CtrlC) if ends_with_unix && result != INTERRUPTED => After::Next(result),
             // As in bash, this is the result even if the last program had ended before.
             Some(Stop::CtrlC) if was_stopped => After::StopLine(INTERRUPTED),
+            // All that still ran have handled it.
+            Some(Stop::CtrlC) if was_told => After::Next(result),
             Some(Stop::CtrlC) => After::StopLine(result),
             _ => After::Next(result),
         }
+    }
+
+    /// Tells the Unix programs of Ctrl+C, and stops all others. Returns whether there was one of
+    /// those that has not ended by itself meanwhile.
+    fn interrupt_all(&self, all: &mut [Progress<'a, C>]) -> bool {
+        let unix = all.iter().filter(|one| one.is_unix());
+        let unix: Vec<_> = unix.filter_map(Progress::program).collect();
+        self.interrupt(&unix);
+        let is_other = |one: &&mut Progress<'a, C>| !one.is_unix();
+        for one in all.iter_mut().rev().filter(is_other) {
+            if let Some(program) = one.program() {
+                // As in `stop_all`.
+                let _ = self.command.root().stop(program);
+            }
+        }
+        let mut was_stopped = false;
+        for one in all.iter_mut().filter(is_other) {
+            was_stopped |= self.clean_up(one, Some(Stop::CtrlC)) == Some(Ending::Stopped);
+        }
+        was_stopped
     }
 
     /// Stops all programs that still run. `stop` says why. Returns whether there was one that
@@ -291,13 +370,15 @@ impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
             return None;
         };
         let Running {
-            program,
+            started,
             name,
             streams,
             stderr,
         } = running;
+        let program = &started.program;
+        let was_unix = started.is_unix;
         // Before everything else, because others may wait for this.
-        self.take_back(*program, streams);
+        self.take_back(*started, streams);
         let root = self.command.root();
         // This does not take long any more.
         let ending = root.wait(*program);
@@ -319,7 +400,7 @@ impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
             // As in `close`.
             let _ = stderr.close();
         }
-        *one = Progress::Over(result);
+        *one = Progress::Over { result, was_unix };
         ending.ok()
     }
 

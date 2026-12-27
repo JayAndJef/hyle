@@ -54,7 +54,7 @@ impl Typing {
         signals: &mut impl Signals,
         print: impl Fn(&str) -> Result<(), Failure>,
     ) -> Result<Typed, Failure> {
-        // A name in the prompt can have characters that the terminal does not show.
+        // A name in the prompt can have characters that would control the terminal.
         let visible = |character: char| {
             if character.is_control() {
                 '?'

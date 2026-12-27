@@ -4,18 +4,19 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use protocol::files::{EntryKind, NOT_A_FOLDER, Rights, SERVICE};
+use protocol::files::{How, IS_A_FOLDER, NOT_A_FOLDER, Place, Rights, SERVICE, TOO_MANY_LINKS};
 use protocol::memory::{Limit, PAGE_SIZE};
 use protocol::network;
 use protocol::programs::{Permission, Priority};
 use protocol::start_page::Streams;
-use protocol::{Error, Failure, Name, ProgramNumber, clock, log, pipes, power};
-use runtime::root::{Loaded, MarkError, RootCalls, Settings, StartError};
+use protocol::{Error, Failure, Name, ProgramNumber, clock, log, pipes, power, random};
+use runtime::files::Opened;
+use runtime::root::{Loaded, MarkError, RootCalls, Settings, StartError, is_unix};
 
-use crate::PROGRAMS;
 use crate::allow::Permissions;
 use crate::ending::Problem;
 use crate::running::{Shell, Signals};
+use crate::{FOLDERS, PROGRAMS};
 
 /// The most Pages that a program gets.
 const MAX_PAGES: u64 = 16_384;
@@ -47,7 +48,7 @@ const EXTRAS: [(&str, Extra); 9] = [
     ("fetch", Extra::Network),
 ];
 
-/// How much memory each program of a pipeline gets.
+/// What the programs of a pipeline share: the memory, and who is in front at the terminal.
 ///
 /// All of them together get half of what the shell has left, in equal parts. The shell reads the
 /// file of a program into its own memory first, and may need more for that than before. So this
@@ -60,6 +61,8 @@ pub struct Share {
     given: u64,
     /// The most Pages for the next one. None gets more than one before it.
     most: u64,
+    /// Whether a Unix program is among those that run. The first one is in front.
+    pub(crate) has_unix: bool,
 }
 
 impl Share {
@@ -69,6 +72,7 @@ impl Share {
             commands: u64::try_from(commands).unwrap_or(u64::MAX),
             given: 0,
             most: MAX_PAGES,
+            has_unix: false,
         }
     }
 
@@ -83,19 +87,40 @@ impl Share {
     }
 }
 
-/// A file that can be tried as a program.
-struct Found {
-    /// Its path.
+/// The streams of a new program.
+#[derive(Clone, Copy, Default)]
+pub struct Given {
+    /// Which ones they are.
+    pub streams: Streams,
+    /// Whether everything goes to the end of the file for `stdout`.
+    pub appends_stdout: bool,
+    /// The same for `stderr`.
+    pub appends_stderr: bool,
+}
+
+/// A program that has been started.
+#[derive(Clone, Copy)]
+pub struct Started {
+    /// Its number.
+    pub program: ProgramNumber,
+    /// Whether it is a Unix program, which can handle Ctrl+C.
+    pub is_unix: bool,
+}
+
+/// A file that can be tried as a program. The shell uses its path only once, to open it. All that
+/// it finds out later is about this open file, so nobody can exchange it in between.
+struct Found<'a, C> {
+    /// Its path, for the name in lists.
     path: String,
-    /// Its size in bytes.
-    size: u64,
-    /// Whether it lies in `/bin`. Otherwise its program is untrusted.
+    /// The open file.
+    opened: Opened<'a, C>,
+    /// Whether it lies in `/bin` or `/usr`. Otherwise its program is untrusted.
     is_trusted: bool,
     /// What it gets besides the usual.
     extra: Option<Extra>,
 }
 
-impl<C: RootCalls, S: Signals> Shell<'_, C, S> {
+impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
     /// Starts the program that the first word names. If something fails, nothing of it is left.
     ///
     /// # Errors
@@ -104,83 +129,89 @@ impl<C: RootCalls, S: Signals> Shell<'_, C, S> {
         &self,
         words: &[String],
         permissions: Permissions,
-        streams: &Streams,
+        given: &Given,
         share: &mut Share,
-    ) -> Result<ProgramNumber, Problem> {
+    ) -> Result<Started, Problem> {
         let found = self.find(words.first().map_or("", String::as_str))?;
-        let loaded = self.load(&found, share)?;
+        let loaded = self.load(&found, share);
+        // It fails only if the server has ended, and the stream with it.
+        let _ = found.opened.stream.close();
+        let (loaded, is_unix) = loaded?;
         let program = loaded.program;
+        let started = Started { program, is_unix };
         self.allow_network(program, &found, permissions)
-            .and_then(|()| self.finish(&loaded, &found, words, streams))
+            .and_then(|()| self.finish(&loaded, &found, words, given, is_unix, share.has_unix))
             .inspect_err(|_| {
                 let root = self.command.root();
                 // Both fail only if the root program has forgotten it already.
                 let _ = root.stop(program);
                 let _ = root.wait(program);
-                self.take_back(program, streams);
+                self.take_back(started, &given.streams);
             })?;
-        Ok(program)
+        Ok(started)
     }
 
-    /// Finds the file of a command.
-    fn find(&self, name: &str) -> Result<Found, Problem> {
-        let is_path = name.contains('/');
-        let path = if is_path {
-            name.into()
-        } else {
-            format!("{PROGRAMS}/{name}")
-        };
-        let found = match self.files.look_up(&path) {
-            Ok(found) => found,
-            Err(Failure::Error(Error::NotFound)) if is_path => return Err(Problem::NoFile),
-            // Such as a name that no file can have.
-            Err(Failure::Error(Error::NotFound | Error::InvalidArgument(_))) if !is_path => {
-                return Err(Problem::NoCommand);
-            }
-            Err(Failure::Error(error)) if error == NOT_A_FOLDER => {
-                return Err(Problem::NoProgram("a part of the path is not a folder"));
-            }
-            Err(failure) => return Err(Problem::Failed("the file cannot be found", failure)),
-        };
-        if found.kind == EntryKind::Folder {
-            // For a name alone, bash also looks only for files.
-            return Err(if is_path {
-                Problem::NoProgram("is a folder")
-            } else {
-                Problem::NoCommand
-            });
+    /// Finds the file of a command, and opens it.
+    fn find(&self, name: &str) -> Result<Found<'a, C>, Problem> {
+        if name.contains('/') {
+            return match self.files.open(name, How::Read) {
+                Ok(opened) => self.judge(name.into(), opened),
+                Err(Failure::Error(Error::NotFound)) => Err(Problem::NoFile),
+                Err(Failure::Error(error)) if error == NOT_A_FOLDER => {
+                    Err(Problem::NoProgram("a part of the path is not a folder"))
+                }
+                Err(Failure::Error(error)) if error == IS_A_FOLDER => {
+                    Err(Problem::NoProgram("is a folder"))
+                }
+                Err(failure) => Err(Problem::Failed("the file cannot be found", failure)),
+            };
         }
-        // A path can be written in many ways, such as `../bin/ps`. Only the number shows that it
-        // is the same file. No file has two names, so the last part must be the same too.
-        let last = path.rsplit('/').next().unwrap_or_default();
-        let trusted = format!("{PROGRAMS}/{last}");
-        // If this fails, nobody knows whether it is the same file. So it does not count as one.
-        let is_trusted = trusted == path
-            || self
-                .files
-                .look_up(&trusted)
-                .is_ok_and(|other| other.number == found.number);
-        if !is_trusted {
-            return Ok(Found {
-                path,
-                size: found.size,
-                is_trusted,
-                extra: None,
-            });
+        for folder in FOLDERS {
+            let path = format!("{folder}/{name}");
+            match self.files.open(&path, How::Read) {
+                Ok(opened) => return self.judge(path, opened),
+                // Such as a name that no file can have. Bash also looks only for files.
+                Err(Failure::Error(Error::NotFound | Error::InvalidArgument(_))) => {}
+                // The same goes for a circle of links.
+                Err(Failure::Error(NOT_A_FOLDER | IS_A_FOLDER | TOO_MANY_LINKS)) => {}
+                Err(failure) => {
+                    return Err(Problem::Failed("the file cannot be found", failure));
+                }
+            }
         }
-        let extra = EXTRAS.iter().find(|(name, _)| *name == last);
-        let extra = extra.map(|(_, extra)| *extra);
+        Err(Problem::NoCommand)
+    }
+
+    /// Finds out what an open file may get as a program, by its place and its number.
+    fn judge(&self, path: String, opened: Opened<'a, C>) -> Result<Found<'a, C>, Problem> {
+        let details = match self.files.look_at_stream(opened.stream) {
+            Ok(details) => details,
+            Err(failure) => {
+                let _ = opened.stream.close();
+                return Err(Problem::Failed("the file cannot be found", failure));
+            }
+        };
+        // Its path can end with another name, because of a link.
+        let is_file = |name: &str| {
+            let there = self.files.look_up(&format!("{PROGRAMS}/{name}"));
+            // If this fails, nobody knows whether it is the same file. So it does not count as one.
+            there.is_ok_and(|there| there.number.get() == details.number)
+        };
+        let extra = match details.place {
+            Place::Bin => EXTRAS.iter().find(|(name, _)| is_file(name)),
+            _ => None,
+        };
         Ok(Found {
-            // From here on, only the path that nobody but `init` can change is used.
-            path: trusted,
-            size: found.size,
-            is_trusted,
-            extra,
+            path,
+            opened,
+            is_trusted: matches!(details.place, Place::Bin | Place::Usr),
+            extra: extra.map(|(_, extra)| *extra),
         })
     }
 
-    /// Makes a new program from its file, with the services that it may use.
-    fn load(&self, found: &Found, share: &mut Share) -> Result<Loaded, Problem> {
+    /// Makes a new program from its file, with the services that it may use. Also returns whether it
+    /// is a Unix program.
+    fn load(&self, found: &Found<'a, C>, share: &mut Share) -> Result<(Loaded, bool), Problem> {
         let memory = |failure| Problem::Failed("cannot be started", failure);
         let left = || -> Result<u64, Failure> {
             let usage = self.command.root().usage()?;
@@ -188,13 +219,13 @@ impl<C: RootCalls, S: Signals> Shell<'_, C, S> {
         };
         // The shell needs the file in its own memory for a moment, and while the heap grows, up
         // to three times as much. A large file that is no program must not end the shell.
-        if found.size.div_ceil(PAGE_SIZE) > left().map_err(memory)? / 4 {
+        if found.opened.size.div_ceil(PAGE_SIZE) > left().map_err(memory)? / 4 {
             return Err(Problem::Failed(
                 "the file is too large",
                 Error::OutOfMemory.into(),
             ));
         }
-        let file = self.files.read_all(&found.path);
+        let file = self.files.read_rest(&found.opened);
         let file = file.map_err(|failure| Problem::Failed("cannot be read", failure))?;
 
         let pages = share.next(left().map_err(memory)?);
@@ -209,6 +240,10 @@ impl<C: RootCalls, S: Signals> Shell<'_, C, S> {
         if let Some(Extra::Service(extra)) = found.extra {
             services.push((name(extra)?, Permission::Connect));
         }
+        let is_unix = is_unix(&file);
+        if is_unix {
+            services.push((name(random::SERVICE)?, Permission::Connect));
+        }
         let settings = Settings {
             limit: Limit::new(pages).ok_or_else(too_little)?,
             priority: Priority::new(PRIORITY).ok_or_else(too_little)?,
@@ -216,12 +251,13 @@ impl<C: RootCalls, S: Signals> Shell<'_, C, S> {
             services: &services,
         };
         let loaded = self.command.root().load(&file, &settings);
-        loaded.map_err(|error| match error {
+        let loaded = loaded.map_err(|error| match error {
             StartError::Failed(failure) => memory(failure),
             StartError::Damaged(_) | StartError::TooManyEntries | StartError::OutsideMemory => {
                 Problem::NoProgram("is not a program")
             }
-        })
+        })?;
+        Ok((loaded, is_unix))
     }
 
     /// Lets a new program use the network, as far as its file or the line says so. It does not
@@ -229,7 +265,7 @@ impl<C: RootCalls, S: Signals> Shell<'_, C, S> {
     fn allow_network(
         &self,
         program: ProgramNumber,
-        found: &Found,
+        found: &Found<'a, C>,
         permissions: Permissions,
     ) -> Result<(), Problem> {
         let connects = permissions.network || found.extra == Some(Extra::Network);
@@ -253,13 +289,16 @@ impl<C: RootCalls, S: Signals> Shell<'_, C, S> {
         Ok(())
     }
 
-    /// Gives a new program all that it gets besides its file, and lets it run.
+    /// Gives a new program all that it gets besides its file, and lets it run. `has_front` says
+    /// whether another one is in front at the terminal already.
     fn finish(
         &self,
         loaded: &Loaded,
-        found: &Found,
+        found: &Found<'a, C>,
         words: &[String],
-        streams: &Streams,
+        given: &Given,
+        is_unix: bool,
+        has_front: bool,
     ) -> Result<(), Problem> {
         let root = self.command.root();
         let program = loaded.program;
@@ -281,23 +320,33 @@ impl<C: RootCalls, S: Signals> Shell<'_, C, S> {
         self.files
             .let_into(program, "/", ".", Rights::ReadWrite)
             .map_err(|failure| Problem::Failed("cannot use the current folder", failure))?;
+        let streams = &given.streams;
         for stream in [streams.stdin, streams.stdout, streams.stderr] {
             if let Some(stream) = self.command.stream(stream) {
                 stream.let_in(program).map_err(failed)?;
             }
         }
-        let words = words.iter().map(String::as_str);
-        let argument = root.give_words(loaded, streams, words).map_err(failed)?;
+        let argument = if is_unix {
+            self.prepare_unix(loaded, words, given, has_front)
+        } else {
+            let words = words.iter().map(String::as_str);
+            root.give_words(loaded, streams, words)
+        };
+        let argument = argument.map_err(failed)?;
         root.begin(program, loaded.start, argument).map_err(failed)
     }
 
     /// Ends all admissions that a program has not used, at every server where it had some.
-    pub(crate) fn take_back(&self, program: ProgramNumber, streams: &Streams) {
+    pub(crate) fn take_back(&self, Started { program, is_unix }: Started, streams: &Streams) {
         // It fails only if the server has ended, and with it all admissions.
         let _ = self.files.link().take_back(program);
         let streams = [streams.stdin, streams.stdout, streams.stderr];
-        for stream in streams.into_iter().flatten() {
-            if let Ok(link) = self.command.link(stream.service) {
+        let mut services: Vec<Name> = streams.iter().flatten().map(|one| one.service).collect();
+        if is_unix {
+            services.push(self.terminal_name);
+        }
+        for service in services {
+            if let Ok(link) = self.command.link(service) {
                 let _ = link.take_back(program);
             }
         }

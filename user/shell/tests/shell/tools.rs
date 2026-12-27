@@ -5,16 +5,19 @@ use std::fmt::Write as _;
 
 use pipes::REPLIES;
 use protocol::pipes::{NO_READER, NO_READER_CODE, SERVICE};
+use protocol::programs::{Ending, Recipients, Signal, SignalSet, StartAddress};
 use protocol::start_page;
 use protocol::streams::{self, Answer, Request};
-use protocol::terminal::Stop;
-use protocol::{Failure, Name};
+use protocol::terminal::{Mode, Stop};
+use protocol::{Failure, Name, ProgramNumber};
 use runtime::command::Command;
 use runtime::files::Files;
 use runtime::links::Link;
+use runtime::root::Root;
 use runtime::stand_in::{Node, Pending};
+use runtime::terminal::Terminal;
 
-use crate::stand_ins::{Pipes, World, name};
+use crate::stand_ins::{Pipes, SHELL, TERMINAL_NAME, World, name, number as program_number};
 
 /// What a tool has done in one step.
 pub enum Step {
@@ -42,6 +45,83 @@ enum Then {
     Sleep,
     /// Hangs until somebody presses this key.
     Hang(Stop),
+    /// Waits for ever.
+    Wait,
+    /// Prints a line for each signal, and ends with this code after so many of them.
+    Catch(usize, u64),
+    /// Prints a line for each signal, and ends with this code when its own program has ended.
+    Child(ProgramNumber, u64),
+}
+
+/// The signal of Ctrl+C.
+const INTERRUPT: u64 = 2;
+
+/// Starts a copy of the caller, which waits for ever. Returns its number.
+fn fork(root: &Root<Node<'_, '_>>, has_own_group: bool) -> Result<ProgramNumber, Failure> {
+    let (child, mut next) = root.copy(None)?;
+    while let Some(address) = next {
+        next = root.copy(Some((child, address)))?.1;
+    }
+    if has_own_group {
+        root.set_group(Some(child), None)?;
+    }
+    // It does not handle the signals that the caller handles.
+    root.handle(SignalSet::EMPTY, Some(child))?;
+    root.begin(child, StartAddress::new(0x40_0000).unwrap(), 0)?;
+    Ok(child)
+}
+
+/// Does the first part of what a Unix program with one of these names does. They handle
+/// Ctrl+C. `count` is the first argument, and `code` the second one.
+fn start_unix(
+    command: &Command<Node<'_, '_>>,
+    own: ProgramNumber,
+    kind: &str,
+    count: usize,
+    code: u64,
+) -> Result<Then, Failure> {
+    let root = command.root();
+    let terminal = Terminal::new(command.link(name(TERMINAL_NAME))?);
+    root.handle(SignalSet::of(Signal::new(INTERRUPT).unwrap()), None)?;
+    Ok(match kind {
+        "catch" => Then::Catch(count, code),
+        // Its program is in its own group.
+        "family" => Then::Child(fork(root, false)?, code),
+        // Its program has a group of its own, which is in front, as in `bash`.
+        "job" => {
+            let child = fork(root, true)?;
+            terminal.set_front(Some(child))?;
+            Then::Child(child, code)
+        }
+        // The same, but this program has ended already.
+        "gone" => {
+            let child = fork(root, true)?;
+            terminal.set_front(Some(child))?;
+            root.send_signal(Recipients::Program(child.get()), Some(Signal::KILL))?;
+            root.wait_now(Some(child), false)?;
+            Then::Catch(count, code)
+        }
+        // Puts something in front that is no group of its own.
+        "front" => {
+            let group = match count {
+                0 => None,
+                // The shell itself.
+                1 => Some(program_number(SHELL)),
+                // The number of nobody, and the one of a program that is not the shell's.
+                2 => Some(program_number(999_999)),
+                _ => Some(program_number(1)),
+            };
+            terminal.set_front(group)?;
+            Then::Catch(1, code)
+        }
+        // Leaves the terminal in an unusual state.
+        "raw" => {
+            terminal.set_mode(Mode::from_number(0).unwrap(), 7)?;
+            terminal.set_front(Some(own))?;
+            Then::End(code)
+        }
+        _ => panic!("there is no u-{kind}"),
+    })
 }
 
 /// A request to the server for pipes that has no answer yet.
@@ -75,7 +155,17 @@ impl<'w, 'a> Tool<'w, 'a> {
         let mut out = Vec::new();
         let first = words.get(1);
         let count = || first.map_or(0, |word| word.parse().unwrap());
-        let then = match words[0].rsplit('/').next().unwrap() {
+        let file = words[0].rsplit('/').next().unwrap();
+        // Most Unix programs do the same as one for Hyle.
+        let kind = file.strip_prefix("u-").unwrap_or(file);
+        let then = match kind {
+            "wait" | "stay" => Then::Wait,
+            "catch" | "family" | "job" | "gone" | "front" | "raw" if kind != file => {
+                let code = words.get(2).map_or(0, |word| word.parse().unwrap());
+                let own = program_number(number);
+                // Without its requests, it can do nothing.
+                start_unix(&command, own, kind, count(), code).unwrap_or(Then::End(99))
+            }
             // Prints files.
             "cat" if first.is_some() => {
                 let files = Files::new(command.link(name("files")).unwrap());
@@ -191,11 +281,47 @@ impl<'w, 'a> Tool<'w, 'a> {
                 self.out = b"y\n".repeat(20_000);
                 Step::Moved
             }
+            Then::Wait => Step::Waits,
+            Then::Catch(left, code) => {
+                if !self.has_signal() {
+                    return Step::Waits;
+                }
+                self.then = match left {
+                    0 | 1 => Then::End(code),
+                    left => Then::Catch(left - 1, code),
+                };
+                Step::Moved
+            }
+            Then::Child(child, code) => {
+                if self.has_signal() {
+                    return Step::Moved;
+                }
+                let Ok(Some((_, ending))) = self.command.root().wait_now(Some(child), false) else {
+                    return Step::Waits;
+                };
+                let how = match ending {
+                    Ending::Signalled(signal) => format!("signal {}", signal.get()),
+                    ending => format!("{ending:?}"),
+                };
+                self.out.extend(format!("child: {how}\n").bytes());
+                self.then = Then::End(code);
+                Step::Moved
+            }
             Then::Hang(stop) => {
                 world.terminal.server().stop = Some(stop);
                 Step::Waits
             }
         }
+    }
+
+    /// Fetches a signal that waits, and says so.
+    fn has_signal(&mut self) -> bool {
+        let signal = self.command.root().next_signal(SignalSet(u64::MAX));
+        let Ok((Some(signal), _)) = signal else {
+            return false;
+        };
+        self.out.extend(format!("got {}\n", signal.get()).bytes());
+        true
     }
 
     /// Ends after an error. A real tool would also print it.

@@ -15,7 +15,7 @@ use runtime::streams::{Stream, Writer};
 use runtime::terminal::Terminal;
 
 use crate::ending::{INTERRUPTED, NOT_STARTED};
-use crate::language::{self, Output, Redirection, RedirectionKind, Refusal, parse};
+use crate::language::{self, Output, Pipeline, Redirection, RedirectionKind, Refusal, parse};
 use crate::names::{ALLOW, BUILT_IN, belongs_to_bash, is_program, runs_only_alone};
 use crate::reason;
 use crate::replace::{TooLong, replace, replace_name};
@@ -81,6 +81,10 @@ pub(crate) struct Opened<'a, C> {
     pub(crate) stdout: Option<Stream<'a, C>>,
     /// The one for `2>` or `2>>`.
     pub(crate) stderr: Option<Stream<'a, C>>,
+    /// Whether that for `stdout` is from `>>`.
+    pub(crate) appends_stdout: bool,
+    /// Whether that for `stderr` is from `2>>`.
+    pub(crate) appends_stderr: bool,
 }
 
 impl<C: RootCalls> Opened<'_, C> {
@@ -185,7 +189,15 @@ impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
         // Once for the whole line. The terminal forgets a Ctrl+C at this moment, and one between
         // two commands must not get lost. If it fails, the terminal has ended.
         let _ = self.terminal.set_way(Way::Lines);
-        for pipeline in &pipelines {
+        let code = self.run_pipelines(&pipelines);
+        // A Unix program can have left another mode.
+        self.reset_terminal();
+        code
+    }
+
+    /// Runs those pipelines of a line whose condition is met. Returns a code if the shell is to end.
+    fn run_pipelines(&mut self, pipelines: &[Pipeline]) -> Option<u8> {
+        for pipeline in pipelines {
             if !pipeline.condition.fits(self.last) {
                 continue;
             }
@@ -255,6 +267,8 @@ impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
             stdin: None,
             stdout: None,
             stderr: None,
+            appends_stdout: false,
+            appends_stderr: false,
         };
         for Redirection { kind, name } in redirections {
             let name = replace_name(name, self.last);
@@ -269,10 +283,17 @@ impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
                 RedirectionKind::Replace(output) => (write(false), Some(output)),
                 RedirectionKind::Append(output) => (write(true), Some(output)),
             };
+            let appends = matches!(kind, RedirectionKind::Append(_));
             let place = match output {
                 None => &mut opened.stdin,
-                Some(Output::Stdout) => &mut opened.stdout,
-                Some(Output::Stderr) => &mut opened.stderr,
+                Some(Output::Stdout) => {
+                    opened.appends_stdout = appends;
+                    &mut opened.stdout
+                }
+                Some(Output::Stderr) => {
+                    opened.appends_stderr = appends;
+                    &mut opened.stderr
+                }
             };
             match self.files.open(&name, how) {
                 Ok(file) => {
