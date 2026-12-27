@@ -126,6 +126,10 @@ pub const TOO_MANY_LINKS: Error = own_error(109);
 /// Through how many links a path can lead.
 pub const MAX_LINKS: usize = 40;
 
+/// The most names on a way, together with those in the targets of links. `.` and `..` count too.
+/// More is [`TOO_MANY_LINKS`]. A path without links cannot have so many.
+pub const MAX_NAMES: usize = 1_024;
+
 /// How many Pages the buffer has in most cases.
 pub const BUFFER_PAGES: u64 = 16;
 

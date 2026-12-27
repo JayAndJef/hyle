@@ -923,3 +923,21 @@ fn a_link_makes_no_path_longer_than_4096_bytes() {
     // How a path is written does not matter, only where it leads.
     assert!(init.look_up("/top/top/top").is_ok());
 }
+
+/// "At most 1,024 names, together with those in the targets of links."
+#[test]
+fn a_way_has_at_most_1024_names() {
+    let root = StandIn::root();
+    let world = World::new(&root, 200);
+    let init = world.init();
+    init.make_folder("/a").unwrap();
+    init.fill("/f", b"abc");
+    // The target has 200 names, and leads back to the top.
+    init.make_link(&"a/../".repeat(100), "/x").unwrap();
+    assert_eq!(init.contents("/x/f"), b"abc");
+    // The link itself is a name too, so these are 5 * 201 + 18 + 1.
+    let way = format!("/x/x/x/x/x/{}", "./".repeat(18));
+    assert_eq!(init.contents(&format!("{way}f")), b"abc");
+    following_fails(&init, &format!("{way}./f"), TOO_MANY_LINKS);
+    following_fails(&init, "/x/x/x/x/x/x", TOO_MANY_LINKS);
+}
