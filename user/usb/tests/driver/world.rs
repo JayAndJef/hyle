@@ -98,6 +98,13 @@ fn model(device: &Device) -> u16 {
     u16::from_le_bytes([device.description[10], device.description[11]])
 }
 
+impl Drop for World {
+    /// The next computer of this test can use the memory again.
+    fn drop(&mut self) {
+        self.root.server().give_memory_back();
+    }
+}
+
 impl World {
     /// Returns when something happens next.
     fn due(&self) -> Option<u64> {

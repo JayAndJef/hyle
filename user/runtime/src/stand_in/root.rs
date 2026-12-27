@@ -44,9 +44,10 @@
 //! ```
 
 use std::boxed::Box;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ptr::NonNull;
+use std::thread_local;
 use std::vec;
 use std::vec::Vec;
 
@@ -108,6 +109,11 @@ const FOR_DEVICES: u64 = 0x1000_0000;
 /// Memory for the addresses of a program from one multiple of 16 MiB to the next. It exists
 /// until the test ends, so that every pointer stays valid.
 type Area = &'static [Cell<u8>];
+
+thread_local! {
+    /// The areas from [`RootStandIn::give_memory_back`].
+    static USED: RefCell<Vec<Area>> = const { RefCell::new(Vec::new()) };
+}
 
 /// A Page that a program has.
 #[derive(Clone, Copy, Debug)]
@@ -452,6 +458,14 @@ impl RootStandIn {
         })
     }
 
+    /// Gives the memory of all programs to the next stand-in of this Thread that needs some. A test
+    /// with thousands of stand-ins otherwise needs gigabytes. Nobody may use the memory of these
+    /// programs any more.
+    pub fn give_memory_back(&mut self) {
+        let areas = std::mem::take(&mut self.areas);
+        USED.with_borrow_mut(|used| used.extend(areas.into_values()));
+    }
+
     /// Returns whether a program may have RAM for a device.
     #[must_use]
     pub fn has_device(&self, program: ProgramNumber) -> bool {
@@ -619,6 +633,10 @@ impl RootStandIn {
         let place = usize::try_from(address % size).unwrap_or(0);
         let area = self.areas.entry((program, address / size));
         let area = area.or_insert_with(|| {
+            // Whoever gets Pages gets them full of zeros, also if they were in use before.
+            if let Some(area) = USED.with_borrow_mut(Vec::pop) {
+                return area;
+            }
             // One Page more, so that a multiple of 4,096 is in the first one.
             let length = usize::try_from(size).unwrap_or(0) + PAGE;
             let bytes = Box::leak(vec![0; length].into_boxed_slice());
