@@ -110,13 +110,13 @@ Error: the caller is no user of the stream: `NotFound`.
 | Request | The stream | The program | 0 | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-The server does not check whether there is such a program, because it cannot. Admitting the same program twice changes nothing.
+This also succeeds if there is no such program, or if the caller has not created it. Then the server keeps nothing, because the admission could never count. Admitting the same program twice changes nothing.
 
 Errors, in order:
 
 1. The program is 0 or above 2^48 − 1, or is the caller: `InvalidArgument` with 2.
 2. The caller is no user of the stream: `NotFound`.
-3. The caller has 256 admissions waiting at this server, or the server has nearly no memory left: `LimitReached`.
+3. The caller has 256 admissions waiting at this server, the server has nearly no memory left, or it watches 256 programs already: `LimitReached`.
 
 ## take_back
 
@@ -155,7 +155,7 @@ A signal is no promise: somebody else can have read the bytes before the program
 
 ## read_now and write_now
 
-The words and errors are those of [`read`](#read) and [`write`](#write), with one more at the end: if the server would let the program wait, the answer is [`NotYet`](protocol.md#errors), and never `LimitReached` for this reason.
+The words and errors are those of [`read`](#read) and [`write`](#write), with one more at the end: if the server would let the program wait, the answer is [`NotYet`](protocol.md#errors). So `LimitReached` never means that too many others wait. It only comes if the server has nearly no memory left to remember the question, also without `listen`.
 
 If others wait in `read` for the same stream, the bytes that come next are for them.
 
@@ -170,7 +170,7 @@ If others wait in `read` for the same stream, the bytes that come next are for t
 
 What the program has asked for and what is not ready is remembered. **The other end is gone** for a pipe without a writer or without a reader, and for [a connection](network.md#the-connection-as-a-stream) that has ended. A direction for which the stream is not made is never ready, and is not remembered.
 
-Errors, in order: word 2 is not 1, 2 or 3: `InvalidArgument` with 2. The caller is no user of the stream: `NotFound`.
+Errors, in order: word 2 is not 1, 2 or 3: `InvalidArgument` with 2. The caller is no user of the stream: `NotFound`. The server has nearly no memory left to remember the question: `LimitReached`.
 
 ## listen
 
@@ -179,9 +179,9 @@ Errors, in order: word 2 is not 1, 2 or 3: `InvalidArgument` with 2. The caller 
 | Request | 0 | 0 | 0 | 0 | A Notification with the Write right |
 | Answer | 0 | 0 | 0 | 0 | |
 
-It follows [the rules for signals](protocol.md#hearing-of-something-later). It has nothing to do with a `listen` of the server's own protocol, such as [that of a terminal](terminal.md#listen).
+It follows [the rules for signals](protocol.md#hearing-of-something-later). It has nothing to do with a `listen` of the server's own protocol, such as [that of a terminal](terminal.md#listen). Questions that are open stay if a program calls it again. If one event answers several of them, that is one signal.
 
-Errors, in order: no capability has arrived, or it cannot be signalled: `InvalidArgument` with 5. The server has no room for another client: `LimitReached`.
+Errors, in order: no capability has arrived, or it cannot be signalled: `InvalidArgument` with 5. The server has no room for another client, or 192 others listen already: `LimitReached`. Each one needs a slot in the server, which has 255.
 
 ### Example
 

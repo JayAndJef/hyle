@@ -40,8 +40,8 @@ A line can have 1,024 bytes together with the byte 10, so Enter always fits. Cha
 **By keys:** one program gets every [key](keyboard.md#keys) at once, and the terminal shows nothing by itself. The shell and editors use this. A program asks for it with [`set_keys`](#set_keys), and gets the keys with [`next_key`](#next_key). While it lasts, `read` waits.
 
 - When a program changes to keys, all that was typed and not read becomes keys again: finished lines, the unfinished one, and Ctrl+D. The person sees the text a second time if the program shows it.
-- When that program changes back or ends, the terminal reads by lines again. Keys that it has not fetched count as if they were typed at this moment, also Ctrl+C.
-- So nothing is lost if somebody types ahead. The terminal keeps 4,096 keys that nobody has read, in both ways together. It ignores further ones, apart from Ctrl+C and Ctrl+\ where they stop a program.
+- When that program changes back or ends, the terminal reads as [the mode](#set_mode) says, by lines or as bytes. Keys that it has not fetched count as if they were typed at this moment, also Ctrl+C.
+- So nothing is lost if somebody types ahead. The terminal keeps 4,096 keys that nobody has read, in all three ways together. It ignores further ones, apart from Ctrl+C and Ctrl+\ where they stop a program.
 
 **As bytes** is for Unix programs such as `vim`. [`set_mode`](#set_mode) switches the lines off. Then every key becomes bytes at once, which `read`, `read_now` and `ready` of [streams](streams.md) see. `read` waits only if there are none.
 
@@ -120,20 +120,22 @@ Text is UTF-8. Bytes that are not appear as the character U+FFFD. A character ca
 | `?25h`, `?25l` | Shows or hides the cursor |
 | `?1049h`, `?1049l` | Changes to an empty second screen without scrolling back, and returns to the first, with the cursor and the look from before |
 
-**Some codes have no `[`:** `ESC 7` and `ESC 8` are `s` and `u`. `ESC D` moves the cursor one row down, `ESC M` one row up, and `ESC E` to the start of the next row. At the edge of the region, the region moves. `ESC c` clears the screen, and puts all of it back to its normal state.
+**Some codes have no `[`:** `ESC 7` and `ESC 8` are `s` and `u`. `ESC D` moves the cursor one row down, `ESC M` one row up, and `ESC E` to the start of the next row. At the edge of the region, the region moves. `ESC c` puts everything back to its normal state, clears the screen, and moves the cursor to its start.
 
-**The answers to `n` and `c` come as if somebody had typed them,** and only while the terminal reads as bytes. One that does not fit as a whole is left out. **Those that nobody has read are thrown away** when the terminal stops reading as bytes, or a program changes to keys. So neither a text nor a program that has ended can type anything into a shell.
+**At the edges:** `E` and `F` stop where `A` and `B` do. `u` without `s` before does nothing. The two screens share the region, the place that `s` remembers, and the place of the cursor. `?1049l` on the first screen does nothing.
+
+**The answers to `n` and `c` come as if somebody had typed them,** and only while the terminal reads as bytes. Each byte counts like a key. An answer that does not fit as a whole is left out, and if the mode shows what is typed, it is shown too. **Those that nobody has read are thrown away** when the terminal stops reading as bytes, or a program changes to keys. So neither a text nor a program that has ended can type anything into a shell.
 
 ### The region
 
 Some programs keep a row at the edge, such as `vim` its last one, and move only the rest. The region is these rows, and usually the whole screen.
 
-- It has at least two rows. A code `r` for fewer is ignored.
+- It has at least two rows. A code `r` for fewer is ignored. A last row below the screen counts as the last one of the screen.
 - Going to the next row, by the character 10 or because a row is full, moves the region up if the cursor is in its last row. In the last row of the screen below the region, nothing moves.
 - `L` and `M` do nothing outside the region. `A` and `B` stop at its edge if the cursor is in it, and otherwise at the edge of the screen. `H`, `f` and `d` can leave it.
 - A row that leaves the screen is kept for scrolling back only if the region is the whole screen, and not on the second screen.
 
-Cleared places take the chosen colour behind. It ignores every other code as a whole, also one with more than 32 numbers. A code can be split over several requests. **The normal state:** the cursor is shown, the region is the whole screen, a full row goes on in the next one, the first screen is there with the normal look, and `u` has nothing to return to. The terminal returns to it when the program that has asked for keys ends, when the controller sets the mode, and with [`control`](#control).
+Cleared places take the chosen colour behind. It ignores every other code as a whole, also one with more than 32 numbers. A code can be split over several requests. **The normal state:** the cursor is shown, the region is the whole screen, a full row goes on in the next one, the first screen is there with the normal look, `u` has nothing to return to, and no code is unfinished. The terminal returns to it when the program that has asked for keys ends, when the controller sets the mode, and with [`control`](#control).
 
 ## Operations
 
@@ -162,7 +164,7 @@ None of these waits. Of the requests of [streams](streams.md), only `read` does.
 | Request | The program | 0 | 0 | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-The program is the controller and a user of both streams. The one before is not the controller any more, and loses keys and streams. If it waits in `read`, it gets `NotFound`. Keys that it has not fetched count as typed. **The terminal starts afresh for the new one:** the [mode](#set_mode) is 15, its number and the group in front are 0, and the screen is in its [normal state](#what-can-be-printed). The new program need not exist yet, or be a client.
+The program is the controller and a user of both streams. The one before is not the controller any more, and loses keys and streams. If it waits in `read`, it gets `NotFound`. Keys that it has not fetched count as typed. **The terminal starts afresh for the new one:** the [mode](#set_mode) is 15, its number and the group in front are 0, and the screen is in its [normal state](#what-can-be-printed). The Notification that the old one has sent with [`listen`](#listen) is deleted. Ctrl+C and Ctrl+\ that it has not fetched stay for the new one. The new program need not exist yet, or be a client.
 
 Errors, in order: the program is 0 or above 2^48 − 1: `InvalidArgument` with 1. The caller is not `init`: `NotAllowed`. The terminal has no memory left: `LimitReached`.
 
@@ -175,7 +177,7 @@ Errors, in order: the program is 0 or above 2^48 − 1: `InvalidArgument` with 1
 
 It follows [the rules for signals](protocol.md#hearing-of-something-later). The server signals a program that reads by keys when there is a new key, and also after `set_keys(1)` if keys are there already. It signals the controller when somebody wants to stop the running program.
 
-Errors, in order: no capability has arrived, or it cannot be signalled: `InvalidArgument` with 5. The caller is not a user of stream 1: `NotAllowed`. The terminal has no place left for the capability: `LimitReached`. For the controller, one is always kept.
+Errors, in order: no capability has arrived, or it cannot be signalled: `InvalidArgument` with 5. The caller is not a user of stream 1: `NotAllowed`. The terminal has kept 27 from others already: `LimitReached`. For the controller, one more place is always left.
 
 ## set_keys
 

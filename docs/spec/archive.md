@@ -26,7 +26,7 @@ An entry:
 | 16 to 19 | The length of its name |
 | 20 to 23 | 1 for a file, 2 for a [link](files.md#links), whose contents are its target |
 
-- **A name** has 1 to 255 characters from `!` to `~` in ASCII, so no space. [`files`](files.md#the-tree) takes at most 252 for each part. If one is longer, `init` leaves this file out, and says so in the log. It can have parts with a `/` between two of them, such as `usr/share/awk/a`. No part is empty, `.` or `..`, or has a `:`.
+- **A name** has 1 to 255 characters from `!` to `~` in ASCII, so no space. [`files`](files.md#the-tree) takes at most 252 for each part. It can have parts with a `/` between two of them, such as `usr/share/awk/a`. No part is empty, `.` or `..`, or has a `:`.
 - **The names are in the order of their bytes,** and no two are the same. No name is that of a folder of another one: `usr/a` and `usr/a/b` cannot both be there. So a reader can check all of this in one pass. It is not enough to compare each name with the one before: in `usr/a`, `usr/a-b`, `usr/a/b`, another one lies between.
 - **The target of a link** has 1 to 1,024 bytes of UTF-8, without the byte 0.
 - **Every file starts at a multiple of 4,096.** So a Page never holds parts of two files. The Pages of the archive have no capability, so whoever starts a program copies it into Pages of its own.
