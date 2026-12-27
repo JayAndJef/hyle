@@ -110,7 +110,7 @@ The server remembers both folders as text, from the top of the tree on. If someb
 | Number | Label | Operation | Does |
 |---|---|---|---|
 | 0 | `0x6_0000` | `describe` | [The same for every protocol](protocol.md#operations-that-every-protocol-has) |
-| 1 | `0x6_0001` | `buffer` | The same. The buffer has 64 Pages. If 16 programs have such a large one already, it has 16 |
+| 1 | `0x6_0001` | `buffer` | The same. The buffer has 64 Pages. If 16 programs have such a large one already, or if there is no room for it, it has 16 |
 | 16 | `0x6_0010` | [`open`](#open) | Opens a file as a stream |
 | 17 | `0x6_0011` | [`list`](#list) | Returns what is in a folder |
 | 18 | `0x6_0012` | [`make_folder`](#make_folder) | Makes a folder |
