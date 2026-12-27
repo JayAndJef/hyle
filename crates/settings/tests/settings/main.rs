@@ -2,6 +2,7 @@
 #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
 mod format;
+mod network;
 mod partition;
 mod random;
 mod system;
