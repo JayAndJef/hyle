@@ -300,8 +300,17 @@ impl Peer {
     /// Takes a segment that is no SYN, and answers nothing. Returns whether it needs an answer.
     fn note(&mut self, segment: &Segment, now: u64) -> bool {
         if segment.has(RST) {
-            self.was_reset = true;
-            self.is_gone = true;
+            // It counts only with a number that the other side can know.
+            let counts = self.other_first.map_or_else(
+                || segment.has(ACK) && segment.ack == self.first.wrapping_add(1),
+                |first| {
+                    let place = segment.seq.wrapping_sub(first.wrapping_add(1));
+                    let next = number(self.got.len()) + u32::from(self.has_end);
+                    place.wrapping_sub(next) < number(self.manner.room.max(1))
+                },
+            );
+            self.was_reset |= counts;
+            self.is_gone |= counts;
             return false;
         }
         let first = self.other_first.unwrap().wrapping_add(1);
@@ -625,8 +634,9 @@ impl Lan {
         let times = 1 + usize::from(self.dice.percent(trouble.doubled));
         for _ in 0..times {
             let mut bytes = bytes.clone();
-            if self.dice.percent(trouble.damaged) {
-                let at = self.dice.below(bytes.len());
+            // Only IP has checksums. For the rest, the card looks at that of Ethernet.
+            if self.dice.percent(trouble.damaged) && bytes[12..14] == [8, 0] {
+                let at = 14 + self.dice.below(bytes.len() - 14);
                 bytes[at] ^= 1 << self.dice.below(8);
             }
             let delay = self.dice.below(trouble.delay + 1) as u64;
