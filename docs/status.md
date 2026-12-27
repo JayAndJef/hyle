@@ -56,7 +56,7 @@ A second image boots the kernel with a program that tests the kernel alone.
 | **`fetch` of 4 MiB into a file** | **572 ms** | **427 ms** |
 | `fetch` of 25 bytes | 18 ms | 19 ms |
 
-**What still feels slow is many small files,** with about 12 ms for each, because [each change is stored at once](design/disk-files.md#what-it-costs). A real disk can take longer to store something, and nobody has measured that.
+**What still feels slow is many small files,** with about 12 ms for each. About half of that is waiting, because [each change is stored at once](design/disk-files.md#what-it-costs). A real disk can take longer to store something, and nobody has measured that.
 
 **How long a call takes,** as `cargo xtask measure` shows it in a virtual computer with Zen 4:
 

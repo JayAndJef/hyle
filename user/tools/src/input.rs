@@ -17,7 +17,7 @@ pub const PIECE: usize = 1 << 16;
 
 /// How many bytes `cp`, `cat` and `fetch` write into a file at once: as many as fit into a large
 /// buffer of `files`, and a small one takes them in several requests. On a
-/// disk, storing takes as long for one byte as for all of these.
+/// disk, storing takes nearly as long for one byte as for all of these.
 pub const LARGE_PIECE: usize = 1 << 18;
 
 /// The name of `stdin` where a tool shows the names of files, as on Linux.
