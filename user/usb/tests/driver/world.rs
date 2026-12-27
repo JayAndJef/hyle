@@ -93,6 +93,11 @@ impl fmt::Debug for Shared {
     }
 }
 
+/// The number of the model of a device.
+fn model(device: &Device) -> u16 {
+    u16::from_le_bytes([device.description[10], device.description[11]])
+}
+
 impl World {
     /// Returns when something happens next.
     fn due(&self) -> Option<u64> {
@@ -190,7 +195,7 @@ impl World {
             };
             // A hub tells of a change every 256 ms at most, but answers every request at once.
             let is_new = device.plugged_at + 30_000 > now;
-            let model = u16::from_le_bytes([device.description[10], device.description[11]]);
+            let model = model(device);
             if let ([port], true) = (&way[..], device.speed.is_usb3() && !is_new)
                 && self.paper.link(*port) != 0
             {
@@ -210,8 +215,31 @@ impl World {
                     offered.contains(&model),
                     "{way:?} was not offered: {offered:x?}"
                 );
+            } else {
+                assert!(!device.has_storage(), "{way:?} has storage");
             }
         });
+        if self.can_miss {
+            return;
+        }
+        for (at, device) in &self.paper.gone {
+            let is_known = device.stick.is_some() && offered.contains(&model(device));
+            let is_open = device.has_storage() || device.description[4] == 9;
+            // The driver can have missed one that was there for a moment.
+            let is_seen = at.saturating_sub(device.plugged_at.max(device.connected_at)) > 30_000;
+            if is_open && !is_known && is_seen {
+                assert!(now >= at + 1_000_000, "{device:?} is gone since {at}");
+            }
+        }
+        for port in 1..=self.paper.build.fast_ports {
+            // A hub works only through its other half.
+            let device = self.paper.device(&[port]);
+            let is_hub = device.is_some_and(|device| device.description[4] == 9);
+            if is_hub && self.paper.link(port) == 4 && !self.paper.build.has_inner_hub {
+                let half = self.paper.build.fast_ports + port;
+                assert!(self.paper.device(&[half]).is_some(), "{port} has no half");
+            }
+        }
     }
 
     /// Takes the reasons to wake the program, if there are any.

@@ -214,16 +214,19 @@ A stick can be in the middle of a command then, and wait for data. The next comm
 | Step | Waits until | Then |
 |---|---|---|
 | 1 | 1 second has passed since a port got its power, or since a device could move to another port | It looks at all ports, and asks every hub about all of its ports |
-| 2 | Every hub has answered | It calls `looked` if nothing is open. Otherwise step 3 |
+| 2 | Every hub has answered | It looks at the ports of the controller once more, and calls `looked` if nothing is open. Otherwise step 3 |
 | 3 | Nothing is open any more | It looks at all ports again, as at the end of step 1, and goes to step 2 |
 
-**Step 1 begins anew,** whatever step the driver is at, when
+**The second of step 1 begins anew,** whatever step the driver is at, when
 
-- it finds a hub, because that has ports too,
-- it switches off the USB 3 half of a hub. A stick behind that hub stays at this half until then, even if the driver has known the other half for long,
-- a port of USB 3 has failed after three quick resets, or its connection is not broken any more and nothing is there. The device then tries the half for USB 2.
+- a port gets power, of the controller or of a hub. So each hub that the driver finds begins it anew,
+- the driver switches off the USB 3 half of a hub, or switches it on again. A stick behind that hub stays at this half until it is off, even if the driver has known the other half for long,
+- a port of USB 3 has failed after three quick resets, or its connection is not broken any more. The device then tries the half for USB 2,
+- a device disappears that is still open, or a hub does. It can come back at once, also at the other half.
 
-A device is open until it was offered, or has said in its configuration that it is neither a stick nor a hub. After that, it may fail as often as it likes. A port of USB 3 is open while its connection is trained, and if that fails, until 1 second after its third reset.
+**A device is open until it was offered, or has said that it is neither a hub nor a device with storage.** For that, the driver looks at every interface in its configuration, also behind the one that it uses. After that, the device may fail as often as it likes. A port of USB 3 is open while its connection is trained, and if that fails, until 1 second after its third reset.
+
+**What counts is how a port was at the last look, and not how it is now.** A connection can be ready while the driver has not read the event for it yet. Then the port is not in training any more, and the driver does not know the device either.
 
 **A driver that cannot use its controller never calls `looked`.** It connects to `usb-disks` and ends. `stick-disk` hears of the end, and decides at once to use no stick.
 
@@ -232,9 +235,14 @@ A device is open until it was offered, or has said in its configuration that it 
 - one that has failed three times before it has said what it is, or although it is a stick or a hub. The log names its port,
 - a stick or a hub for which there is no room,
 - a sixth hub in a row, or a hub whose configuration is of no use,
+- a hub of USB 3 whose half for USB 2 does not come. The driver switches its port on again every second, and finds it again. The log says so once for each hub. If the controller has a hub inside, nobody knows which halves belong together. Then there must be as many hubs of USB 2 as ports that are off,
+- one with storage that the driver does not use, such as a keyboard with a reader for cards, or a disk that speaks only UAS. The keyboard still works,
+- one whose description the driver has not read to its end, because it is longer than 1,024 bytes or has several configurations. The rest can be storage,
 - one that the controller could not let go of before it was offered.
 
 Nobody knows what is on them or behind them, and a copy could be at another port. So the driver does not call `looked` before they are gone.
+
+15 seconds after the start, the log has one line for each device that is still open, with its port and the reason: `WARN usb/1: port 3: keeps Hyle from choosing a stick, because it has storage that Hyle cannot use`. `stick-disk` gives up a little later. A hub without its other half has its own line already.
 
 ## After an error
 

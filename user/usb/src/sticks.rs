@@ -300,6 +300,7 @@ impl<H: Hardware, C> Usb<H, C> {
     fn give_disks_up(&mut self) {
         self.sticks.disks = None;
         self.looking = None;
+        self.patience = None;
     }
 
     /// Asks a server, and notes if it has ended.
@@ -368,7 +369,7 @@ impl<H: Hardware, C> Usb<H, C> {
         let number = self.sticks.last;
         self.set_owner(path, Some((service, number)));
         self.change(path, |device| {
-            device.is_settled = true;
+            device.doubt = None;
             device.skips_disks |= service == Service::Devices;
         });
         let arrived = Request::Arrived {

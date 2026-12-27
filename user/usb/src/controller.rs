@@ -191,6 +191,11 @@ pub(crate) struct Look {
     pub(crate) speed: Option<Speed>,
     /// The port was without power, and the driver has switched it on again.
     pub(crate) has_new_power: bool,
+    /// The port is one of USB 3, and its connection has failed. Then nothing is connected.
+    pub(crate) has_failed: bool,
+    /// The port is one of USB 3, and its connection is being trained. Until that is over, nothing
+    /// is connected.
+    pub(crate) is_training: bool,
 }
 
 /// The controller.
@@ -649,6 +654,8 @@ impl<P: Page> Controller<P> {
             Some(ports) => ports.speeds.speed(number),
             None => None,
         };
+        let is_usb3 = ports.is_some_and(|ports| ports.is_usb3);
+        let is_training = value.wrapping_shr(LINK) & 0xf == IS_TRAINING;
         Ok(Look {
             is_connected: value & 1 != 0,
             has_changed: changes & HAS_CHANGED != 0,
@@ -656,6 +663,8 @@ impl<P: Page> Controller<P> {
             is_reset_over: changes & RESET_OVER != 0 && value & IS_IN_RESET == 0,
             speed,
             has_new_power,
+            has_failed: is_usb3 && has_failed(value),
+            is_training: is_usb3 && value & 1 == 0 && is_training,
         })
     }
 
@@ -670,21 +679,19 @@ impl<P: Page> Controller<P> {
 
     /// Returns whether the connection of a port of USB 3 has failed, so that nothing is connected.
     pub(crate) fn has_failed(&self, port: u8) -> bool {
-        let value = self.port(port);
-        // While it is being reset, the state of the connection means nothing.
-        value & (1 | IS_IN_RESET) == 0 && is_link_broken(value)
-    }
-
-    /// Returns whether the connection of a port of USB 3 is being trained. The port then says that
-    /// nothing is connected.
-    pub(crate) fn is_training(&self, port: u8) -> bool {
-        let value = self.port(port);
-        value & 1 == 0 && value.wrapping_shr(LINK) & 0xf == IS_TRAINING
+        has_failed(self.port(port))
     }
 
     /// Returns whether a port is being reset.
     pub(crate) fn is_in_reset(&self, port: u8) -> bool {
         self.port(port) & IS_IN_RESET != 0
+    }
+
+    /// Returns whether a hub at this port is a part of the controller, and not one that somebody has
+    /// connected.
+    pub(crate) fn has_inner_hub(&self, port: u8) -> bool {
+        self.ports_with(port)
+            .is_some_and(|ports| ports.has_inner_hub)
     }
 
     /// Begins to reset a port of USB 3 with its connection ("Warm Reset", section 4.19.5.1).
@@ -759,6 +766,12 @@ const fn is_link_broken(value: u32) -> bool {
         value.wrapping_shr(LINK) & 0xf,
         IS_INACTIVE | IS_IN_COMPLIANCE
     )
+}
+
+/// Returns whether the connection of this port of USB 3 has failed, so that nothing is connected.
+const fn has_failed(value: u32) -> bool {
+    // While it is being reset, the state of the connection means nothing.
+    value & (1 | IS_IN_RESET) == 0 && is_link_broken(value)
 }
 
 /// Returns where the registers of a port are among the operational ones. `port` is at least 1.

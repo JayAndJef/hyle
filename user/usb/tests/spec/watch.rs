@@ -407,8 +407,8 @@ impl Watch {
         }
     }
 
-    /// "Each device that it has found there has been offered, or is known to be neither a stick nor a
-    /// hub." One that has failed, or that nobody has read, holds the call back.
+    /// "Each device that it has found there has been offered, or is known to be neither a hub nor a
+    /// device with storage." One that has failed, or that nobody has read, holds the call back.
     fn check_found(&self, bus: &Bus, place: &Place, now: u64) {
         let Some(device) = bus.devices.get(place) else {
             return;

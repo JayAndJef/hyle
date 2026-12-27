@@ -12,6 +12,7 @@
     )
 )]
 
+use crate::device::Doubt;
 use crate::speed::Speed;
 
 /// The type of the description of the device (table 9-5).
@@ -29,6 +30,8 @@ const HUB: u8 = 0x29;
 
 /// The class of hubs.
 const HUB_CLASS: u8 = 9;
+/// The class of everything that stores data, whatever language it speaks.
+const STORAGE_CLASS: u8 = 8;
 /// The class, the subclass and the protocol of a keyboard that knows the "boot" protocol
 /// (sections 4.1 to 4.3 of HID 1.11).
 const KEYBOARD: (u8, u8, u8) = (3, 1, 1);
@@ -73,6 +76,8 @@ pub(crate) struct Names {
     pub(crate) model: u16,
     /// Its class. 0 means that each interface has its own.
     pub(crate) class: u8,
+    /// How many configurations it has. The driver reads only the first one.
+    pub(crate) configurations: u8,
 }
 
 impl Names {
@@ -90,13 +95,30 @@ impl Names {
 impl Names {
     /// Reads the whole description of a device (table 9-8).
     pub(crate) fn read(bytes: &[u8]) -> Option<Self> {
-        let [_, DEVICE, _, _, class, _, _, _, a, b, c, d, ..] = *bytes else {
+        let [
+            _,
+            DEVICE,
+            _,
+            _,
+            class,
+            _,
+            _,
+            _,
+            a,
+            b,
+            c,
+            d,
+            ..,
+            configurations,
+        ] = *bytes
+        else {
             return None;
         };
         (bytes.len() == usize::from(DEVICE_SIZE)).then_some(Self {
             maker: u16::from_le_bytes([a, b]),
             model: u16::from_le_bytes([c, d]),
             class,
+            configurations,
         })
     }
 }
@@ -325,6 +347,8 @@ pub(crate) struct Configuration {
     pub(crate) number: u8,
     /// What Hyle does with it.
     pub(crate) usage: Use,
+    /// Why the device can have more storage than that, or a hub.
+    pub(crate) doubt: Option<Doubt>,
 }
 
 impl Configuration {
@@ -332,9 +356,50 @@ impl Configuration {
     /// is the class of the device.
     pub(crate) fn read(bytes: &[u8], class: u8, speed: Speed) -> Option<Self> {
         let mut pieces = Pieces(bytes);
-        let [_, CONFIGURATION, _, _, _, number, ..] = *pieces.next()? else {
+        let [_, CONFIGURATION, low, high, _, number, ..] = *pieces.next()? else {
             return None;
         };
+        let is_whole = bytes.len() >= usize::from(u16::from_le_bytes([low, high]));
+        Some(Self {
+            number,
+            usage: Use::read(Pieces(pieces.0), class, speed),
+            doubt: Doubt::read(pieces, class, is_whole),
+        })
+    }
+}
+
+impl Doubt {
+    /// Looks for storage and hubs in all interfaces, also in those that Hyle does not use. `is_whole`
+    /// says whether all pieces have arrived.
+    fn read(mut pieces: Pieces<'_>, class: u8, is_whole: bool) -> Option<Self> {
+        let mut has_storage = class == STORAGE_CLASS;
+        let mut has_hub = false;
+        let mut is_known = is_whole;
+        for piece in &mut pieces {
+            match *piece {
+                [_, INTERFACE, _, _, _, class, ..] => {
+                    has_storage |= class == STORAGE_CLASS;
+                    has_hub |= class == HUB_CLASS;
+                }
+                [_, INTERFACE, ..] => is_known = false,
+                _ => {}
+            }
+        }
+        // A piece without sense hides all others behind it.
+        is_known &= pieces.0.is_empty();
+        if has_storage {
+            Some(Self::Storage)
+        } else if has_hub {
+            Some(Self::Hub)
+        } else {
+            (!is_known).then_some(Self::Unread)
+        }
+    }
+}
+
+impl Use {
+    /// Decides what Hyle does with a device. The first part that it can use counts.
+    fn read(pieces: Pieces<'_>, class: u8, speed: Speed) -> Self {
         let mut first = None;
         // The interface to which the next endpoints belong, if it is one that Hyle can use.
         let mut current = None;
@@ -344,8 +409,7 @@ impl Configuration {
             if let [_, INTERFACE, ..] = *piece
                 && let Some(pair) = stick.take().and_then(HalfPair::finish)
             {
-                let usage = Use::Stick(pair);
-                return Some(Self { number, usage });
+                return Self::Stick(pair);
             }
             if let Some(stick) = &mut stick {
                 stick.read(piece, speed);
@@ -382,25 +446,23 @@ impl Configuration {
                         continue;
                     };
                     // A hub says so in both places (section 11.23.1). No hub is that slow.
-                    let usage = match (class == HUB_CLASS, is_hub) {
-                        (true, true) if speed != Speed::Low => Use::Hub(endpoint),
-                        (false, false) => Use::Keyboard {
+                    return match (class == HUB_CLASS, is_hub) {
+                        (true, true) if speed != Speed::Low => Self::Hub(endpoint),
+                        (false, false) => Self::Keyboard {
                             interface,
                             endpoint,
                         },
                         _ => continue,
                     };
-                    return Some(Self { number, usage });
                 }
                 _ => {}
             }
         }
         let class = first.unwrap_or_default();
-        let usage = match stick.and_then(HalfPair::finish) {
-            Some(pair) => Use::Stick(pair),
-            None => Use::Nothing { class },
-        };
-        Some(Self { number, usage })
+        match stick.and_then(HalfPair::finish) {
+            Some(pair) => Self::Stick(pair),
+            None => Self::Nothing { class },
+        }
     }
 }
 
@@ -479,8 +541,58 @@ mod tests {
             interface: 0,
             endpoint: REPORTS,
         };
-        assert_eq!(configuration, Some(Configuration { number: 1, usage }));
+        let expected = Configuration {
+            number: 1,
+            usage,
+            doubt: None,
+        };
+        assert_eq!(configuration, Some(expected));
         assert_eq!(REPORTS.index(), 3);
+    }
+
+    /// Returns what the driver does not know about a device with these interfaces: the number, the
+    /// setting, and the class with the subclass and the protocol.
+    fn doubt(class: u8, interfaces: &[(u8, u8, [u8; 3])]) -> Option<Doubt> {
+        let mut bytes = KEYBOARD.to_vec();
+        for (interface, setting, [class, subclass, protocol]) in interfaces {
+            bytes.extend([9, 4, *interface, *setting, 0]);
+            bytes.extend([*class, *subclass, *protocol, 0]);
+        }
+        bytes[2] = bytes.len() as u8;
+        Configuration::read(&bytes, class, Speed::High)?.doubt
+    }
+
+    /// "A device has storage if any part of it has the class 8, also if `usb` cannot use this part, or
+    /// uses another one."
+    #[test]
+    fn storage_is_noticed_in_every_part() {
+        assert_eq!(doubt(0, &[]), None);
+        assert_eq!(doubt(0, &[(1, 0, [7, 1, 1]), (2, 0, [3, 1, 2])]), None);
+        for names in [[8, 6, 0x50], [8, 6, 0x62], [8, 0, 0]] {
+            for setting in [0, 1] {
+                let all = [(1, 0, [7, 1, 1]), (2, setting, names), (3, 0, [3, 0, 0])];
+                assert_eq!(doubt(0, &all), Some(Doubt::Storage));
+            }
+        }
+        assert_eq!(doubt(8, &[]), Some(Doubt::Storage));
+        assert_eq!(doubt(0, &[(1, 0, [9, 0, 0])]), Some(Doubt::Hub));
+    }
+
+    /// Only a description that the driver has read to its end shows that there is no storage.
+    #[test]
+    fn a_part_can_be_unread() {
+        let doubt = |bytes: &[u8]| Configuration::read(bytes, 0, Speed::Low).unwrap().doubt;
+        for length in 9..34 {
+            assert_eq!(doubt(&KEYBOARD[..length]), Some(Doubt::Unread), "{length}");
+        }
+        for length in [0, 1, 200] {
+            let mut bytes = KEYBOARD;
+            bytes[27] = length;
+            assert_eq!(doubt(&bytes), Some(Doubt::Unread), "{length}");
+        }
+        // An interface that ends before its class.
+        let bytes = [&KEYBOARD[..], &[5, 4, 1, 0, 0]].concat();
+        assert_eq!(doubt(&bytes), Some(Doubt::Unread));
     }
 
     #[test]
@@ -722,6 +834,7 @@ mod tests {
             maker: 0x046d,
             model: 0xc31c,
             class: 9,
+            configurations: 1,
         };
         assert_eq!(Names::read(&bytes), Some(names));
         assert_eq!(Names::read(&bytes[..17]), None);

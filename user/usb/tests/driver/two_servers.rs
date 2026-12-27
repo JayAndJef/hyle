@@ -802,10 +802,19 @@ fn check_unknown(mut computer: Computer) {
     computer.wait(20_000);
     assert_eq!(computer.looked(), [0; 0]);
     assert_eq!(computer.models(), [7]);
+    let log = computer.log();
+    let is_line = |line: &&String| line.starts_with(DOUBT);
+    assert_eq!(log.iter().filter(is_line).count(), 1, "{log:?}");
     computer.pull(&[5]);
-    computer.wait(600);
+    // It can come back at once, also at another port.
+    computer.wait(990);
+    assert_eq!(computer.looked(), [0; 0]);
+    computer.wait(100);
     assert_eq!(computer.looked().len(), 1);
 }
+
+/// How the line begins that says why the device at port 5 keeps the driver from calling `looked`.
+const DOUBT: &str = "WARN usb/1: port 5: keeps Hyle from choosing a stick, because ";
 
 /// "A device that has failed all 3 attempts keeps the driver from calling it […]. It could be the
 /// right stick, or a hub with this stick behind it, and a copy could be at another port. The log says
@@ -835,7 +844,7 @@ fn a_device_that_fails_can_be_the_right_stick() {
     }
 }
 
-/// "Unless the driver has read before that it is neither a stick nor a hub." From the request 5 on,
+/// "Unless the driver has read before that it is neither a hub nor a device with storage." From the request 5 on,
 /// only the first attempt gets that far.
 #[test]
 fn a_foreign_device_can_fail() {
@@ -963,7 +972,14 @@ fn a_stick_moves_when_its_half_of_the_hub_is_switched_off() {
                     paper.plug(&[6], Some(Device::hub(Speed::High, 4)));
                     paper.plug(&[7], Some(stick(7)));
                     let device = Some(stick(1));
-                    paper.movers.push((2, 1_000 * after, vec![6, 1], device));
+                    let mut way = vec![6, 1];
+                    if has_inner_hub {
+                        // The hub at port 6 is a part of the controller.
+                        let half = Device::hub(Speed::High, 4);
+                        paper.plug(&[6, 3], Some(half));
+                        way = vec![6, 3, 1];
+                    }
+                    paper.movers.push((2, 1_000 * after, way, device));
                 });
                 computer.time_until_looked();
                 let models = computer.models();
@@ -1046,8 +1062,11 @@ fn a_stick_without_room_is_waited_for() {
     let line = "WARN usb/1: port 8: there are 16 keyboards, hubs and sticks already";
     for device in [stick(1), Device::hub(Speed::High, 4)] {
         let mut computer = plug(device);
-        computer.wait(15_000);
-        assert!(computer.log().iter().any(|other| other == line));
+        computer.wait(16_000);
+        let log = computer.log();
+        assert!(log.iter().any(|other| other == line));
+        let doubt = "port 8: keeps Hyle from choosing a stick, because there is no room for it";
+        assert!(log.iter().any(|line| line.ends_with(doubt)), "{log:?}");
         assert_eq!(computer.looked(), [0; 0]);
         computer.pull(&[5, 1]);
         computer.time_until_looked();
@@ -1146,4 +1165,342 @@ fn a_stick_that_was_passed_on_is_not_waited_for() {
     computer.world.get().server.start();
     computer.wait(1_100);
     assert_eq!(computer.at(Service::Devices), [(2, 1)]);
+}
+
+/// "It also begins anew when a device disappears that is still open": a stick fails at the port of
+/// USB 3, leaves it by itself, and comes back at the other half.
+#[test]
+fn a_stick_that_is_still_open_can_move_by_itself() {
+    let fast = |from| failing(stick_with(Speed::Super, 1), from, &Trick::Never);
+    // It hangs at each request, or takes long to train its connection.
+    let slow = || {
+        let mut device = stick_with(Speed::Super, 1);
+        device.trainings = vec![Training::Slow; 9].into();
+        device
+    };
+    for time in [900, 1_010, 1_280, 1_500, 2_000, 3_000, 16_000] {
+        for gap in [100, 300, 600, 900] {
+            for device in [fast(0), fast(3), slow()] {
+                let is_slow = !device.trainings.is_empty();
+                // Nothing tells of a training before the look at the end of the second.
+                if is_slow && time != 1_280 {
+                    continue;
+                }
+                let mut computer = Computer::with_disks(Build::default(), |world| {
+                    world.paper.plug(&[7], Some(stick(7)));
+                });
+                let now = computer.world.get().now / 1_000;
+                if is_slow {
+                    computer.wait(time - 270 - now);
+                    computer.plug(&[2], device);
+                    computer.wait(270);
+                } else {
+                    computer.plug(&[2], device);
+                    computer.wait(time - now);
+                }
+                assert_eq!(computer.looked(), [0; 0]);
+                computer.pull(&[2]);
+                computer.wait(gap);
+                assert_eq!(computer.looked(), [0; 0], "{time}, {gap}");
+                computer.plug(&[6], stick(2));
+                computer.time_until_looked();
+                assert_eq!(computer.models(), [2, 7], "{time}, {gap}");
+            }
+        }
+    }
+}
+
+/// The same with a hub that goes, and takes a stick with it that the driver has not seen yet.
+#[test]
+fn a_hub_can_move_by_itself() {
+    for time in [500, 900, 1_200] {
+        for has_stick in [false, true] {
+            let mut computer = Computer::with_disks(Build::default(), |world| {
+                world.paper.plug(&[5], Some(Device::hub(Speed::High, 4)));
+                world.paper.plug(&[7], Some(stick(7)));
+            });
+            let now = computer.world.get().now / 1_000;
+            computer.wait(time - now);
+            assert_eq!(computer.looked(), [0; 0]);
+            if has_stick {
+                computer.plug(&[5, 1], failing(stick(1), 0, &Trick::Never));
+                computer.wait(30);
+            }
+            computer.pull(&[5]);
+            computer.wait(900);
+            assert_eq!(computer.looked(), [0; 0], "{time}");
+            computer.plug(&[8], stick(2));
+            computer.time_until_looked();
+            assert_eq!(computer.models(), [2, 7]);
+        }
+    }
+}
+
+/// What was offered already, or is nothing for `usb-disks`, begins nothing anew.
+#[test]
+fn a_known_device_can_go() {
+    for device in [Device::keyboard, Device::printer, || stick(1)] {
+        let mut computer = Computer::with_disks(Build::default(), |world| {
+            world.paper.plug(&[5], Some(device()));
+        });
+        let now = computer.world.get().now / 1_000;
+        computer.wait(700 - now);
+        computer.pull(&[5]);
+        let time = computer.time_until_looked();
+        assert!(time < 1_200, "{time}");
+    }
+}
+
+/// "A device has storage if any part of it has the class 8, also if `usb` cannot use this part, or uses
+/// another one." It could be the right stick, so it stays open.
+#[test]
+fn storage_that_is_not_used_can_be_the_right_stick() {
+    let reason = format!("{DOUBT}it has storage that Hyle cannot use");
+    let mut both = Device::keyboard_with_storage([8, 6, 0x50]);
+    // A part of another device comes before the keyboard.
+    let other = [9, 4, 3, 0, 0, 0xff, 0, 0, 0];
+    both.configuration.splice(9..9, other);
+    both.count_configuration();
+    let devices = [
+        Device::new_storage(),
+        Device::keyboard_with_storage([8, 6, 0x50]),
+        Device::keyboard_with_storage([8, 6, 0x62]),
+        both,
+    ];
+    for device in devices {
+        let is_keyboard = device.interface.is_some();
+        let mut computer = with_copy(device);
+        computer.wait(3_000);
+        // A keyboard still works.
+        let line = if is_keyboard {
+            computer.try_keyboard(&[5]);
+            "usb/1: port 5: a keyboard, 046d:c31c"
+        } else {
+            "usb/1: port 5: Hyle cannot use this device, 04f9:0027, class 8"
+        };
+        assert!(computer.log().iter().any(|other| other == line));
+        computer.wait(13_000);
+        assert_eq!(computer.world.get().log.last().unwrap().1, reason);
+        check_unknown(computer);
+    }
+}
+
+/// The driver reads 1,024 bytes of the first configuration. What it has not read can be storage.
+#[test]
+fn an_unread_part_can_have_storage() {
+    let reason = format!("{DOUBT}it can have storage in a part that Hyle does not read");
+    let mut long = Device::printer();
+    for number in 1..=112 {
+        long.configuration
+            .extend([9, 4, number, 0, 0, 0xff, 0, 0, 0]);
+    }
+    assert_eq!(long.configuration.len(), 1_033);
+    let mut fits = long.clone();
+    long.count_configuration();
+    fits.configuration.truncate(1_024 - 7);
+    fits.configuration.extend([7, 0xff, 0, 0, 0, 0, 0]);
+    fits.count_configuration();
+    with_copy(fits).time_until_looked();
+    let mut several = Device::printer();
+    several.description[17] = 2;
+    for device in [long, several] {
+        let mut computer = with_copy(device);
+        computer.wait(16_000);
+        assert_eq!(computer.world.get().log.last().unwrap().1, reason);
+        check_unknown(computer);
+    }
+}
+
+/// While a hub answers, a port of USB 3 finishes its training. The driver has not read the event yet, so
+/// it must not take the port for an empty one.
+#[test]
+fn a_training_can_end_right_before_the_call() {
+    let start = |plugged: u64| {
+        let computer = Computer::with_disks(Build::default(), |world| {
+            world.paper.plug(&[5], Some(Device::hub(Speed::High, 7)));
+            world.paper.request_time = 1_500;
+        });
+        let mut device = stick_with(Speed::Super, 1);
+        device.trainings.push_back(Training::Slow);
+        let now = computer.world.get().now;
+        computer.world.get().after(plugged - now, |world| {
+            world.paper.plug(&[2], Some(device));
+        });
+        computer
+    };
+    let end = start(9_000_000).time_until_looked();
+    for time in (0..30_000).step_by(100) {
+        // The training takes 300 ms.
+        let mut computer = start(1_000 * end - 315_000 + time);
+        computer.time_until_looked();
+        assert_eq!(computer.at(Service::Disks), [(1, 1)], "{time}");
+    }
+}
+
+/// "The same goes for a hub of USB 3 whose other half does not come."
+#[test]
+fn a_hub_without_its_other_half_is_never_looked_at() {
+    for has_inner_hub in [false, true] {
+        let build = Build {
+            has_inner_hub,
+            ..Build::default()
+        };
+        let mut computer = Computer::with_disks(build, |world| {
+            world.paper.plug(&[2], Some(Device::fast_hub()));
+            world.paper.plug(&[5], Some(Device::hub(Speed::High, 4)));
+            world.paper.plug(&[7], Some(stick(7)));
+        });
+        computer.wait(60_000);
+        assert_eq!(computer.looked(), [0; 0]);
+        let log = computer.log();
+        let is_line = |line: &&String| line.contains("port 2: ");
+        let lines: Vec<_> = log.iter().filter(is_line).collect();
+        assert_eq!(lines, [crate::ports::HALF_IS_MISSING]);
+        let half: &[u8] = if has_inner_hub { &[5, 2] } else { &[6] };
+        computer.plug(half, Device::hub(Speed::High, 4));
+        computer.time_until_looked();
+    }
+}
+
+/// While a hub answers slowly, a connection fails at a port of USB 3. No event tells that.
+#[test]
+fn a_connection_can_fail_right_before_the_call() {
+    let start = || {
+        Computer::with_disks(Build::default(), |world| {
+            world.paper.plug(&[5], Some(Device::hub(Speed::High, 7)));
+            world.paper.request_time = 15_000;
+        })
+    };
+    let end = start().time_until_looked();
+    for before in (0..150).step_by(5) {
+        let mut computer = start();
+        let now = computer.world.get().now / 1_000;
+        computer.wait(end - before - now);
+        assert_eq!(computer.looked(), [0; 0]);
+        let mut device = stick_with(Speed::Super, 1);
+        device.trainings.push_back(Training::Compliance);
+        computer.plug(&[2], device);
+        // `World::check_looked` sees whether that is right.
+        computer.time_until_looked();
+        let is_missed = computer.at(Service::Disks).is_empty();
+        assert!(!is_missed || before < 35, "{before}");
+    }
+}
+
+/// The driver can look at a port while it trains a connection, which then fails without an event. It
+/// must look once more, even if nothing else happens at the ports of the controller.
+#[test]
+fn a_training_can_fail_after_the_look() {
+    for time in (2_000..4_500).step_by(9) {
+        // Both sticks behind the hub work only at their third attempt.
+        let mut computer = with_copy(Device::hub(Speed::High, 4));
+        computer.plug(&[5, 2], stick(3));
+        for way in [[5, 1], [5, 2]] {
+            let mut world = computer.world.get();
+            let stick = world.paper.device(&way).unwrap();
+            stick.tricks.extend([(0, Trick::Never), (1, Trick::Never)]);
+        }
+        let now = computer.world.get().now / 1_000;
+        computer.wait(time - now);
+        assert_eq!(computer.looked(), [0; 0]);
+        let mut device = stick_with(Speed::Super, 2);
+        device.trainings.push_back(Training::Compliance);
+        computer.plug(&[2], device);
+        computer.time_until_looked();
+        assert_eq!(computer.models(), [1, 2, 3, 7], "{time}");
+    }
+}
+
+/// A connection that has failed twice says nothing about the next device at this port.
+#[test]
+fn each_device_has_its_own_resets() {
+    let mut computer = with_copy(failing(stick(1), 0, &Trick::Stall));
+    let mut broken = stick_with(Speed::Super, 2);
+    broken.trainings = vec![Training::Compliance; 100].into();
+    computer.plug(&[2], broken);
+    while computer.world.get().paper.link_resets.len() < 2 {
+        computer.wait(10);
+    }
+    computer.pull(&[2]);
+    computer.wait(4_000);
+    // The driver looks at the connections 1 second after this, and so before the new one has failed.
+    computer.plug(&[8], Device::printer());
+    computer.wait(700);
+    computer.pull(&[5]);
+    computer.wait(700);
+    let mut other = stick_with(Speed::Super, 3);
+    other.trainings.push_back(Training::Compliance);
+    computer.plug(&[2], other);
+    computer.time_until_looked();
+    assert_eq!(computer.models(), [3, 7]);
+}
+
+/// "The log says which port it is, and why." Once for each, and only for what is still open.
+#[test]
+fn the_log_says_what_is_still_open() {
+    let lines = |computer: &mut Computer| {
+        let log = computer.log().into_iter();
+        let doubts = log.filter(|line| line.contains("keeps Hyle from"));
+        doubts.collect::<Vec<_>>()
+    };
+    let failing = || failing(stick(1), 0, &Trick::Stall);
+    let reason = format!("{DOUBT}it has not said what it is");
+    // Right then, the driver asks a hub that works.
+    for time in (13_850..14_100).step_by(10) {
+        let mut computer = with_copy(failing());
+        computer.plug(&[8], self::failing(stick(2), 0, &Trick::Stall));
+        computer.plug(&[6], Device::hub(Speed::High, 7));
+        computer.world.get().paper.request_time = 15_000;
+        let now = computer.world.get().now / 1_000;
+        computer.wait(time - now);
+        computer.pull(&[8]);
+        computer.wait(5_000);
+        assert_eq!(lines(&mut computer), [&reason[..]], "{time}");
+    }
+
+    // A connection that fails, but not for good yet.
+    let mut computer = with_copy(failing());
+    let now = computer.world.get().now / 1_000;
+    computer.wait(13_000 - now);
+    let mut device = stick_with(Speed::Super, 2);
+    device.trainings = vec![Training::Compliance; 100].into();
+    computer.plug(&[2], device);
+    // The look for which nobody else asks.
+    computer.pull(&[7]);
+    computer.wait(5_000);
+    let link =
+        "WARN usb/1: port 2: keeps Hyle from choosing a stick, because its connection is not ready";
+    assert_eq!(lines(&mut computer), [link, &reason]);
+
+    // Nobody waits for the driver any more: it has called `looked`, or `usb-disks` has ended.
+    let mut computer = computer_with_copy_only();
+    computer.time_until_looked();
+    computer.plug(&[5], failing());
+    computer.wait(20_000);
+    assert_eq!(lines(&mut computer), [""; 0]);
+    let mut computer = with_copy(failing());
+    computer.wait(5_000);
+    computer.world.get().disks.end();
+    computer.wait(20_000);
+    assert_eq!(lines(&mut computer), [""; 0]);
+
+    // A hub without its other half has its own line, wherever the driver is with it at that moment.
+    for time in (100..1_800).step_by(50) {
+        let mut computer = computer_with_copy_only();
+        let now = computer.world.get().now / 1_000;
+        computer.wait(time - now.min(time));
+        if !computer.looked().is_empty() {
+            break;
+        }
+        computer.plug(&[2], Device::fast_hub());
+        computer.wait(20_000);
+        assert_eq!(lines(&mut computer), [""; 0], "{time}");
+    }
+}
+
+/// A computer with a stick at port 7.
+fn computer_with_copy_only() -> Computer {
+    Computer::with_disks(Build::default(), |world| {
+        world.paper.plug(&[7], Some(stick(7)));
+    })
 }
