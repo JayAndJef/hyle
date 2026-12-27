@@ -7,7 +7,7 @@ use std::thread;
 use std::time::Instant;
 
 use crate::run::{KERNEL_TARGET, PROGRAM_PACKAGES, PROGRAM_TARGET, command, logged, read_log};
-use crate::{Result, docs, laptop, prose, qemu, stops, system, trust};
+use crate::{Result, docs, laptop, prose, qemu, stops, system, trust, unix};
 
 /// The nightly compiler Miri needs. The crates themselves build with stable Rust.
 const MIRI_TOOLCHAIN: &str = "+nightly-2026-12-01";
@@ -48,7 +48,7 @@ fn test_system() -> Result<String> {
 }
 
 /// Every gate.
-const GATES: [Gate; 20] = [
+const GATES: [Gate; 21] = [
     Gate {
         name: "fmt",
         stage: Stage::Quick,
@@ -133,6 +133,11 @@ const GATES: [Gate; 20] = [
         name: "network",
         stage: Stage::Last,
         run: system::network::test,
+    },
+    Gate {
+        name: "posix",
+        stage: Stage::Last,
+        run: unix::test,
     },
     Gate {
         name: "laptop",

@@ -1,0 +1,25 @@
+#!/bin/sh
+# The C compiler for Hyle: gcc of this computer, with the library, the linker script and the start
+# of Hyle's Unix programs. A finished program gets the mark by which Hyle knows it.
+top=$(dirname "$(dirname "$(realpath "$0")")")
+links=yes
+out=a.out
+next=
+for word; do
+    if [ "$next" ]; then out=$word; next=; continue; fi
+    case $word in
+        -c | -S | -E | -M | -MM | -r | --version | -v | -V | -dump* | -print-* | --print-* | --help*) links= ;;
+        -o) next=yes ;;
+        -o*) out=${word#-o} ;;
+    esac
+done
+[ $# = 0 ] && links=
+set -- -nostdinc -isystem "$top/include" -isystem "$(gcc -print-file-name=include)" \
+    -fno-pie -fcf-protection=none -D__hyle__ -U__linux__ -U__linux -Ulinux "$@"
+[ "$links" ] || exec gcc "$@"
+gcc "$@" -no-pie -static -nostartfiles -nostdlib -Wl,-T,"$top/lib/hyle.ld" -Wl,--build-id=none \
+    -Wl,-z,noexecstack -Wl,--gc-sections -Wl,--eh-frame-hdr -L"$top/lib" \
+    "$top/lib/crt1.o" "$top/lib/crti.o" \
+    -Wl,--start-group -lc -lgcc -lgcc_eh -Wl,--end-group "$top/lib/crtn.o" || exit
+# Byte 7 of the file: 72.
+[ -f "$out" ] && printf '\110' | dd of="$out" bs=1 seek=7 conv=notrunc status=none

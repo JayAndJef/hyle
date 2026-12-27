@@ -1,0 +1,1264 @@
+diff --git a/arch/x86_64/syscall_arch.h b/arch/x86_64/syscall_arch.h
+index 92d5c17..b33344c 100644
+--- a/arch/x86_64/syscall_arch.h
++++ b/arch/x86_64/syscall_arch.h
+@@ -1,70 +1,49 @@
++/* Hyle: nothing here may reach the kernel, whose calls mean something else.
++   The layer below the library answers instead. */
+ #define __SYSCALL_LL_E(x) (x)
+ #define __SYSCALL_LL_O(x) (x)
+ 
++__attribute__((__visibility__("hidden")))
++long __hyle_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6);
++
+ static __inline long __syscall0(long n)
+ {
+-	unsigned long ret;
+-	__asm__ __volatile__ ("syscall" : "=a"(ret) : "a"(n) : "rcx", "r11", "memory");
+-	return ret;
++	return __hyle_syscall(n, 0, 0, 0, 0, 0, 0);
+ }
+ 
+ static __inline long __syscall1(long n, long a1)
+ {
+-	unsigned long ret;
+-	__asm__ __volatile__ ("syscall" : "=a"(ret) : "a"(n), "D"(a1) : "rcx", "r11", "memory");
+-	return ret;
++	return __hyle_syscall(n, a1, 0, 0, 0, 0, 0);
+ }
+ 
+ static __inline long __syscall2(long n, long a1, long a2)
+ {
+-	unsigned long ret;
+-	__asm__ __volatile__ ("syscall" : "=a"(ret) : "a"(n), "D"(a1), "S"(a2)
+-						  : "rcx", "r11", "memory");
+-	return ret;
++	return __hyle_syscall(n, a1, a2, 0, 0, 0, 0);
+ }
+ 
+ static __inline long __syscall3(long n, long a1, long a2, long a3)
+ {
+-	unsigned long ret;
+-	__asm__ __volatile__ ("syscall" : "=a"(ret) : "a"(n), "D"(a1), "S"(a2),
+-						  "d"(a3) : "rcx", "r11", "memory");
+-	return ret;
++	return __hyle_syscall(n, a1, a2, a3, 0, 0, 0);
+ }
+ 
+ static __inline long __syscall4(long n, long a1, long a2, long a3, long a4)
+ {
+-	unsigned long ret;
+-	register long r10 __asm__("r10") = a4;
+-	__asm__ __volatile__ ("syscall" : "=a"(ret) : "a"(n), "D"(a1), "S"(a2),
+-						  "d"(a3), "r"(r10): "rcx", "r11", "memory");
+-	return ret;
++	return __hyle_syscall(n, a1, a2, a3, a4, 0, 0);
+ }
+ 
+ static __inline long __syscall5(long n, long a1, long a2, long a3, long a4, long a5)
+ {
+-	unsigned long ret;
+-	register long r10 __asm__("r10") = a4;
+-	register long r8 __asm__("r8") = a5;
+-	__asm__ __volatile__ ("syscall" : "=a"(ret) : "a"(n), "D"(a1), "S"(a2),
+-						  "d"(a3), "r"(r10), "r"(r8) : "rcx", "r11", "memory");
+-	return ret;
++	return __hyle_syscall(n, a1, a2, a3, a4, a5, 0);
+ }
+ 
+ static __inline long __syscall6(long n, long a1, long a2, long a3, long a4, long a5, long a6)
+ {
+-	unsigned long ret;
+-	register long r10 __asm__("r10") = a4;
+-	register long r8 __asm__("r8") = a5;
+-	register long r9 __asm__("r9") = a6;
+-	__asm__ __volatile__ ("syscall" : "=a"(ret) : "a"(n), "D"(a1), "S"(a2),
+-						  "d"(a3), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
+-	return ret;
++	return __hyle_syscall(n, a1, a2, a3, a4, a5, a6);
+ }
+ 
+-#define VDSO_USEFUL
+-#define VDSO_CGT_SYM "__vdso_clock_gettime"
+-#define VDSO_CGT_VER "LINUX_2.6"
+-#define VDSO_GETCPU_SYM "__vdso_getcpu"
+-#define VDSO_GETCPU_VER "LINUX_2.6"
++/* Requests that only Hyle has. Linux uses no numbers like these. */
++#define SYS_hyle_spawn 0x48000001
++#define SYS_hyle_zone 0x48000002
++#define SYS_hyle_look 0x48000003
+ 
+ #define IPC_64 0
+diff --git a/include/limits.h b/include/limits.h
+index 53a27b9..9728518 100644
+--- a/include/limits.h
++++ b/include/limits.h
+@@ -42,9 +42,12 @@
+ #define PIPE_BUF 4096
+ #define FILESIZEBITS 64
+ #ifndef NAME_MAX
+-#define NAME_MAX 255
++#define NAME_MAX 252
+ #endif
+-#define PATH_MAX 4096
++#define PATH_MAX 1024
++#define CHILD_MAX 63
++#define OPEN_MAX 256
++#define LINK_MAX 1
+ #define NGROUPS_MAX 32
+ #define ARG_MAX 131072
+ #define IOV_MAX 1024
+diff --git a/include/signal.h b/include/signal.h
+index c347f86..1cfc1da 100644
+--- a/include/signal.h
++++ b/include/signal.h
+@@ -233,6 +233,10 @@ int pthread_kill(pthread_t, int);
+ void psiginfo(const siginfo_t *, const char *);
+ void psignal(int, const char *);
+ 
++#define SIG2STR_MAX 16
++int sig2str(int, char *);
++int str2sig(const char *__restrict, int *__restrict);
++
+ #endif
+ 
+ #if defined(_XOPEN_SOURCE) || defined(_BSD_SOURCE) || defined(_GNU_SOURCE)
+diff --git a/include/spawn.h b/include/spawn.h
+index 8eb73e0..182c94e 100644
+--- a/include/spawn.h
++++ b/include/spawn.h
+@@ -71,6 +71,9 @@ int posix_spawn_file_actions_addopen(posix_spawn_file_actions_t *__restrict, int
+ int posix_spawn_file_actions_addclose(posix_spawn_file_actions_t *, int);
+ int posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t *, int, int);
+ 
++int posix_spawn_file_actions_addchdir(posix_spawn_file_actions_t *__restrict, const char *__restrict);
++int posix_spawn_file_actions_addfchdir(posix_spawn_file_actions_t *, int);
++
+ #if defined(_BSD_SOURCE) || defined(_GNU_SOURCE)
+ int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *__restrict, const char *__restrict);
+ int posix_spawn_file_actions_addfchdir_np(posix_spawn_file_actions_t *, int);
+diff --git a/include/unistd.h b/include/unistd.h
+index 42b0e82..3e2c1da 100644
+--- a/include/unistd.h
++++ b/include/unistd.h
+@@ -214,46 +214,47 @@ pid_t gettid(void);
+ #define _XOPEN_UNIX             1
+ #define _XOPEN_ENH_I18N         1
+ 
++/* Hyle: what is missing here is -1. */
+ #define _POSIX_VERSION          200809L
+ #define _POSIX2_VERSION         _POSIX_VERSION
+ 
+-#define _POSIX_ADVISORY_INFO    _POSIX_VERSION
++#define _POSIX_ADVISORY_INFO    (-1)
+ #define _POSIX_CHOWN_RESTRICTED 1
+-#define _POSIX_IPV6             _POSIX_VERSION
+-#define _POSIX_JOB_CONTROL      1
++#define _POSIX_IPV6             (-1)
++#define _POSIX_JOB_CONTROL      (-1)
+ #define _POSIX_MAPPED_FILES     _POSIX_VERSION
+ #define _POSIX_MEMLOCK          _POSIX_VERSION
+ #define _POSIX_MEMLOCK_RANGE    _POSIX_VERSION
+ #define _POSIX_MEMORY_PROTECTION _POSIX_VERSION
+-#define _POSIX_MESSAGE_PASSING  _POSIX_VERSION
++#define _POSIX_MESSAGE_PASSING  (-1)
+ #define _POSIX_FSYNC            _POSIX_VERSION
+ #define _POSIX_NO_TRUNC         1
+-#define _POSIX_RAW_SOCKETS      _POSIX_VERSION
+-#define _POSIX_REALTIME_SIGNALS _POSIX_VERSION
++#define _POSIX_RAW_SOCKETS      (-1)
++#define _POSIX_REALTIME_SIGNALS (-1)
+ #define _POSIX_REGEXP           1
+ #define _POSIX_SAVED_IDS        1
+ #define _POSIX_SHELL            1
+ #define _POSIX_SPAWN            _POSIX_VERSION
+ #define _POSIX_VDISABLE         0
+ 
+-#define _POSIX_THREADS          _POSIX_VERSION
+-#define _POSIX_THREAD_PROCESS_SHARED _POSIX_VERSION
++#define _POSIX_THREADS          (-1)
++#define _POSIX_THREAD_PROCESS_SHARED (-1)
+ #define _POSIX_THREAD_SAFE_FUNCTIONS _POSIX_VERSION
+-#define _POSIX_THREAD_ATTR_STACKADDR _POSIX_VERSION
+-#define _POSIX_THREAD_ATTR_STACKSIZE _POSIX_VERSION
+-#define _POSIX_THREAD_PRIORITY_SCHEDULING _POSIX_VERSION
+-#define _POSIX_THREAD_CPUTIME   _POSIX_VERSION
+-#define _POSIX_TIMERS           _POSIX_VERSION
++#define _POSIX_THREAD_ATTR_STACKADDR (-1)
++#define _POSIX_THREAD_ATTR_STACKSIZE (-1)
++#define _POSIX_THREAD_PRIORITY_SCHEDULING (-1)
++#define _POSIX_THREAD_CPUTIME   (-1)
++#define _POSIX_TIMERS           (-1)
+ #define _POSIX_TIMEOUTS         _POSIX_VERSION
+ #define _POSIX_MONOTONIC_CLOCK  _POSIX_VERSION
+-#define _POSIX_CPUTIME          _POSIX_VERSION
++#define _POSIX_CPUTIME          (-1)
+ #define _POSIX_CLOCK_SELECTION  _POSIX_VERSION
+-#define _POSIX_BARRIERS         _POSIX_VERSION
+-#define _POSIX_SPIN_LOCKS       _POSIX_VERSION
+-#define _POSIX_READER_WRITER_LOCKS _POSIX_VERSION
+-#define _POSIX_ASYNCHRONOUS_IO  _POSIX_VERSION
+-#define _POSIX_SEMAPHORES       _POSIX_VERSION
+-#define _POSIX_SHARED_MEMORY_OBJECTS _POSIX_VERSION
++#define _POSIX_BARRIERS         (-1)
++#define _POSIX_SPIN_LOCKS       (-1)
++#define _POSIX_READER_WRITER_LOCKS (-1)
++#define _POSIX_ASYNCHRONOUS_IO  (-1)
++#define _POSIX_SEMAPHORES       (-1)
++#define _POSIX_SHARED_MEMORY_OBJECTS (-1)
+ 
+ #define _POSIX2_C_BIND          _POSIX_VERSION
+ 
+diff --git a/src/conf/fpathconf.c b/src/conf/fpathconf.c
+index e6aca5c..f45135d 100644
+--- a/src/conf/fpathconf.c
++++ b/src/conf/fpathconf.c
+@@ -5,7 +5,7 @@
+ long fpathconf(int fd, int name)
+ {
+ 	static const short values[] = {
+-		[_PC_LINK_MAX] = _POSIX_LINK_MAX,
++		[_PC_LINK_MAX] = 1,
+ 		[_PC_MAX_CANON] = _POSIX_MAX_CANON,
+ 		[_PC_MAX_INPUT] = _POSIX_MAX_INPUT,
+ 		[_PC_NAME_MAX] = NAME_MAX,
+diff --git a/src/conf/sysconf.c b/src/conf/sysconf.c
+index 8dd5c72..a71918d 100644
+--- a/src/conf/sysconf.c
++++ b/src/conf/sysconf.c
+@@ -29,18 +29,18 @@ long sysconf(int name)
+ {
+ 	static const short values[] = {
+ 		[_SC_ARG_MAX] = JT_ARG_MAX,
+-		[_SC_CHILD_MAX] = RLIM(NPROC),
++		[_SC_CHILD_MAX] = CHILD_MAX,
+ 		[_SC_CLK_TCK] = 100,
+ 		[_SC_NGROUPS_MAX] = 32,
+ 		[_SC_OPEN_MAX] = RLIM(NOFILE),
+ 		[_SC_STREAM_MAX] = -1,
+ 		[_SC_TZNAME_MAX] = TZNAME_MAX,
+-		[_SC_JOB_CONTROL] = 1,
++		[_SC_JOB_CONTROL] = -1,
+ 		[_SC_SAVED_IDS] = 1,
+-		[_SC_REALTIME_SIGNALS] = VER,
++		[_SC_REALTIME_SIGNALS] = -1,
+ 		[_SC_PRIORITY_SCHEDULING] = -1,
+-		[_SC_TIMERS] = VER,
+-		[_SC_ASYNCHRONOUS_IO] = VER,
++		[_SC_TIMERS] = -1,
++		[_SC_ASYNCHRONOUS_IO] = -1,
+ 		[_SC_PRIORITIZED_IO] = -1,
+ 		[_SC_SYNCHRONIZED_IO] = -1,
+ 		[_SC_FSYNC] = VER,
+@@ -48,9 +48,9 @@ long sysconf(int name)
+ 		[_SC_MEMLOCK] = VER,
+ 		[_SC_MEMLOCK_RANGE] = VER,
+ 		[_SC_MEMORY_PROTECTION] = VER,
+-		[_SC_MESSAGE_PASSING] = VER,
+-		[_SC_SEMAPHORES] = VER,
+-		[_SC_SHARED_MEMORY_OBJECTS] = VER,
++		[_SC_MESSAGE_PASSING] = -1,
++		[_SC_SEMAPHORES] = -1,
++		[_SC_SHARED_MEMORY_OBJECTS] = -1,
+ 		[_SC_AIO_LISTIO_MAX] = -1,
+ 		[_SC_AIO_MAX] = -1,
+ 		[_SC_AIO_PRIO_DELTA_MAX] = JT_ZERO, /* ?? */
+@@ -80,7 +80,7 @@ long sysconf(int name)
+ 		[_SC_2_SW_DEV] = -1,
+ 		[_SC_2_LOCALEDEF] = -1,
+ 		[_SC_IOV_MAX] = IOV_MAX,
+-		[_SC_THREADS] = VER,
++		[_SC_THREADS] = -1,
+ 		[_SC_THREAD_SAFE_FUNCTIONS] = VER,
+ 		[_SC_GETGR_R_SIZE_MAX] = -1,
+ 		[_SC_GETPW_R_SIZE_MAX] = -1,
+@@ -90,12 +90,12 @@ long sysconf(int name)
+ 		[_SC_THREAD_KEYS_MAX] = PTHREAD_KEYS_MAX,
+ 		[_SC_THREAD_STACK_MIN] = PTHREAD_STACK_MIN,
+ 		[_SC_THREAD_THREADS_MAX] = -1,
+-		[_SC_THREAD_ATTR_STACKADDR] = VER,
+-		[_SC_THREAD_ATTR_STACKSIZE] = VER,
+-		[_SC_THREAD_PRIORITY_SCHEDULING] = VER,
++		[_SC_THREAD_ATTR_STACKADDR] = -1,
++		[_SC_THREAD_ATTR_STACKSIZE] = -1,
++		[_SC_THREAD_PRIORITY_SCHEDULING] = -1,
+ 		[_SC_THREAD_PRIO_INHERIT] = -1,
+ 		[_SC_THREAD_PRIO_PROTECT] = -1,
+-		[_SC_THREAD_PROCESS_SHARED] = VER,
++		[_SC_THREAD_PROCESS_SHARED] = -1,
+ 		[_SC_NPROCESSORS_CONF] = JT_NPROCESSORS_CONF,
+ 		[_SC_NPROCESSORS_ONLN] = JT_NPROCESSORS_ONLN,
+ 		[_SC_PHYS_PAGES] = JT_PHYS_PAGES,
+@@ -107,7 +107,7 @@ long sysconf(int name)
+ 		[_SC_XOPEN_UNIX] = 1,
+ 		[_SC_XOPEN_CRYPT] = -1,
+ 		[_SC_XOPEN_ENH_I18N] = 1,
+-		[_SC_XOPEN_SHM] = 1,
++		[_SC_XOPEN_SHM] = -1,
+ 		[_SC_2_CHAR_TERM] = -1,
+ 		[_SC_2_UPE] = -1,
+ 		[_SC_XOPEN_XPG2] = -1,
+@@ -121,14 +121,14 @@ long sysconf(int name)
+ 		[_SC_XOPEN_LEGACY] = -1,
+ 		[_SC_XOPEN_REALTIME] = -1,
+ 		[_SC_XOPEN_REALTIME_THREADS] = -1,
+-		[_SC_ADVISORY_INFO] = VER,
+-		[_SC_BARRIERS] = VER,
++		[_SC_ADVISORY_INFO] = -1,
++		[_SC_BARRIERS] = -1,
+ 		[_SC_CLOCK_SELECTION] = VER,
+-		[_SC_CPUTIME] = VER,
+-		[_SC_THREAD_CPUTIME] = VER,
++		[_SC_CPUTIME] = -1,
++		[_SC_THREAD_CPUTIME] = -1,
+ 		[_SC_MONOTONIC_CLOCK] = VER,
+-		[_SC_READER_WRITER_LOCKS] = VER,
+-		[_SC_SPIN_LOCKS] = VER,
++		[_SC_READER_WRITER_LOCKS] = -1,
++		[_SC_SPIN_LOCKS] = -1,
+ 		[_SC_REGEXP] = 1,
+ 		[_SC_SHELL] = 1,
+ 		[_SC_SPAWN] = VER,
+@@ -154,8 +154,8 @@ long sysconf(int name)
+ 		[_SC_TRACE_INHERIT] = -1,
+ 		[_SC_TRACE_LOG] = -1,
+ 
+-		[_SC_IPV6] = VER,
+-		[_SC_RAW_SOCKETS] = VER,
++		[_SC_IPV6] = -1,
++		[_SC_RAW_SOCKETS] = -1,
+ 		[_SC_V7_ILP32_OFF32] = -1,
+ 		[_SC_V7_ILP32_OFFBIG] = sizeof(long)==4 ? 1 : -1,
+ 		[_SC_V7_LP64_OFF64] = sizeof(long)==8 ? 1 : -1,
+diff --git a/src/internal/stdio_impl.h b/src/internal/stdio_impl.h
+index 0b2438d..25b6168 100644
+--- a/src/internal/stdio_impl.h
++++ b/src/internal/stdio_impl.h
+@@ -6,6 +6,11 @@
+ 
+ #define UNGET 8
+ 
++/* Hyle: how much text is collected for one write. Each one costs a request
++ * to a server, and in a file much more. BUFSIZ stays small, because programs
++ * use it for arrays of their own. */
++#define HYLE_BUFFER 65536
++
+ #define FFINALLOCK(f) ((f)->lock>=0 ? __lockfile((f)) : 0)
+ #define FLOCK(f) int __need_unlock = ((f)->lock>=0 ? __lockfile((f)) : 0)
+ #define FUNLOCK(f) do { if (__need_unlock) __unlockfile((f)); } while (0)
+diff --git a/src/legacy/getusershell.c b/src/legacy/getusershell.c
+index 1c5d98e..bc97f6b 100644
+--- a/src/legacy/getusershell.c
++++ b/src/legacy/getusershell.c
+@@ -16,7 +16,7 @@ void endusershell(void)
+ 
+ void setusershell(void)
+ {
+-	if (!f) f = fopen("/etc/shells", "rbe");
++	if (!f) f = fopen("/usr/etc/shells", "rbe");
+ 	if (!f) f = fmemopen((void *)defshells, sizeof defshells - 1, "rb");
+ }
+ 
+diff --git a/src/malloc/free.c b/src/malloc/free.c
+index 3944f7b..0cbcdf8 100644
+--- a/src/malloc/free.c
++++ b/src/malloc/free.c
+@@ -1,6 +1,9 @@
+ #include <stdlib.h>
+ 
++hidden void __hyle_look();
++
+ void free(void *p)
+ {
+ 	__libc_free(p);
++	__hyle_look();
+ }
+diff --git a/src/malloc/lite_malloc.c b/src/malloc/lite_malloc.c
+index 43a988f..231d4ca 100644
+--- a/src/malloc/lite_malloc.c
++++ b/src/malloc/lite_malloc.c
+@@ -8,6 +8,8 @@
+ #include "syscall.h"
+ #include "fork_impl.h"
+ 
++hidden void __hyle_look();
++
+ #define ALIGN 16
+ 
+ /* This function returns true if the interval [old,new]
+@@ -110,8 +112,19 @@ void *__libc_malloc(size_t n)
+ 	return __libc_malloc_impl(n);
+ }
+ 
++/* Hyle: a handler for a signal runs only inside of the library. So a program
++ * that computes and uses memory looks here, but only every 10 ms, because it
++ * takes time. The answer says when that is over. */
++void __hyle_look()
++{
++	static unsigned long next;
++	unsigned long now = __builtin_ia32_rdtsc();
++	if (now - next < -1UL/2) next = now + __syscall(SYS_hyle_look);
++}
++
+ static void *default_malloc(size_t n)
+ {
++	__hyle_look();
+ 	return __libc_malloc_impl(n);
+ }
+ 
+diff --git a/src/malloc/realloc.c b/src/malloc/realloc.c
+index fb0e8b7..3cae49a 100644
+--- a/src/malloc/realloc.c
++++ b/src/malloc/realloc.c
+@@ -1,6 +1,9 @@
+ #include <stdlib.h>
+ 
++hidden void __hyle_look();
++
+ void *realloc(void *p, size_t n)
+ {
++	__hyle_look();
+ 	return __libc_realloc(p, n);
+ }
+diff --git a/src/mq/mq_close.c b/src/mq/mq_close.c
+index a61f094..bb70a88 100644
+--- a/src/mq/mq_close.c
++++ b/src/mq/mq_close.c
+@@ -1,7 +1,9 @@
+ #include <mqueue.h>
+-#include "syscall.h"
++#include <errno.h>
+ 
+ int mq_close(mqd_t mqd)
+ {
+-	return syscall(SYS_close, mqd);
++	/* Hyle: there are no queues, so this is no number of one. */
++	errno = ENOSYS;
++	return -1;
+ }
+diff --git a/src/network/getnameinfo.c b/src/network/getnameinfo.c
+index 133c15b..7cfb6d1 100644
+--- a/src/network/getnameinfo.c
++++ b/src/network/getnameinfo.c
+@@ -47,7 +47,7 @@ static void reverse_hosts(char *buf, const unsigned char *a, unsigned scopeid, i
+ 	char line[512], *p, *z;
+ 	unsigned char _buf[1032], atmp[16];
+ 	struct address iplit;
+-	FILE _f, *f = __fopen_rb_ca("/etc/hosts", &_f, _buf, sizeof _buf);
++	FILE _f, *f = __fopen_rb_ca("/usr/etc/hosts", &_f, _buf, sizeof _buf);
+ 	if (!f) return;
+ 	if (family == AF_INET) {
+ 		memcpy(atmp+12, a, 4);
+@@ -88,7 +88,7 @@ static void reverse_services(char *buf, int port, int dgram)
+ 	unsigned long svport;
+ 	char line[128], *p, *z;
+ 	unsigned char _buf[1032];
+-	FILE _f, *f = __fopen_rb_ca("/etc/services", &_f, _buf, sizeof _buf);
++	FILE _f, *f = __fopen_rb_ca("/usr/etc/services", &_f, _buf, sizeof _buf);
+ 	if (!f) return;
+ 	while (fgets(line, sizeof line, f)) {
+ 		if ((p=strchr(line, '#'))) *p++='\n', *p=0;
+diff --git a/src/network/lookup_name.c b/src/network/lookup_name.c
+index 3521818..b54104a 100644
+--- a/src/network/lookup_name.c
++++ b/src/network/lookup_name.c
+@@ -52,7 +52,7 @@ static int name_from_hosts(struct address buf[static MAXADDRS], char canon[stati
+ 	size_t l = strlen(name);
+ 	int cnt = 0, badfam = 0, have_canon = 0;
+ 	unsigned char _buf[1032];
+-	FILE _f, *f = __fopen_rb_ca("/etc/hosts", &_f, _buf, sizeof _buf);
++	FILE _f, *f = __fopen_rb_ca("/usr/etc/hosts", &_f, _buf, sizeof _buf);
+ 	if (!f) switch (errno) {
+ 	case ENOENT:
+ 	case ENOTDIR:
+diff --git a/src/network/lookup_serv.c b/src/network/lookup_serv.c
+index ae38277..b813395 100644
+--- a/src/network/lookup_serv.c
++++ b/src/network/lookup_serv.c
+@@ -70,7 +70,7 @@ int __lookup_serv(struct service buf[static MAXSERVS], const char *name, int pro
+ 	size_t l = strlen(name);
+ 
+ 	unsigned char _buf[1032];
+-	FILE _f, *f = __fopen_rb_ca("/etc/services", &_f, _buf, sizeof _buf);
++	FILE _f, *f = __fopen_rb_ca("/usr/etc/services", &_f, _buf, sizeof _buf);
+ 	if (!f) switch (errno) {
+ 	case ENOENT:
+ 	case ENOTDIR:
+diff --git a/src/network/resolvconf.c b/src/network/resolvconf.c
+index ceabf08..ed16ce0 100644
+--- a/src/network/resolvconf.c
++++ b/src/network/resolvconf.c
+@@ -18,7 +18,7 @@ int __get_resolv_conf(struct resolvconf *conf, char *search, size_t search_sz)
+ 	conf->attempts = 2;
+ 	if (search) *search = 0;
+ 
+-	f = __fopen_rb_ca("/etc/resolv.conf", &_f, _buf, sizeof _buf);
++	f = __fopen_rb_ca("/usr/etc/resolv.conf", &_f, _buf, sizeof _buf);
+ 	if (!f) switch (errno) {
+ 	case ENOENT:
+ 	case ENOTDIR:
+diff --git a/src/passwd/getgr_a.c b/src/passwd/getgr_a.c
+index 8455040..b8ba11b 100644
+--- a/src/passwd/getgr_a.c
++++ b/src/passwd/getgr_a.c
+@@ -26,7 +26,7 @@ int __getgr_a(const char *name, gid_t gid, struct group *gr, char **buf, size_t
+ 	*res = 0;
+ 
+ 	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
+-	f = fopen("/etc/group", "rbe");
++	f = fopen("/usr/etc/group", "rbe");
+ 	if (!f) {
+ 		rv = errno;
+ 		goto done;
+diff --git a/src/passwd/getgrent.c b/src/passwd/getgrent.c
+index 835b9ab..f405a9c 100644
+--- a/src/passwd/getgrent.c
++++ b/src/passwd/getgrent.c
+@@ -16,7 +16,7 @@ struct group *getgrent()
+ {
+ 	struct group *res;
+ 	size_t size=0, nmem=0;
+-	if (!f) f = fopen("/etc/group", "rbe");
++	if (!f) f = fopen("/usr/etc/group", "rbe");
+ 	if (!f) return 0;
+ 	__getgrent_a(f, &gr, &line, &size, &mem, &nmem, &res);
+ 	return res;
+diff --git a/src/passwd/getgrouplist.c b/src/passwd/getgrouplist.c
+index 301824c..937c935 100644
+--- a/src/passwd/getgrouplist.c
++++ b/src/passwd/getgrouplist.c
+@@ -43,7 +43,7 @@ int getgrouplist(const char *user, gid_t gid, gid_t *groups, int *ngroups)
+ 	}
+ 	fclose(f);
+ 
+-	f = fopen("/etc/group", "rbe");
++	f = fopen("/usr/etc/group", "rbe");
+ 	if (!f && errno != ENOENT && errno != ENOTDIR)
+ 		goto cleanup;
+ 
+diff --git a/src/passwd/getpw_a.c b/src/passwd/getpw_a.c
+index 15a70c0..f2d0a7e 100644
+--- a/src/passwd/getpw_a.c
++++ b/src/passwd/getpw_a.c
+@@ -27,7 +27,7 @@ int __getpw_a(const char *name, uid_t uid, struct passwd *pw, char **buf, size_t
+ 
+ 	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
+ 
+-	f = fopen("/etc/passwd", "rbe");
++	f = fopen("/usr/etc/passwd", "rbe");
+ 	if (!f) {
+ 		rv = errno;
+ 		goto done;
+diff --git a/src/passwd/getpwent.c b/src/passwd/getpwent.c
+index f2bd516..90f6cee 100644
+--- a/src/passwd/getpwent.c
++++ b/src/passwd/getpwent.c
+@@ -16,7 +16,7 @@ weak_alias(setpwent, endpwent);
+ struct passwd *getpwent()
+ {
+ 	struct passwd *res;
+-	if (!f) f = fopen("/etc/passwd", "rbe");
++	if (!f) f = fopen("/usr/etc/passwd", "rbe");
+ 	if (!f) return 0;
+ 	__getpwent_a(f, &pw, &line, &size, &res);
+ 	return res;
+diff --git a/src/passwd/getspnam_r.c b/src/passwd/getspnam_r.c
+index 541e853..3397484 100644
+--- a/src/passwd/getspnam_r.c
++++ b/src/passwd/getspnam_r.c
+@@ -80,7 +80,7 @@ int getspnam_r(const char *name, struct spwd *sp, char *buf, size_t size, struct
+ 		return errno = ERANGE;
+ 
+ 	/* Protect against truncation */
+-	if (snprintf(path, sizeof path, "/etc/tcb/%s/shadow", name) >= sizeof path)
++	if (snprintf(path, sizeof path, "/usr/etc/tcb/%s/shadow", name) >= sizeof path)
+ 		return errno = EINVAL;
+ 
+ 	fd = open(path, O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+@@ -96,7 +96,7 @@ int getspnam_r(const char *name, struct spwd *sp, char *buf, size_t size, struct
+ 	} else {
+ 		if (errno != ENOENT && errno != ENOTDIR)
+ 			return errno;
+-		f = fopen("/etc/shadow", "rbe");
++		f = fopen("/usr/etc/shadow", "rbe");
+ 		if (!f) {
+ 			if (errno != ENOENT && errno != ENOTDIR)
+ 				return errno;
+diff --git a/src/process/execvp.c b/src/process/execvp.c
+index ef3b9dd..cdfe5df 100644
+--- a/src/process/execvp.c
++++ b/src/process/execvp.c
+@@ -6,6 +6,23 @@
+ 
+ extern char **__environ;
+ 
++/* Hyle: a file that is no program is a script for the shell, as POSIX wants it. */
++static int run(const char *path, char *const argv[], char *const envp[])
++{
++	size_t n = 0;
++	execve(path, argv, envp);
++	if (errno != ENOEXEC) return -1;
++	while (argv[n]) n++;
++	const char *words[n+3];
++	words[0] = argv[0] ? argv[0] : "sh";
++	words[1] = path;
++	for (size_t i=1; i<n; i++) words[i+1] = argv[i];
++	words[n ? n+1 : 2] = 0;
++	execve("/bin/sh", (char *const *)words, envp);
++	errno = ENOEXEC;
++	return -1;
++}
++
+ int __execvpe(const char *file, char *const argv[], char *const envp[])
+ {
+ 	const char *p, *z, *path = getenv("PATH");
+@@ -16,7 +33,7 @@ int __execvpe(const char *file, char *const argv[], char *const envp[])
+ 	if (!*file) return -1;
+ 
+ 	if (strchr(file, '/'))
+-		return execve(file, argv, envp);
++		return run(file, argv, envp);
+ 
+ 	if (!path) path = "/usr/local/bin:/bin:/usr/bin";
+ 	k = strnlen(file, NAME_MAX+1);
+@@ -36,7 +53,7 @@ int __execvpe(const char *file, char *const argv[], char *const envp[])
+ 		memcpy(b, p, z-p);
+ 		b[z-p] = '/';
+ 		memcpy(b+(z-p)+(z>p), file, k+1);
+-		execve(b, argv, envp);
++		run(b, argv, envp);
+ 		switch (errno) {
+ 		case EACCES:
+ 			seen_eacces = 1;
+diff --git a/src/process/posix_spawn.c b/src/process/posix_spawn.c
+index 8294598..4484fdd 100644
+--- a/src/process/posix_spawn.c
++++ b/src/process/posix_spawn.c
+@@ -1,219 +1,47 @@
+ #define _GNU_SOURCE
+ #include <spawn.h>
+-#include <sched.h>
+ #include <unistd.h>
+ #include <signal.h>
+-#include <fcntl.h>
+-#include <errno.h>
+-#include <sys/wait.h>
++#include <stdlib.h>
+ #include "syscall.h"
+-#include "lock.h"
+ #include "pthread_impl.h"
+ #include "fdop.h"
+ 
+-struct args {
+-	int p[2];
+-	sigset_t oldmask;
++/* Hyle: the layer makes the new program out of these words, without a copy
++ * of this one. Its part `spawn` knows this order. */
++struct hyle_spawn {
+ 	const char *path;
+-	const posix_spawn_file_actions_t *fa;
+-	const posix_spawnattr_t *restrict attr;
++	/* Where to look for a name without a slash, or 0. */
++	const char *search;
+ 	char *const *argv, *const *envp;
++	/* The last action. The others follow in `prev`, in their order. */
++	const struct fdop *actions;
++	long flags, group;
++	sigset_t def, mask;
+ };
+ 
+-static int __sys_dup2(int old, int new)
+-{
+-#ifdef SYS_dup2
+-	return __syscall(SYS_dup2, old, new);
+-#else
+-	return __syscall(SYS_dup3, old, new, 0);
+-#endif
+-}
+-
+-static int child(void *args_vp)
+-{
+-	int i, ret;
+-	struct sigaction sa = {0};
+-	struct args *args = args_vp;
+-	int p = args->p[1];
+-	const posix_spawn_file_actions_t *fa = args->fa;
+-	const posix_spawnattr_t *restrict attr = args->attr;
+-	sigset_t hset;
+-
+-	close(args->p[0]);
+-
+-	/* All signal dispositions must be either SIG_DFL or SIG_IGN
+-	 * before signals are unblocked. Otherwise a signal handler
+-	 * from the parent might get run in the child while sharing
+-	 * memory, with unpredictable and dangerous results. To
+-	 * reduce overhead, sigaction has tracked for us which signals
+-	 * potentially have a signal handler. */
+-	__get_handler_set(&hset);
+-	for (i=1; i<_NSIG; i++) {
+-		if ((attr->__flags & POSIX_SPAWN_SETSIGDEF)
+-		     && sigismember(&attr->__def, i)) {
+-			sa.sa_handler = SIG_DFL;
+-		} else if (sigismember(&hset, i)) {
+-			if (i-32<3U) {
+-				sa.sa_handler = SIG_IGN;
+-			} else {
+-				__libc_sigaction(i, 0, &sa);
+-				if (sa.sa_handler==SIG_IGN) continue;
+-				sa.sa_handler = SIG_DFL;
+-			}
+-		} else {
+-			continue;
+-		}
+-		__libc_sigaction(i, &sa, 0);
+-	}
+-
+-	if (attr->__flags & POSIX_SPAWN_SETSID)
+-		if ((ret=__syscall(SYS_setsid)) < 0)
+-			goto fail;
+-
+-	if (attr->__flags & POSIX_SPAWN_SETPGROUP)
+-		if ((ret=__syscall(SYS_setpgid, 0, attr->__pgrp)))
+-			goto fail;
+-
+-	/* Use syscalls directly because the library functions attempt
+-	 * to do a multi-threaded synchronized id-change, which would
+-	 * trash the parent's state. */
+-	if (attr->__flags & POSIX_SPAWN_RESETIDS)
+-		if ((ret=__syscall(SYS_setgid, __syscall(SYS_getgid))) ||
+-		    (ret=__syscall(SYS_setuid, __syscall(SYS_getuid))) )
+-			goto fail;
+-
+-	if (fa && fa->__actions) {
+-		struct fdop *op;
+-		int fd;
+-		for (op = fa->__actions; op->next; op = op->next);
+-		for (; op; op = op->prev) {
+-			/* It's possible that a file operation would clobber
+-			 * the pipe fd used for synchronizing with the
+-			 * parent. To avoid that, we dup the pipe onto
+-			 * an unoccupied fd. */
+-			if (op->fd == p) {
+-				ret = __syscall(SYS_dup, p);
+-				if (ret < 0) goto fail;
+-				__syscall(SYS_close, p);
+-				p = ret;
+-			}
+-			switch(op->cmd) {
+-			case FDOP_CLOSE:
+-				__syscall(SYS_close, op->fd);
+-				break;
+-			case FDOP_DUP2:
+-				fd = op->srcfd;
+-				if (fd == p) {
+-					ret = -EBADF;
+-					goto fail;
+-				}
+-				if (fd != op->fd) {
+-					if ((ret=__sys_dup2(fd, op->fd))<0)
+-						goto fail;
+-				} else {
+-					ret = __syscall(SYS_fcntl, fd, F_GETFD);
+-					ret = __syscall(SYS_fcntl, fd, F_SETFD,
+-					                ret & ~FD_CLOEXEC);
+-					if (ret<0)
+-						goto fail;
+-				}
+-				break;
+-			case FDOP_OPEN:
+-				fd = __sys_open(op->path, op->oflag, op->mode);
+-				if ((ret=fd) < 0) goto fail;
+-				if (fd != op->fd) {
+-					if ((ret=__sys_dup2(fd, op->fd))<0)
+-						goto fail;
+-					__syscall(SYS_close, fd);
+-				}
+-				break;
+-			case FDOP_CHDIR:
+-				ret = __syscall(SYS_chdir, op->path);
+-				if (ret<0) goto fail;
+-				break;
+-			case FDOP_FCHDIR:
+-				ret = __syscall(SYS_fchdir, op->fd);
+-				if (ret<0) goto fail;
+-				break;
+-			}
+-		}
+-	}
+-
+-	/* Close-on-exec flag may have been lost if we moved the pipe
+-	 * to a different fd. We don't use F_DUPFD_CLOEXEC above because
+-	 * it would fail on older kernels and atomicity is not needed --
+-	 * in this process there are no threads or signal handlers. */
+-	__syscall(SYS_fcntl, p, F_SETFD, FD_CLOEXEC);
+-
+-	pthread_sigmask(SIG_SETMASK, (attr->__flags & POSIX_SPAWN_SETSIGMASK)
+-		? &attr->__mask : &args->oldmask, 0);
+-
+-	int (*exec)(const char *, char *const *, char *const *) =
+-		attr->__fn ? (int (*)())attr->__fn : execve;
+-
+-	exec(args->path, args->argv, args->envp);
+-	ret = -errno;
+-
+-fail:
+-	/* Since sizeof errno < PIPE_BUF, the write is atomic. */
+-	ret = -ret;
+-	if (ret) {
+-		int r;
+-		do r = __syscall(SYS_write, p, &ret, sizeof ret);
+-		while (r<0 && r!=-EPIPE);
+-	}
+-	_exit(127);
+-}
+-
+-
+ int posix_spawn(pid_t *restrict res, const char *restrict path,
+ 	const posix_spawn_file_actions_t *fa,
+ 	const posix_spawnattr_t *restrict attr,
+ 	char *const argv[restrict], char *const envp[restrict])
+ {
+-	pid_t pid;
+-	char stack[1024+PATH_MAX];
+-	int ec=0, cs;
+-	struct args args;
+-
+-	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
+-
+-	args.path = path;
+-	args.fa = fa;
+-	args.attr = attr ? attr : &(const posix_spawnattr_t){0};
+-	args.argv = argv;
+-	args.envp = envp;
+-	pthread_sigmask(SIG_BLOCK, SIGALL_SET, &args.oldmask);
+-
+-	/* The lock guards both against seeing a SIGABRT disposition change
+-	 * by abort and against leaking the pipe fd to fork-without-exec. */
+-	LOCK(__abort_lock);
+-
+-	if (pipe2(args.p, O_CLOEXEC)) {
+-		UNLOCK(__abort_lock);
+-		ec = errno;
+-		goto fail;
+-	}
+-
+-	pid = __clone(child, stack+sizeof stack,
+-		CLONE_VM|CLONE_VFORK|SIGCHLD, &args);
+-	close(args.p[1]);
+-	UNLOCK(__abort_lock);
+-
+-	if (pid > 0) {
+-		if (read(args.p[0], &ec, sizeof ec) != sizeof ec) ec = 0;
+-		else waitpid(pid, &(int){0}, 0);
+-	} else {
+-		ec = -pid;
++	const struct fdop *op = fa ? fa->__actions : 0;
++	struct hyle_spawn args = { .path = path, .argv = argv, .envp = envp };
++
++	while (op && op->next) op = op->next;
++	args.actions = op;
++	if (attr) {
++		args.flags = attr->__flags;
++		args.group = attr->__pgrp;
++		args.def = attr->__def;
++		args.mask = attr->__mask;
++		if (attr->__fn) {
++			args.search = getenv("PATH");
++			if (!args.search) args.search = "/usr/bin:/bin";
++		}
+ 	}
+-
+-	close(args.p[0]);
+-
+-	if (!ec && res) *res = pid;
+-
+-fail:
+-	pthread_sigmask(SIG_SETMASK, &args.oldmask, 0);
+-	pthread_setcancelstate(cs, 0);
+-
+-	return ec;
++	long pid = __syscall(SYS_hyle_spawn, &args);
++	if (pid < 0) return -pid;
++	if (res) *res = pid;
++	return 0;
+ }
+diff --git a/src/process/posix_spawn_file_actions_addchdir.c b/src/process/posix_spawn_file_actions_addchdir.c
+index 7f2590a..039cc05 100644
+--- a/src/process/posix_spawn_file_actions_addchdir.c
++++ b/src/process/posix_spawn_file_actions_addchdir.c
+@@ -2,9 +2,10 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <errno.h>
++#include "libc.h"
+ #include "fdop.h"
+ 
+-int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *restrict fa, const char *restrict path)
++int posix_spawn_file_actions_addchdir(posix_spawn_file_actions_t *restrict fa, const char *restrict path)
+ {
+ 	struct fdop *op = malloc(sizeof *op + strlen(path) + 1);
+ 	if (!op) return ENOMEM;
+@@ -16,3 +17,5 @@ int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *restrict fa
+ 	fa->__actions = op;
+ 	return 0;
+ }
++
++weak_alias(posix_spawn_file_actions_addchdir, posix_spawn_file_actions_addchdir_np);
+diff --git a/src/process/posix_spawn_file_actions_addfchdir.c b/src/process/posix_spawn_file_actions_addfchdir.c
+index e89ede8..cd89ab9 100644
+--- a/src/process/posix_spawn_file_actions_addfchdir.c
++++ b/src/process/posix_spawn_file_actions_addfchdir.c
+@@ -2,9 +2,10 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <errno.h>
++#include "libc.h"
+ #include "fdop.h"
+ 
+-int posix_spawn_file_actions_addfchdir_np(posix_spawn_file_actions_t *fa, int fd)
++int posix_spawn_file_actions_addfchdir(posix_spawn_file_actions_t *fa, int fd)
+ {
+ 	if (fd < 0) return EBADF;
+ 	struct fdop *op = malloc(sizeof *op);
+@@ -16,3 +17,5 @@ int posix_spawn_file_actions_addfchdir_np(posix_spawn_file_actions_t *fa, int fd
+ 	fa->__actions = op;
+ 	return 0;
+ }
++
++weak_alias(posix_spawn_file_actions_addfchdir, posix_spawn_file_actions_addfchdir_np);
+diff --git a/src/process/x86_64/vfork.s b/src/process/x86_64/vfork.s
+index 9114439..e0858b6 100644
+--- a/src/process/x86_64/vfork.s
++++ b/src/process/x86_64/vfork.s
+@@ -1,10 +1,5 @@
++/* Hyle: the same as fork, which POSIX has always allowed. */
+ .global vfork
+ .type vfork,@function
+ vfork:
+-	pop %rdx
+-	mov $58,%eax
+-	syscall
+-	push %rdx
+-	mov %rax,%rdi
+-	.hidden __syscall_ret
+-	jmp __syscall_ret
++	jmp fork
+diff --git a/src/signal/sig2str.c b/src/signal/sig2str.c
+new file mode 100644
+index 0000000..23686f0
+--- /dev/null
++++ b/src/signal/sig2str.c
+@@ -0,0 +1,71 @@
++/* Hyle: the two functions that POSIX 2024 has added, and musl 1.2.6 lacks. */
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static const char names[][8] = {
++	[SIGHUP] = "HUP", [SIGINT] = "INT", [SIGQUIT] = "QUIT", [SIGILL] = "ILL",
++	[SIGTRAP] = "TRAP", [SIGABRT] = "ABRT", [SIGBUS] = "BUS", [SIGFPE] = "FPE",
++	[SIGKILL] = "KILL", [SIGUSR1] = "USR1", [SIGSEGV] = "SEGV", [SIGUSR2] = "USR2",
++	[SIGPIPE] = "PIPE", [SIGALRM] = "ALRM", [SIGTERM] = "TERM", [SIGSTKFLT] = "STKFLT",
++	[SIGCHLD] = "CHLD", [SIGCONT] = "CONT", [SIGSTOP] = "STOP", [SIGTSTP] = "TSTP",
++	[SIGTTIN] = "TTIN", [SIGTTOU] = "TTOU", [SIGURG] = "URG", [SIGXCPU] = "XCPU",
++	[SIGXFSZ] = "XFSZ", [SIGVTALRM] = "VTALRM", [SIGPROF] = "PROF", [SIGWINCH] = "WINCH",
++	[SIGPOLL] = "POLL", [SIGPWR] = "PWR", [SIGSYS] = "SYS",
++};
++#define COUNT ((int)(sizeof names / sizeof *names))
++
++int sig2str(int sig, char *str)
++{
++	int min = SIGRTMIN, max = SIGRTMAX;
++	if (sig > 0 && sig < COUNT && names[sig][0]) {
++		strcpy(str, names[sig]);
++	} else if (sig < min || sig > max) {
++		return -1;
++	} else if (sig == min) {
++		strcpy(str, "RTMIN");
++	} else if (sig == max) {
++		strcpy(str, "RTMAX");
++	} else if (sig - min <= max - sig) {
++		sprintf(str, "RTMIN+%d", sig - min);
++	} else {
++		sprintf(str, "RTMAX-%d", max - sig);
++	}
++	return 0;
++}
++
++static int number(const char *s, int least, int most, int *n)
++{
++	int value = 0;
++	if (!*s) return -1;
++	for (; *s; s++) {
++		if (*s < '0' || *s > '9' || value > most) return -1;
++		value = 10*value + *s - '0';
++	}
++	if (value < least || value > most) return -1;
++	*n = value;
++	return 0;
++}
++
++int str2sig(const char *restrict str, int *restrict sig)
++{
++	int min = SIGRTMIN, max = SIGRTMAX, n = 0;
++	for (int i = 1; i < COUNT; i++) if (names[i][0] && !strcmp(str, names[i])) {
++		*sig = i;
++		return 0;
++	}
++	if (!strncmp(str, "RTMIN", 5)) {
++		if (str[5] && (str[5] != '+' || number(str+6, 1, max-min, &n))) return -1;
++		*sig = min + n;
++		return 0;
++	}
++	if (!strncmp(str, "RTMAX", 5)) {
++		if (str[5] && (str[5] != '-' || number(str+6, 1, max-min, &n))) return -1;
++		*sig = max - n;
++		return 0;
++	}
++	if (number(str, 1, _NSIG-1, &n) || (n >= 32 && n < min)) return -1;
++	*sig = n;
++	return 0;
++}
+diff --git a/src/signal/x86_64/restore.s b/src/signal/x86_64/restore.s
+index 27d6cf3..22a232d 100644
+--- a/src/signal/x86_64/restore.s
++++ b/src/signal/x86_64/restore.s
+@@ -1,8 +1,9 @@
++/* Hyle: the layer calls a handler like any other function, so nothing ever
++   returns to this place. */
+ 	nop
+ .global __restore_rt
+ .hidden __restore_rt
+ .type __restore_rt,@function
+ __restore_rt:
+-	mov $15, %rax
+-	syscall
++	ud2
+ .size __restore_rt,.-__restore_rt
+diff --git a/src/stdio/__fdopen.c b/src/stdio/__fdopen.c
+index 116e78e..90860bb 100644
+--- a/src/stdio/__fdopen.c
++++ b/src/stdio/__fdopen.c
+@@ -18,7 +18,7 @@ FILE *__fdopen(int fd, const char *mode)
+ 	}
+ 
+ 	/* Allocate FILE+buffer or fail */
+-	if (!(f=malloc(sizeof *f + UNGET + BUFSIZ))) return 0;
++	if (!(f=malloc(sizeof *f + UNGET + HYLE_BUFFER))) return 0;
+ 
+ 	/* Zero-fill only the struct, not the buffer */
+ 	memset(f, 0, sizeof *f);
+@@ -39,7 +39,7 @@ FILE *__fdopen(int fd, const char *mode)
+ 
+ 	f->fd = fd;
+ 	f->buf = (unsigned char *)f + sizeof *f + UNGET;
+-	f->buf_size = BUFSIZ;
++	f->buf_size = HYLE_BUFFER;
+ 
+ 	/* Activate line buffered mode for terminals */
+ 	f->lbf = EOF;
+diff --git a/src/stdio/stdin.c b/src/stdio/stdin.c
+index 5aa5262..64dd99a 100644
+--- a/src/stdio/stdin.c
++++ b/src/stdio/stdin.c
+@@ -2,7 +2,7 @@
+ 
+ #undef stdin
+ 
+-static unsigned char buf[BUFSIZ+UNGET];
++static unsigned char buf[HYLE_BUFFER+UNGET];
+ hidden FILE __stdin_FILE = {
+ 	.buf = buf+UNGET,
+ 	.buf_size = sizeof buf-UNGET,
+diff --git a/src/stdio/stdout.c b/src/stdio/stdout.c
+index 4985a41..49c2040 100644
+--- a/src/stdio/stdout.c
++++ b/src/stdio/stdout.c
+@@ -2,7 +2,7 @@
+ 
+ #undef stdout
+ 
+-static unsigned char buf[BUFSIZ+UNGET];
++static unsigned char buf[HYLE_BUFFER+UNGET];
+ hidden FILE __stdout_FILE = {
+ 	.buf = buf+UNGET,
+ 	.buf_size = sizeof buf-UNGET,
+diff --git a/src/thread/x86_64/__set_thread_area.s b/src/thread/x86_64/__set_thread_area.s
+index 7347ff4..1dfb626 100644
+--- a/src/thread/x86_64/__set_thread_area.s
++++ b/src/thread/x86_64/__set_thread_area.s
+@@ -1,11 +1,9 @@
+-/* Copyright 2011-2012 Nicholas J. Kain, licensed under standard MIT license */
++/* Hyle: programs may set this register themselves. */
+ .text
+ .global __set_thread_area
+ .hidden __set_thread_area
+ .type __set_thread_area,@function
+ __set_thread_area:
+-	mov %rdi,%rsi           /* shift for syscall */
+-	movl $0x1002,%edi       /* SET_FS register */
+-	movl $158,%eax          /* set fs segment to */
+-	syscall                 /* arch_prctl(SET_FS, arg)*/
++	wrfsbase %rdi
++	xor %eax,%eax
+ 	ret
+diff --git a/src/thread/x86_64/__unmapself.s b/src/thread/x86_64/__unmapself.s
+index e2689e6..c45c783 100644
+--- a/src/thread/x86_64/__unmapself.s
++++ b/src/thread/x86_64/__unmapself.s
+@@ -1,10 +1,6 @@
+-/* Copyright 2011-2012 Nicholas J. Kain, licensed under standard MIT license */
++/* Hyle: only the end of a second Thread needs this. */
+ .text
+ .global __unmapself
+ .type   __unmapself,@function
+ __unmapself:
+-	movl $11,%eax   /* SYS_munmap */
+-	syscall         /* munmap(arg2,arg3) */
+-	xor %rdi,%rdi   /* exit() args: always return success */
+-	movl $60,%eax   /* SYS_exit */
+-	syscall         /* exit(0) */
++	ud2
+diff --git a/src/thread/x86_64/clone.s b/src/thread/x86_64/clone.s
+index 6e47bc0..60dd9c4 100644
+--- a/src/thread/x86_64/clone.s
++++ b/src/thread/x86_64/clone.s
+@@ -1,28 +1,8 @@
++/* Hyle: programs with several Threads come with M17. */
+ .text
+ .global __clone
+ .hidden __clone
+ .type   __clone,@function
+ __clone:
+-	xor %eax,%eax
+-	mov $56,%al
+-	mov %rdi,%r11
+-	mov %rdx,%rdi
+-	mov %r8,%rdx
+-	mov %r9,%r8
+-	mov 8(%rsp),%r10
+-	mov %r11,%r9
+-	and $-16,%rsi
+-	sub $8,%rsi
+-	mov %rcx,(%rsi)
+-	syscall
+-	test %eax,%eax
+-	jnz 1f
+-	xor %ebp,%ebp
+-	pop %rdi
+-	call *%r9
+-	mov %eax,%edi
+-	xor %eax,%eax
+-	mov $60,%al
+-	syscall
+-	hlt
+-1:	ret
++	mov $-38,%rax           /* ENOSYS */
++	ret
+diff --git a/src/thread/x86_64/syscall_cp.s b/src/thread/x86_64/syscall_cp.s
+index 4f10171..5937dbd 100644
+--- a/src/thread/x86_64/syscall_cp.s
++++ b/src/thread/x86_64/syscall_cp.s
+@@ -1,3 +1,5 @@
++/* Hyle: the same as on Linux, but it asks the layer. The first argument is
++   the address of a number that says whether the Thread has been cancelled. */
+ .text
+ .global __cp_begin
+ .hidden __cp_begin
+@@ -6,6 +8,7 @@
+ .global __cp_cancel
+ .hidden __cp_cancel
+ .hidden __cancel
++.hidden __hyle_syscall
+ .global __syscall_cp_asm
+ .hidden __syscall_cp_asm
+ .type   __syscall_cp_asm,@function
+@@ -15,16 +18,16 @@ __cp_begin:
+ 	mov (%rdi),%eax
+ 	test %eax,%eax
+ 	jnz __cp_cancel
+-	mov %rdi,%r11
+-	mov %rsi,%rax
+-	mov %rdx,%rdi
+-	mov %rcx,%rsi
+-	mov %r8,%rdx
+-	mov %r9,%r10
+-	mov 8(%rsp),%r8
+-	mov 16(%rsp),%r9
+-	mov %r11,8(%rsp)
+-	syscall
++	mov %rsi,%rdi
++	mov %rdx,%rsi
++	mov %rcx,%rdx
++	mov %r8,%rcx
++	mov %r9,%r8
++	mov 8(%rsp),%r9
++	mov 16(%rsp),%rax
++	push %rax
++	call __hyle_syscall
++	pop %rcx
+ __cp_end:
+ 	ret
+ __cp_cancel:
+diff --git a/src/time/__tz.c b/src/time/__tz.c
+index 54ed4cf..f92e9f7 100644
+--- a/src/time/__tz.c
++++ b/src/time/__tz.c
+@@ -6,6 +6,7 @@
+ #include <sys/mman.h>
+ #include <ctype.h>
+ #include "libc.h"
++#include "syscall.h"
+ #include "lock.h"
+ #include "fork_impl.h"
+ 
+@@ -131,8 +132,10 @@ static void do_tzset()
+ 	static const char search[] =
+ 		"/usr/share/zoneinfo/\0/share/zoneinfo/\0/etc/zoneinfo/\0";
+ 
++	/* Hyle: without a setting, the clock knows the zone. */
++	char zone[24];
+ 	s = getenv("TZ");
+-	if (!s) s = "/etc/localtime";
++	if (!s) s = __syscall(SYS_hyle_zone, zone, sizeof zone) ? __utc : zone;
+ 	if (!*s) s = __utc;
+ 
+ 	if (old_tz && !strcmp(s, old_tz)) return;
+@@ -171,7 +174,7 @@ static void do_tzset()
+ 	if (!posix_form) {
+ 		if (*s == ':') s++;
+ 		if (*s == '/' || *s == '.') {
+-			if (!libc.secure || !strcmp(s, "/etc/localtime"))
++			if (!libc.secure || 0)
+ 				map = __map_file(s, &map_size);
+ 		} else {
+ 			size_t l = strlen(s);
+diff --git a/src/time/clock_getcpuclockid.c b/src/time/clock_getcpuclockid.c
+index bce1e8a..1d4f326 100644
+--- a/src/time/clock_getcpuclockid.c
++++ b/src/time/clock_getcpuclockid.c
+@@ -5,10 +5,11 @@
+ 
+ int clock_getcpuclockid(pid_t pid, clockid_t *clk)
+ {
++	/* Hyle: a program cannot learn how much time it has used. */
+ 	struct timespec ts;
+ 	clockid_t id = (-pid-1)*8U + 2;
+ 	int ret = __syscall(SYS_clock_getres, id, &ts);
+-	if (ret == -EINVAL) ret = -ESRCH;
++	if (ret == -EINVAL) ret = -ENOSYS;
+ 	if (ret) return -ret;
+ 	*clk = id;
+ 	return 0;
+diff --git a/src/time/timer_delete.c b/src/time/timer_delete.c
+index b0bfac0..3ace5dc 100644
+--- a/src/time/timer_delete.c
++++ b/src/time/timer_delete.c
+@@ -10,5 +10,5 @@ int timer_delete(timer_t t)
+ 		__syscall(SYS_tkill, td->tid, SIGTIMER);
+ 		return 0;
+ 	}
+-	return __syscall(SYS_timer_delete, t);
++	return syscall(SYS_timer_delete, t);
+ }

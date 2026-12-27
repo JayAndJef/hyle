@@ -211,7 +211,10 @@ impl Person {
     }
 
     /// Does the same with another limit.
-    fn run_within(&mut self, line: &str, limit: Duration) -> Result<Vec<String>> {
+    ///
+    /// # Errors
+    /// Fails if the line does not end in time.
+    pub fn run_within(&mut self, line: &str, limit: Duration) -> Result<Vec<String>> {
         self.control.press(&["ctrl", "l"])?;
         self.wait_for("an empty screen", COMMAND, |rows| rows == [PROMPT])?;
         self.type_line(line)?;

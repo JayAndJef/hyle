@@ -25,6 +25,7 @@ mod stick_image;
 mod stops;
 mod system;
 mod trust;
+mod unix;
 mod web;
 
 use std::path::PathBuf;
@@ -124,9 +125,22 @@ enum Command {
         /// internet. Nobody can connect to Hyle from outside
         #[arg(long)]
         network: bool,
+        /// Add the Unix programs that `cargo xtask unix` has built
+        #[arg(long)]
+        unix: bool,
         /// What limits the devices, such as the disk
         #[arg(long, value_enum, default_value_t = Iommu::Amd)]
         iommu: Iommu,
+    },
+    /// Builds the C library and the foreign programs in ports/, or only some of them
+    Unix {
+        /// Their names
+        names: Vec<String>,
+    },
+    /// Starts Hyle with the Unix programs, and runs lines in its shell
+    TryUnix {
+        /// The lines
+        lines: Vec<String>,
     },
     /// Makes a folder with which a real computer starts Hyle, and prints how to use it. Installs
     /// nothing
@@ -194,6 +208,8 @@ fn run(command: &Command) -> Result {
             qemu::boot(*times, image, build, computer).map(|summary| println!("{summary}"))
         }
         Command::Laptop => laptop::prepare(),
+        Command::Unix { names } => unix::build(names).map(|summary| println!("{summary}")),
+        Command::TryUnix { lines } => unix::try_out(lines),
         Command::Stick { size } => stick_image::prepare(*size),
         Command::Measure {
             programs: true,
@@ -215,8 +231,14 @@ fn run(command: &Command) -> Result {
             usb,
             stick,
             network,
+            unix,
             iommu,
         } => {
+            let image = if *unix {
+                Image::SystemWithUnix
+            } else {
+                Image::System
+            };
             let firmware = if *uefi {
                 Firmware::Uefi
             } else {
@@ -241,7 +263,7 @@ fn run(command: &Command) -> Result {
                 stick: stick.as_deref(),
                 has_network: *network,
             };
-            qemu::open_window(firmware, build, *iommu, devices)
+            qemu::open_window(image, firmware, build, *iommu, devices)
         }
     }
 }
