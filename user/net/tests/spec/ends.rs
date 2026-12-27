@@ -334,3 +334,21 @@ fn it_starts_without_a_clock() {
     world.pass(30_100);
     assert_eq!(request.now(), Err(TIMED_OUT));
 }
+
+#[test]
+fn a_new_clock_gets_the_alarms_of_the_old_one() {
+    for time in [1_000, 15_000, 29_000] {
+        let world = World::new();
+        let program = world.program(20);
+        let other = world.program(21);
+        other.buffer();
+        let connect = program.connect(STRANGER, 80);
+        world.pass(time);
+        world.end_clock();
+        world.start_clock();
+        other.ask(STATE, [0; 4]).unwrap();
+        // Nobody sends a message or a packet from now on, so only an alarm can end this.
+        world.pass(31_000);
+        assert_eq!(connect.answer(), Some(Err(TIMED_OUT)), "after {time}");
+    }
+}

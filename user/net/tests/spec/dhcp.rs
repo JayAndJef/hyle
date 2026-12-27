@@ -4,7 +4,7 @@ use std::net::Ipv4Addr;
 
 use crate::judge::Place;
 use crate::lan::{BY_HAND, Dice, FRIEND, Lan, OWN, Offer, PLACE, ROUTER, udp};
-use crate::wire::{Dhcp, EVERYBODY, Frame};
+use crate::wire::{Body, Dhcp, EVERYBODY, Frame};
 use crate::world::{NO_NETWORK, World, ready};
 
 const SECOND: u64 = 1_000;
@@ -516,4 +516,76 @@ fn a_bad_line() {
         world.pass(600 * SECOND);
         assert_eq!(world.state(), ready(&Offer::new()), "seed {seed}");
     }
+}
+
+/// Gives a wrong confirmation of an offer, and then the right one.
+fn refuses_confirmation(change: impl Fn(&mut Offer)) {
+    let world = without_server();
+    let right = Offer::new();
+    world.give(&right.pack(&right.answer(&last_question(&world), 2)));
+    let request = last_question(&world);
+    assert_eq!(request.kind(), 3);
+    let mut wrong = right.clone();
+    change(&mut wrong);
+    world.give(&wrong.pack(&wrong.answer(&request, 5)));
+    assert_eq!(world.state(), NO_ADDRESS, "{:?}", wrong.answer(&request, 5));
+    give_right(&world, &right, &right.pack(&right.answer(&request, 5)));
+    assert_eq!(world.state(), ready(&right));
+}
+
+#[test]
+fn only_the_chosen_server_confirms() {
+    refuses_confirmation(|offer| offer.server = FRIEND);
+}
+
+#[test]
+fn a_server_confirms_another_address_than_it_has_offered() {
+    // The question names the address (RFC 2131, 4.3.2 and 4.4.1).
+    refuses_confirmation(|offer| offer.place.own = Ipv4Addr::new(10, 0, 2, 200));
+}
+
+#[test]
+fn a_mask_with_a_hole_is_none() {
+    for mask in [[255, 0, 255, 0], [255, 255, 255, 1], [0, 255, 255, 255]] {
+        let world = without_server();
+        let offer = Offer::new();
+        world.give(&offer.pack(&offer.answer(&last_question(&world), 2)));
+        let request = last_question(&world);
+        assert_eq!(request.kind(), 3);
+        let mut answer = offer.answer(&request, 5);
+        for (kind, bytes) in &mut answer.options {
+            if *kind == 1 {
+                *bytes = mask.to_vec();
+            }
+        }
+        world.give(&offer.pack(&answer));
+        assert_eq!(world.state(), NO_ADDRESS, "{mask:?}");
+    }
+}
+
+#[test]
+fn a_fragment_brings_no_address() {
+    let world = without_server();
+    let offer = lie();
+    let question = last_question(&world);
+    for fragment in [0x2000, 0x2008, 8] {
+        let mut frame = offer.pack(&offer.answer(&question, 2));
+        let Body::Ip(ip) = &mut frame.body else {
+            panic!("not IP");
+        };
+        ip.fragment = fragment;
+        world.give(&frame);
+        assert_eq!(last_question(&world), question, "{fragment:x}");
+    }
+}
+
+#[test]
+fn it_asks_again_after_half_the_time() {
+    // The usual time in RFC 2131, 4.4.5.
+    let world = World::with(|lan| lan.offer.seconds = Some(1_000));
+    world.lan().dhcp.clear();
+    world.pass(498 * SECOND);
+    assert!(world.lan().dhcp.is_empty());
+    world.pass(4 * SECOND);
+    assert_eq!(world.lan().dhcp.len(), 1);
 }

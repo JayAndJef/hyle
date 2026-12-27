@@ -2,7 +2,7 @@
 
 use crate::judge::Flow;
 use crate::lan::{ALIVE, BY_HAND, FRIEND, Manner, STRANGER, text};
-use crate::wire::{ACK, FIN, PSH, RST, SYN};
+use crate::wire::{ACK, Body, FIN, PSH, RST, SYN};
 use crate::world::{
     LIMIT, NOT_ALLOWED, NOT_FOUND, Program, READ, RESET, TIMED_OUT, WRITE, World, Wrong,
 };
@@ -631,4 +631,40 @@ fn a_silent_side() {
     assert_eq!(read, Ok([2, 0, 0, 0]));
     world.pass(200);
     after(&program, stream, b"rly", TIMED_OUT);
+}
+
+#[test]
+fn a_confirmation_never_has_an_old_number() {
+    // Both sides send the same again, because each confirmation has got lost. If the one of `net`
+    // had a number that the other side has confirmed already, that side would drop it, and send its
+    // bytes for ever (RFC 9293, 3.10.7.4: only a segment inside of the window counts).
+    let world = World::new();
+    let program = world.program(20);
+    program.buffer();
+    let (stream, flow) = program.open(FRIEND, 80, ALIVE);
+    for _ in 0..3 {
+        program.put(stream, &text(2, 40_000));
+    }
+    world.peer(flow).manner = BY_HAND;
+    let bytes = world.peer(flow).clone().data(b"abc");
+    world.give(&bytes);
+    program.put(stream, &text(3, 20_000));
+    // The last bytes may wait until the others are confirmed.
+    let sent = world.segments(flow);
+    let last = sent.iter().rfind(|one| !one.data.is_empty()).unwrap();
+    let next = last.seq + u32::try_from(last.data.len()).unwrap();
+    // It goes back to the first byte that nobody has confirmed.
+    world.pass(2_000);
+    let Body::Ip(ip) = &bytes.body else {
+        panic!("not IP");
+    };
+    let mut again = ip.tcp().unwrap();
+    assert!(next > again.ack + 10_000);
+    again.ack = next;
+    world.take();
+    let frame = world.peer(flow).pack(&again);
+    world.give(&frame);
+    let segments = world.segments(flow);
+    let answer = segments.iter().find(|one| one.data.is_empty());
+    assert_eq!(answer.expect("no confirmation").seq, next);
 }
