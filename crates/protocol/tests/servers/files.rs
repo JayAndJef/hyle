@@ -265,6 +265,8 @@ fn constants_are_those_of_the_page() {
     let lengths = (files::MAX_NAME, files::MAX_PATH, files::MAX_FROM_TOP);
     assert_eq!(lengths, (252, 1_024, 4_096));
     assert_eq!((files::BUFFER_PAGES, files::MAX_CLIENTS), (16, 128));
+    let large = (files::LARGE_BUFFER_PAGES, files::LARGE_BUFFERS);
+    assert_eq!(large, (64, 16));
     assert_eq!((files::MAX_GAP, files::DEFAULT_LIMIT), (1_048_576, 4_096));
 }
 

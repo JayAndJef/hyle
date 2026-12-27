@@ -53,18 +53,18 @@ fn cat_copies_in_large_pieces_and_loses_nothing() {
     world.quietly("cat a a > b");
     assert!(world.read("b") == [&contents[..], &contents[..]].concat());
     let protocol = streams::NUMBER.get();
-    assert_eq!(world.count(protocol, streams::READ), 2 * 17);
-    assert_eq!(world.count(protocol, streams::WRITE), 2 * 16);
+    assert_eq!(world.count(protocol, streams::READ), 2 * 5);
+    assert_eq!(world.count(protocol, streams::WRITE), 2 * 4);
 }
 
 #[test]
 fn cat_goes_on_after_a_file_that_cannot_be_read_to_its_end() {
     let world = World::with(&["b"]);
-    world.write("a", &[b'a'; 100_000]);
+    world.write("a", &[b'a'; 400_000]);
     world.refuse(streams::NUMBER.get(), streams::READ, 1, Error::OutOfMemory);
     let ran = world.run("cat a b > c");
     assert_eq!(ran, self::ran(1, "", "cat: a: no RAM is left\n"));
-    let expected = [&[b'a'; 65_536][..], b"b"].concat();
+    let expected = [&[b'a'; 262_144][..], b"b"].concat();
     assert!(world.read("c") == expected);
 }
 

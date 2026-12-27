@@ -15,12 +15,10 @@ use runtime::files::Listed;
 use runtime::root::RootCalls;
 use runtime::streams::Stream;
 
+use crate::input::LARGE_PIECE;
 use crate::path::{folder_of, join, last_part, push};
 use crate::tool::Tool;
 use crate::tree::Tree;
-
-/// How many bytes are copied at once. So many fit into the buffer of the file server.
-const PIECE: usize = 1 << 16;
 
 /// Copies files, and with `-r` also folders.
 pub fn cp<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'w str>) -> u64 {
@@ -45,7 +43,7 @@ pub fn cp<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'
         done: Vec::new(),
         made: Vec::new(),
         inside: BTreeSet::new(),
-        piece: vec![0; PIECE],
+        piece: vec![0; LARGE_PIECE],
     };
     let mut is_done = true;
     for source in sources {

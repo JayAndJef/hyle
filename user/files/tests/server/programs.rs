@@ -21,7 +21,7 @@ fn both_protocols_use_the_same_buffer() {
     let init = world.init();
     let mut program = world.new_program(20, 1);
     let first = program.ask(0x5_0001, &[]).unwrap();
-    assert_eq!(first[1..], [16, 0, 0]);
+    assert_eq!(first[1..], [64, 0, 0]);
     for label in [0x6_0001, 0x5_0001] {
         assert_eq!(program.ask(label, &[]), Ok(first));
     }
@@ -59,6 +59,32 @@ fn a_file_can_be_as_long_as_the_buffer_in_one_request() {
     init.write_all(stream, &bytes).unwrap();
     init.move_to(stream, 0).unwrap();
     assert_eq!(init.read_all(stream), bytes);
+}
+
+/// "If 16 programs have such a large one already, it has 16."
+#[test]
+fn sixteen_programs_get_a_large_buffer() {
+    let root = StandIn::root();
+    let world = World::new(&root, 100);
+    // One of them is `init`.
+    let init = world.init();
+    let ask = |number| world.new_program(number, 1).ask(0x6_0001, &[]).unwrap();
+    let large: Vec<_> = (100..115).map(ask).collect();
+    assert!(large.iter().all(|answer| answer[1] == 64));
+    let small = world.new_program(200, 1);
+    let first = small.ask(0x6_0001, &[]).unwrap();
+    assert_eq!(first[1], 16);
+    assert_eq!(ask(201)[1], 16);
+    // Its size counts, and not that of the others.
+    let wrong = Error::InvalidArgument(protocol::Argument::Word2);
+    assert_eq!(small.ask(READ, &[1_000, 65_537]), Err(wrong));
+    assert_eq!(small.ask(READ, &[1_000, 65_536]), Err(Error::NotFound));
+    // When one ends, the next new program gets a large one. Nobody's buffer changes.
+    world.end(104);
+    assert_eq!(small.ask(0x6_0001, &[]), Ok(first));
+    assert_eq!(ask(202)[1], 64);
+    assert_eq!(ask(203)[1], 16);
+    init.fill("/a", b"abc");
 }
 
 #[test]

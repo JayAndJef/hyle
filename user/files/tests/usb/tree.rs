@@ -136,25 +136,25 @@ fn the_list_of_the_top_has_usb_at_its_place() {
 fn a_full_buffer_ends_before_usb() {
     let world = World::with(&["a"]).stay();
     let init = world.init();
-    // Each entry has 18 + 250 bytes, so 244 of them and not 245 fit into 65,536 bytes.
+    // Each entry has 18 + 250 bytes, so 978 of them and not 979 fit into 262,144 bytes.
     let name = |number: usize| format!("m{number:0>249}");
-    for number in 0..244 {
+    for number in 0..978 {
         init.make_folder(&format!("/{}", name(number))).unwrap();
     }
     let (entries, more) = init.list_once("/", "home").unwrap();
-    // 244 × 268 is 65,392, and the 21 bytes of `usb` fit too.
-    assert_eq!((entries.len(), more), (245, false));
-    init.make_folder(&format!("/n{}", "n".repeat(110))).unwrap();
+    // 978 × 268 is 262,104, and the 21 bytes of `usb` fit too.
+    assert_eq!((entries.len(), more), (979, false));
+    init.make_folder(&format!("/n{}", "n".repeat(6))).unwrap();
     // Now 15 bytes are left.
     let (entries, more) = init.list_once("/", "home").unwrap();
-    assert_eq!((entries.len(), more), (245, true));
-    let last = &entries[244].0;
+    assert_eq!((entries.len(), more), (979, true));
+    let last = &entries[978].0;
     let (entries, more) = init.list_once("/", last).unwrap();
     assert_eq!((entries, more), (vec![("usb".into(), FOLDER, 0)], false));
     // This one has no room. `usb` would fit, but then a program would miss the other.
     init.make_folder(&format!("/m{}", "x".repeat(200))).unwrap();
     let (entries, more) = init.list_once("/", "home").unwrap();
-    assert_eq!((entries.len(), more), (244, true));
+    assert_eq!((entries.len(), more), (978, true));
 }
 
 #[test]
@@ -723,7 +723,7 @@ fn streams_have_their_errors() {
     let (writes, _) = init.open("/usb/a", WRITE).unwrap();
     let wrong = Error::InvalidArgument(Argument::Word2);
     assert_eq!(init.read(writes, 0), Err(wrong));
-    assert_eq!(init.read(reads, 65_537), Err(wrong));
+    assert_eq!(init.read(reads, 262_145), Err(wrong));
     assert_eq!(init.read(writes, 1), Err(Error::NotAllowed));
     assert_eq!(init.write(reads, b"x"), Err(Error::NotAllowed));
     assert_eq!(init.read(writes + 1, 1), Err(Error::NotFound));

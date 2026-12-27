@@ -88,6 +88,12 @@ pub const OTHER_PLACE: Error = own_error(107);
 /// How many Pages the buffer has.
 pub const BUFFER_PAGES: u64 = 16;
 
+/// How many Pages it has if fewer than [`LARGE_BUFFERS`] programs have such a large one.
+pub const LARGE_BUFFER_PAGES: u64 = 64;
+
+/// How many programs can have a large buffer at the same time.
+pub const LARGE_BUFFERS: usize = 16;
+
 /// The first position that is too high for every file.
 pub const POSITION_END: u64 = 1 << 48;
 

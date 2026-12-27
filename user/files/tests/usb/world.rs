@@ -174,7 +174,8 @@ impl World {
         let connection = Connection::with_calls(self.server.client(number), SLOT, None);
         let root = Root::with_calls(self.root.client(number));
         let buffer = connection.open_buffer(&root, files::NUMBER).unwrap();
-        assert_eq!(buffer.size() as u64, files::BUFFER_PAGES * 4_096);
+        let sizes = [files::BUFFER_PAGES, files::LARGE_BUFFER_PAGES].map(|pages| pages * 4_096);
+        assert!(sizes.contains(&(buffer.size() as u64)));
         Program {
             world: self,
             number,

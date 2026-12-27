@@ -74,14 +74,24 @@ fn the_example_of_the_page_works() {
 
 #[test]
 fn a_file_of_any_size_arrives_whole_and_in_large_pieces() {
-    for size in [0, 1, 4_096, 65_535, 65_536, 65_537, 1 << 20, 3_000_001] {
+    for size in [
+        0,
+        1,
+        4_096,
+        65_537,
+        262_143,
+        262_144,
+        262_145,
+        1 << 20,
+        3_000_001,
+    ] {
         let world = World::new();
         let contents = many(size);
         world.write("a", &contents);
         world.quietly("cp a b");
         assert!(world.read("b") == contents, "{size}");
         assert!(world.read("a") == contents, "{size}");
-        let pieces = size.div_ceil(1 << 16);
+        let pieces = size.div_ceil(1 << 18);
         let protocol = streams::NUMBER.get();
         assert_eq!(world.count(protocol, streams::WRITE), pieces);
         assert_eq!(world.count(protocol, streams::READ), pieces + 1);
@@ -116,12 +126,12 @@ fn without_room_it_says_so_and_goes_on() {
 fn an_error_in_the_middle_counts_and_the_next_file_is_copied() {
     for (operation, path) in [(streams::READ, "a"), (streams::WRITE, "e/a")] {
         let world = World::with(&["b", "e/"]);
-        world.write("a", &many(200_000));
+        world.write("a", &many(800_000));
         world.refuse(streams::NUMBER.get(), operation, 2, Error::OutOfMemory);
         let ran = world.run("cp a b e");
         let message = format!("cp: {path}: no RAM is left\n");
         assert_eq!(ran, self::ran(1, "", &message));
-        assert!(world.read("e/a") == many(200_000)[..131_072]);
+        assert!(world.read("e/a") == many(800_000)[..524_288]);
         assert_eq!(world.read("e/b"), b"b");
     }
 }

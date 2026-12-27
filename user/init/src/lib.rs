@@ -96,9 +96,12 @@ const OWN_PAGES: u64 = 1_000;
 /// How many Pages of its limit the file server needs for itself and for the buffers of its
 /// clients. The others are for files.
 ///
+/// With 128 clients, the buffers alone take 2,816: 64 for each of the first 16, and 16 for each
+/// of the others.
+///
 /// It also needs PageTables and lists for the bytes of files, which take about 1 Page for every
 /// 100. So it gets 1 for every 64 on top. This was measured with one file that uses everything.
-const FILES_OWN_PAGES: u64 = 2_500;
+const FILES_OWN_PAGES: u64 = 3_300;
 
 /// How many Pages more it needs with a disk: 1,024 for the blocks that it remembers, 256 for a
 /// larger stack, and about 1,000 for the work of RedoxFS.

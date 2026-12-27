@@ -50,7 +50,7 @@ fn ps_lists_all_programs() {
         "\
 NUMBER  CREATOR  STATE      KIB    SHARE  SECONDS  NAME
      1        0  running   {:>4}      2.0   61.002  init
-     2        1  running    384     of 1           -
+     2        1  running    576     of 1           -
      3        1  running    320     of 1           -
      4        1  running    320     of 1           -
      5        1  running    320     of 1           -

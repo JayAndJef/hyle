@@ -412,7 +412,7 @@ fn errors_count_in_the_order_of_the_page() {
     assert_eq!(program.write(stream, b"x"), Err(Error::NotFound));
     let read = |stream, most| program.ask(streams::Request::Read { stream, most });
     assert_eq!(read(stream, 0), Err(wrong(Argument::Word2)));
-    assert_eq!(read(stream, 65_537), Err(wrong(Argument::Word2)));
+    assert_eq!(read(stream, 262_145), Err(wrong(Argument::Word2)));
 
     init.make_folder("/other").unwrap();
     for (old, new, error) in [
@@ -526,17 +526,17 @@ fn nothing_gets_into_the_programs_by_renaming() {
 #[test]
 fn a_long_folder_comes_in_pieces() {
     let (root, clock) = (StandIn::root(), Paper::default());
-    let server = start(&root, &clock, 1000);
+    let server = start(&root, &clock, 4000);
     let init = Program::new(&root, &server, 1);
-    let names: Vec<String> = (0..600).map(|number| format!("{number:0200}")).collect();
+    let names: Vec<String> = (0..2_000).map(|number| format!("{number:0200}")).collect();
     for name in &names {
         let (stream, _) = init.open(&["/home/", name].concat(), 10).unwrap();
         init.close(stream).unwrap();
     }
     let (mut all, bytes, more) = init.list("/home", "").unwrap();
-    // As many entries of 218 bytes as fit into 65,536.
-    assert_eq!((all.len(), bytes, more), (300, 300 * 218, true));
-    let (rest, _, more) = init.list("/home", &all[299]).unwrap();
+    // As many entries of 218 bytes as fit into 262,144.
+    assert_eq!((all.len(), bytes, more), (1_202, 1_202 * 218, true));
+    let (rest, _, more) = init.list("/home", &all[1_201]).unwrap();
     all.extend(rest);
     assert_eq!((all, more), (names, false));
     let last = init.list("/home", "1").unwrap();

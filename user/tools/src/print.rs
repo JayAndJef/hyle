@@ -11,7 +11,7 @@ use runtime::command::Command;
 use runtime::root::RootCalls;
 use runtime::streams::Stream;
 
-use crate::input::{PIECE, file_behind};
+use crate::input::{LARGE_PIECE, file_behind};
 use crate::tool::Tool;
 use crate::tree::Tree;
 
@@ -32,7 +32,7 @@ pub fn cat<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &
         output: command
             .stream(command.streams().stdout)
             .and_then(|out| file_behind(&out)),
-        piece: vec![0; PIECE],
+        piece: vec![0; LARGE_PIECE],
     };
     let mut is_done = true;
     for path in paths {

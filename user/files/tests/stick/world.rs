@@ -18,7 +18,7 @@ const SERVER: u64 = 7;
 pub const STICK: u64 = 8;
 
 /// The size of the buffer in bytes.
-pub const BUFFER: usize = 65_536;
+pub const BUFFER: usize = 262_144;
 
 // The labels, as the pages list them.
 pub const OPEN: u64 = 0x6_0010;
@@ -192,7 +192,7 @@ impl World {
     pub fn program(&self, number: u64, creator: u64) -> Program<'_> {
         let mut program = self.new_program(number, creator);
         let [share, pages, ..] = program.ask(0x6_0001, &[]).unwrap();
-        assert_eq!(pages, 16);
+        assert!([16, 64].contains(&pages), "{pages}");
         program.map(share);
         program
     }
@@ -437,7 +437,8 @@ impl Program<'_> {
     /// Makes a file with these contents.
     pub fn fill(&self, path: &str, bytes: &[u8]) {
         let (stream, _) = self.open(path, 2 | 8 | 16).unwrap();
-        for part in bytes.chunks(BUFFER) {
+        // The stick takes no more of a request.
+        for part in bytes.chunks(65_536) {
             assert_eq!(self.write(stream, part), Ok(part.len() as u64));
         }
         self.close(stream).unwrap();
