@@ -5,11 +5,12 @@ use std::process::Command;
 
 use crate::world::{World, ran};
 
-/// How much memory the process can have, in KiB. The test itself needs a part of it.
-const MEMORY: &str = "81920";
+/// How much memory the process can have, in KiB. The test itself needs a part of it: the stand-in for
+/// the root program reserves 33 MiB for each of two areas, and uses little of that.
+const MEMORY: &str = "116736";
 
 /// How many pieces the input has, of 64 KiB each. Together, they are larger than that.
-const PIECES: usize = 1_600;
+const PIECES: usize = 2_000;
 
 /// Says to the test that it runs in the other process.
 const VARIABLE: &str = "HYLE_LITTLE_MEMORY";
