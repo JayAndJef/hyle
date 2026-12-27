@@ -8,7 +8,7 @@ use std::rc::Rc;
 use abi::SlotName;
 use edit::edit;
 use files::FileServer;
-use protocol::files::{Create, EntryKind, How, Rights};
+use protocol::files::{Create, EntryKind, How, Rights, Thing};
 use protocol::keyboard::{Key, KeyCode, Special};
 use protocol::screen;
 use protocol::start_page::{self, Streams};
@@ -211,7 +211,12 @@ pub struct Watched {
     /// Refuses requests with this error: first so many are carried out, and then so many are
     /// refused.
     refusal: Cell<Option<(usize, usize, Error)>>,
+    /// Does this once, before a request of the editor that comes after so many others.
+    interruption: RefCell<Option<Interruption>>,
 }
+
+/// After how many requests something happens, and what.
+type Interruption = (usize, Box<dyn FnOnce()>);
 
 impl Watched {
     fn new(server: &'static dyn Reachable) -> &'static Self {
@@ -219,7 +224,15 @@ impl Watched {
             server,
             labels: RefCell::default(),
             refusal: Cell::new(None),
+            interruption: RefCell::default(),
         })
+    }
+
+    /// Does something once, before the next request of the editor that comes after so many from
+    /// now on.
+    pub fn interrupt(&self, after: usize, act: impl FnOnce() + 'static) {
+        let after = self.labels.borrow().len() + after;
+        *self.interruption.borrow_mut() = Some((after, Box::new(act)));
     }
 
     /// Refuses `count` requests of the editor after `after` others.
@@ -254,6 +267,12 @@ impl Reachable for Watched {
         target: Option<SlotName>,
     ) -> Result<Received, abi::Error> {
         if client != ProgramNumber::INIT {
+            let count = self.labels.borrow().len();
+            let is_now = |(after, _): &mut Interruption| *after == count;
+            let interruption = self.interruption.borrow_mut().take_if(is_now);
+            if let Some((_, act)) = interruption {
+                act();
+            }
             self.labels.borrow_mut().push(request.label);
             match self.refusal.take() {
                 Some((0, count, error)) => {
@@ -285,6 +304,7 @@ pub type Step<'a> = (&'a str, &'a dyn Fn(&World));
 
 /// The computer. `init` is the shell here, and controls the terminal.
 pub struct World {
+    root: &'static StandIn<RootStandIn>,
     network: &'static Network<'static>,
     pub files: &'static Watched,
     pub terminal: &'static Watched,
@@ -293,6 +313,8 @@ pub struct World {
     init: &'static Links<Calls>,
     next: Cell<u64>,
     rights: Cell<Rights>,
+    /// The top folder of the editor.
+    top: RefCell<String>,
 }
 
 impl World {
@@ -325,6 +347,7 @@ impl World {
         network.add(3, name("terminal/1"), terminal).unwrap();
         let init = keep(Links::new(network.root(1)));
         let world = Self {
+            root,
             network,
             files,
             terminal,
@@ -333,6 +356,7 @@ impl World {
             init,
             next: Cell::new(100),
             rights: Cell::new(Rights::ReadWrite),
+            top: RefCell::new("/".into()),
         };
         let console = Terminal::new(world.console());
         console.control(ProgramNumber::INIT).unwrap();
@@ -348,6 +372,46 @@ impl World {
     /// Returns the files as `init` sees them.
     pub fn files(&self) -> Files<'static, Calls> {
         Files::new(self.init.get(name("files")).unwrap())
+    }
+
+    /// Lets the editor see only this folder and what is in it, from now on.
+    pub fn let_see_only(&self, top: &str) {
+        *self.top.borrow_mut() = top.into();
+    }
+
+    /// Gives the memory of the computer to the next one of this Thread. Nobody may use this one
+    /// any more.
+    pub fn give_memory_back(self) {
+        self.root.server().give_memory_back();
+    }
+
+    /// Returns everything from `/` on, with the contents of the files. Folders end with `/`, and
+    /// links with `@`, followed by their target.
+    pub fn tree(&self) -> Vec<(String, String)> {
+        let files = self.files();
+        let mut tree = Vec::new();
+        let mut rest = vec![String::from("/")];
+        while let Some(folder) = rest.pop() {
+            for entry in files.entries(&folder).unwrap() {
+                let path = format!("{folder}{}", entry.name);
+                tree.push(match entry.thing {
+                    Thing::Folder => {
+                        rest.push(format!("{path}/"));
+                        (format!("{path}/"), String::new())
+                    }
+                    Thing::File => {
+                        let contents = self.read(&path).unwrap();
+                        (path, contents)
+                    }
+                    Thing::Link => {
+                        let target = files.read_link(&path).unwrap();
+                        (format!("{path}@"), String::from_utf8(target).unwrap())
+                    }
+                });
+            }
+        }
+        tree.sort();
+        tree
     }
 
     /// Lets the editor only read files from now on.
@@ -423,7 +487,8 @@ impl World {
         let number = self.next.replace(self.next.get() + 1);
         let program = ProgramNumber::new(number).unwrap();
         let rights = self.rights.get();
-        self.files().let_into(program, "/", ".", rights).unwrap();
+        let top = self.top.borrow();
+        self.files().let_into(program, &top, ".", rights).unwrap();
         for stream in [INPUT, OUTPUT] {
             let stream = Stream::new(self.console(), stream);
             stream.let_in(program).unwrap();

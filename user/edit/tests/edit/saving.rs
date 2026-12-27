@@ -2,7 +2,7 @@
 
 use protocol::Error;
 use protocol::files::{
-    DISK_FAILED, EntryKind, FULL, LOOK_UP, MAX_FROM_TOP, OPEN, REMOVE, RENAME, TOO_FAR,
+    DISK_FAILED, EntryKind, FULL, LOOK_UP, MAX_FROM_TOP, OPEN, READ_LINK, REMOVE, RENAME, TOO_FAR,
 };
 use protocol::streams::{CLOSE, WRITE};
 
@@ -30,6 +30,8 @@ fn saving_goes_through_a_new_file() {
                     u64::from(protocol) << 16 | u64::from(operation)
                 };
                 let requests = [
+                    // Whether `a` is a link.
+                    label(FILES, READ_LINK),
                     label(FILES, LOOK_UP),
                     label(FILES, OPEN),
                     label(STREAMS, WRITE),
@@ -296,8 +298,11 @@ fn without_rights_the_text_stays() {
 #[test]
 fn a_failure_at_any_request_leaves_the_old_file() {
     let text = "a line\n".repeat(30_000);
-    // Looking, opening, writing four times, closing, looking and giving the new name.
-    let requests = 1 + 1 + 4 + 1 + 1 + 1;
+    // Looking, asking where a link leads, opening, writing four times, closing, looking and giving
+    // the new name.
+    let requests = 1 + 1 + 1 + 4 + 1 + 1 + 1;
+    // So many come before the new file is there.
+    let before = 3;
     for error in [DISK_FAILED, FULL, Error::Gone, Error::LimitReached, TOO_FAR] {
         for after in 0..requests {
             for count in [1, usize::MAX] {
@@ -309,9 +314,9 @@ fn a_failure_at_any_request_leaves_the_old_file() {
                     assert_eq!(world.read("a").unwrap(), text);
                     assert_eq!(world.rows()[0], "xa line");
                     // Only if nothing works any more, a part of the new file is left.
-                    let is_left = count > 1 && after > 1;
+                    let is_left = count > 1 && after >= before;
                     assert_eq!(world.names().contains(&"a.new".into()), is_left);
-                    if count == 1 && after > 1 {
+                    if count == 1 && after >= before {
                         assert_eq!(world.files.count(FILES, REMOVE), 1);
                     }
                 };
@@ -329,7 +334,7 @@ fn a_failure_at_any_request_leaves_the_old_file() {
                     }),
                     ("y", &nothing),
                 ];
-                let is_left = count > 1 && after > 1;
+                let is_left = count > 1 && after >= before;
                 world.edit("a", &steps[..if is_left { 5 } else { 4 }]);
                 assert_eq!(world.read("a").unwrap(), format!("x{text}"));
                 assert_eq!(world.names(), ["a"]);

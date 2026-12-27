@@ -215,7 +215,7 @@ fn rm_removes_a_folder_there() {
 #[test]
 fn ls_shows_the_stick() {
     let world = World::with_stick(&["B", "a", "d/", "d/c"]);
-    assert_eq!(world.run("ls /"), ran(0, "bin\nhome\nusb\n", ""));
+    assert_eq!(world.run("ls /"), ran(0, "bin\nhome\ntmp\nusb\n", ""));
     assert_eq!(world.run("ls /usb"), ran(0, "B\na\nd\n", ""));
     assert_eq!(world.run("ls /usb/D"), ran(0, "c\n", ""));
     let long = world.run("ls -l /usb");

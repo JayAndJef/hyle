@@ -8,7 +8,7 @@ use std::rc::Rc;
 use abi::SlotName;
 use files::FileServer;
 use protocol::clock::Zone;
-use protocol::files::{Create, EntryKind, How, Rights};
+use protocol::files::{Create, How, Rights, Thing};
 use protocol::start_page::{self, Nowhere, Streams};
 use protocol::{Error, Message, Name, ProgramNumber};
 use runtime::clients::Clients;
@@ -57,7 +57,12 @@ struct Watched {
     labels: RefCell<Vec<u64>>,
     /// Refuses one request with this label, after so many others with it.
     refusal: Cell<Option<(u64, usize, Error)>>,
+    /// Does this once, before the next request that comes after so many others.
+    interruption: RefCell<Option<Interruption>>,
 }
+
+/// After how many requests something happens, and what.
+type Interruption = (usize, Box<dyn FnOnce()>);
 
 impl Reachable for Watched {
     fn call(
@@ -67,6 +72,12 @@ impl Reachable for Watched {
         target: Option<SlotName>,
     ) -> Result<Received, abi::Error> {
         if client != ProgramNumber::INIT {
+            let count = self.labels.borrow().len();
+            let is_now = |(after, _): &mut Interruption| *after == count;
+            let interruption = self.interruption.borrow_mut().take_if(is_now);
+            if let Some((_, act)) = interruption {
+                act();
+            }
             self.labels.borrow_mut().push(request.label);
             if let Some((label, count, error)) = self.refusal.get()
                 && label == request.label
@@ -109,6 +120,8 @@ pub struct World {
     next: Cell<u64>,
     /// The current folder.
     folder: RefCell<String>,
+    /// The top folder of the tools.
+    top: RefCell<String>,
     rights: Cell<Rights>,
 }
 
@@ -121,7 +134,7 @@ pub fn name(text: &str) -> Name {
 }
 
 impl World {
-    /// Has only the folders `/bin` and `/home`, and is in the second one.
+    /// Has only the folders `/bin`, `/home` and `/tmp`, and is in the second one.
     pub fn new() -> Self {
         Self::with_limit(100_000)
     }
@@ -139,7 +152,7 @@ impl World {
         Self::with_server(root, keep(Network::new(root)), files)
     }
 
-    /// Has only the folders `/bin` and `/home`, and a stick with these files in `/usb`.
+    /// Has only the folders `/bin`, `/home` and `/tmp`, and a stick with these files in `/usb`.
     pub fn with_stick(paths: &[&str]) -> Self {
         let root = keep(StandIn::root());
         let network = keep(Network::new(root));
@@ -157,6 +170,7 @@ impl World {
             server: files,
             labels: RefCell::default(),
             refusal: Cell::new(None),
+            interruption: RefCell::default(),
         });
         let console = keep(StandIn::new(Console {
             clients: Clients::new(server_root(3), root.notification()).unwrap(),
@@ -186,6 +200,7 @@ impl World {
             init: keep(Links::new(network.root(1))),
             next: Cell::new(100),
             folder: RefCell::new("/home".into()),
+            top: RefCell::new("/".into()),
             rights: Cell::new(Rights::ReadWrite),
         }
     }
@@ -224,6 +239,11 @@ impl World {
         opened.stream.close().unwrap();
     }
 
+    /// Makes a link.
+    pub fn link(&self, path: &str, target: &str) {
+        self.files().make_link(target, &self.at(path)).unwrap();
+    }
+
     /// Returns the contents of a file.
     pub fn read(&self, path: &str) -> Vec<u8> {
         self.files().read_all(&self.at(path)).unwrap()
@@ -244,24 +264,32 @@ impl World {
     }
 
     /// Returns everything that is in a folder, with the contents of the files. Folders end with
-    /// `/`.
+    /// `/`, and links with `@`, followed by their target instead of the contents.
     pub fn tree(&self, folder: &str) -> Vec<(String, String)> {
         let mut tree = Vec::new();
         let mut rest = vec![String::new()];
         while let Some(path) = rest.pop() {
             for entry in self
                 .files()
-                .list(&self.at(&format!("{folder}/{path}")))
+                .entries(&self.at(&format!("{folder}/{path}")))
                 .unwrap()
             {
                 let inner = format!("{path}{}", entry.name);
-                if entry.kind == EntryKind::Folder {
-                    rest.push(format!("{inner}/"));
-                    tree.push((format!("{inner}/"), String::new()));
-                } else {
-                    let contents = self.read(&format!("{folder}/{inner}"));
-                    tree.push((inner, String::from_utf8_lossy(&contents).into()));
-                }
+                let whole = format!("{folder}/{inner}");
+                tree.push(match entry.thing {
+                    Thing::Folder => {
+                        rest.push(format!("{inner}/"));
+                        (format!("{inner}/"), String::new())
+                    }
+                    Thing::File => {
+                        let contents = self.read(&whole);
+                        (inner, String::from_utf8_lossy(&contents).into())
+                    }
+                    Thing::Link => {
+                        let target = self.files().read_link(&self.at(&whole)).unwrap();
+                        (format!("{inner}@"), String::from_utf8(target).unwrap())
+                    }
+                });
             }
         }
         tree.sort();
@@ -278,6 +306,11 @@ impl World {
     /// Changes the folder in which the tools begin.
     pub fn go_to(&self, folder: &str) {
         *self.folder.borrow_mut() = folder.into();
+    }
+
+    /// Lets tools see only this folder and what is in it, from now on.
+    pub fn let_see_only(&self, top: &str) {
+        *self.top.borrow_mut() = top.into();
     }
 
     /// Lets tools only read files from now on.
@@ -322,6 +355,37 @@ impl World {
     pub fn refuse(&self, protocol: u16, operation: u16, after: usize, error: Error) {
         let label = u64::from(protocol) << 16 | u64::from(operation);
         self.files.refusal.set(Some((label, after, error)));
+    }
+
+    /// Does something once, before the tools send another request to the file server after so many
+    /// from now on.
+    pub fn interrupt(&self, after: usize, act: impl FnOnce() + 'static) {
+        let after = self.requests() + after;
+        *self.files.interruption.borrow_mut() = Some((after, Box::new(act)));
+    }
+
+    /// Forgets that. Returns whether it has happened.
+    pub fn stop_interrupting(&self) -> bool {
+        self.files.interruption.take().is_none()
+    }
+
+    /// Returns how many requests the tools have sent to the file server.
+    pub fn requests(&self) -> usize {
+        self.files.labels.borrow().len()
+    }
+
+    /// Returns how many requests the tools have sent to the file server before the first one with this
+    /// number.
+    pub fn first(&self, operation: u16) -> usize {
+        let label = u64::from(protocol::files::NUMBER.get()) << 16 | u64::from(operation);
+        let labels = self.files.labels.borrow();
+        labels.iter().position(|one| *one == label).unwrap()
+    }
+
+    /// Gives the memory of the computer to the next one of this Thread. Nobody may use this one
+    /// any more. A test with many computers would otherwise need gigabytes.
+    pub fn give_memory_back(self) {
+        self.root.server().give_memory_back();
     }
 
     /// Returns how many requests with this number the tools have sent to the file server.
@@ -420,7 +484,12 @@ impl World {
         let number = ProgramNumber::new(program).unwrap();
         let files = self.files();
         files
-            .let_into(number, "/", &self.folder.borrow(), self.rights.get())
+            .let_into(
+                number,
+                &self.top.borrow(),
+                &self.folder.borrow(),
+                self.rights.get(),
+            )
             .unwrap();
         // Opens a file for the tool.
         let open = |path: &str, how| {

@@ -311,7 +311,8 @@ impl Online {
             pauses: Vec::new(),
         }));
         world.end(4);
-        world.add_server(8, clock::SERVICE, clock);
+        // In a world with a stick, 8 is `stick`.
+        world.add_server(9, clock::SERVICE, clock);
         Self { world, net, clock }
     }
 

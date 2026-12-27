@@ -138,7 +138,7 @@ fn ping_ends_if_something_fails() {
     assert_eq!(result, ran(1, text, message));
 
     online.net.server().pings = [(Ok(5), 0), (Ok(5), 0)].into();
-    online.world.end(8);
+    online.world.end(9);
     let message = "ping: the clock: not found";
     online.world.fails("ping 10.0.2.2", message);
     for wrong in ["127.0.0.1", "255.255.255.255", "0.0.0.0"] {

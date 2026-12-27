@@ -218,13 +218,20 @@ impl<'t, 'a, C: RootCalls> Target<'t, 'a, C> {
         if name.len() > MAX_NAME.saturating_sub(NEW.len()) {
             return Err(failed("the name has more than 248 bytes"));
         }
-        let new = format!("{path}{NEW}");
-        if new.len() > MAX_PATH {
+        let is_too_long = |path: &str| path.len().saturating_add(NEW.len()) > MAX_PATH;
+        if is_too_long(path) {
             return Err(failed(reason(PATH_TOO_LONG.into())));
         }
         let files = tool.files().map_err(|failure| failed(reason(failure)))?;
+        // The page replaces the file behind a link, and not the link.
+        let path = files.behind_links(path, NEW.len());
+        let path = path.map_err(|failure| failed(reason(failure)))?;
+        let new = format!("{path}{NEW}");
+        if is_too_long(&path) {
+            return Err(failed(reason(PATH_TOO_LONG.into())));
+        }
         let tree = Tree::new(files);
-        match tree.look_up(path) {
+        match tree.look_up(&path) {
             Ok(found) if found.kind == EntryKind::Folder => {
                 return Err(failed(reason(IS_A_FOLDER.into())));
             }
@@ -234,7 +241,7 @@ impl<'t, 'a, C: RootCalls> Target<'t, 'a, C> {
         Ok(Self {
             tool,
             tree,
-            path: path.into(),
+            path,
             new,
         })
     }

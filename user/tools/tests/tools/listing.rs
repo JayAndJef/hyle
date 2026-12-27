@@ -1,7 +1,7 @@
 //! `ls`: everything that the output on Linux does not show.
 
 use protocol::Error;
-use protocol::files::{self, LIST};
+use protocol::files::{self, ENTRIES};
 
 use crate::world::{World, ran};
 
@@ -25,7 +25,7 @@ fn it_says_what_is_wrong_and_returns_2() {
 #[test]
 fn a_folder_that_cannot_be_read_does_not_stop_it() {
     let world = World::with(&["d/x", "e/y"]);
-    world.refuse(files::NUMBER.get(), LIST, 0, Error::NotAllowed);
+    world.refuse(files::NUMBER.get(), ENTRIES, 0, Error::NotAllowed);
     let ran = world.run("ls d e");
     assert_eq!(ran, self::ran(2, "e:\ny\n", "ls: d: not allowed\n"));
 }
@@ -126,5 +126,5 @@ fn a_folder_with_more_names_than_fit_into_one_answer_is_whole() {
     }
     let out = world.run("ls").out;
     assert!(out.lines().eq(&names));
-    assert_eq!(world.count(files::NUMBER.get(), LIST), 3);
+    assert_eq!(world.count(files::NUMBER.get(), ENTRIES), 3);
 }

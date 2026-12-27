@@ -3,6 +3,7 @@
 
 use edit::shape::Cell;
 use protocol::keyboard::{Key, KeyCode, Special};
+use protocol::terminal::width;
 
 /// What the next key can be joined with to one change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,7 +48,53 @@ pub struct Model {
     searched: Option<(String, usize)>,
 }
 
-/// How the screen shows a line: for each character, its byte and its cells.
+/// Stands for the second half of a wide character, until [`without_halves`] knows whether the
+/// first one is there.
+const HALF: char = '\0';
+
+/// Returns a character, with [`HALF`] behind a wide one.
+fn with_half(character: char) -> String {
+    let half = if width(character) == 2 { "\0" } else { "" };
+    format!("{character}{half}")
+}
+
+/// Turns the halves of wide characters into what the screen shows: the first one alone is a space,
+/// and the second one always.
+fn without_halves(cells: &mut [Cell]) {
+    for place in 0..cells.len() {
+        let has_half = cells.get(place + 1).is_some_and(|c| c.character == HALF);
+        let cell = &mut cells[place];
+        if cell.character == HALF || width(cell.character) == 2 && !has_half {
+            cell.character = ' ';
+        }
+    }
+}
+
+/// Returns the row in which somebody types `input` behind `label`, and the column of the cursor.
+pub fn input_row(label: &str, input: &str, columns: usize) -> (Vec<Cell>, usize) {
+    let mut all = String::new();
+    for character in format!("{label}: {input}").chars() {
+        match width(character) {
+            0 => all += &format!("<{:x}>", character as u32),
+            _ => all += &with_half(character),
+        }
+    }
+    let all: Vec<char> = all.chars().collect();
+    let cursor = all.len().min(columns - 1);
+    let end = &all[all.len() - cursor..];
+    let row = end.iter().copied().chain(std::iter::repeat(' '));
+    let mut row: Vec<Cell> = row
+        .take(columns)
+        .map(|character| Cell {
+            character,
+            is_marked: true,
+        })
+        .collect();
+    without_halves(&mut row);
+    (row, cursor)
+}
+
+/// How the screen shows a line: for each character, its byte and its cells, with [`HALF`].
 fn cells_of(line: &str) -> Vec<(usize, Vec<Cell>)> {
     let mut column = 0;
     let mut all = Vec::new();
@@ -63,8 +110,8 @@ fn cells_of(line: &str) -> Vec<(usize, Vec<Cell>)> {
                 ),
                 true,
             ),
-            _ if (128..160).contains(&code) => (format!("<{code:x}>"), true),
-            other => (other.to_string(), false),
+            other if width(other) == 0 => (format!("<{code:x}>"), true),
+            other => (with_half(other), false),
         };
         column += text.chars().count();
         let cell = |character| Cell {
@@ -349,13 +396,26 @@ impl Model {
         }
         let lines = self.lines();
         let column = column_of(lines[line].1, self.cursor - lines[line].0);
+        // A wide character at the cursor is visible as a whole, if it can be.
+        let next = self.now.text[self.cursor..].chars().next();
+        let end = match next {
+            Some(next) if self.columns > 1 => column + width(next).max(1),
+            _ => column + 1,
+        };
         // The first multiple of half a screen with which the cursor is not in the last column.
         let left = if self.columns < 4 {
-            (column + 1).saturating_sub(self.columns)
+            end.saturating_sub(self.columns)
         } else {
             let mut lefts = (0..).step_by(self.columns / 2);
-            lefts.find(|left| column + 1 < left + self.columns).unwrap()
+            let left = lefts.find(|left| end < left + self.columns).unwrap();
+            // It is not in the first one either, if something is hidden there.
+            if left == column {
+                left.saturating_sub(1)
+            } else {
+                left
+            }
         };
+        assert!(left <= column, "the cursor is outside");
         let mut all = Vec::new();
         for row in 0..rows {
             let mut cells = Vec::new();
@@ -384,6 +444,7 @@ impl Model {
                     cells[self.columns - 1] = mark('>');
                 }
             }
+            without_halves(&mut cells);
             all.extend(cells);
         }
         (all, (line - self.top, column - left))

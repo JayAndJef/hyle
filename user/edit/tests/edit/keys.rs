@@ -373,28 +373,140 @@ fn a_very_small_screen() {
 fn control_characters_have_a_shape_of_their_own() {
     let world = World::new(40, 4);
     world.write("a", "a\x1b[2Jb\r\n\u{7f}\u{85}\0\n漢e\u{301}x");
+    // The wide character has a second cell, which is a space.
+    let rows = &["a^[[2Jb^M", "^?<85>^@", "漢 e<301>x"];
     world.edit(
         "a",
         &[
-            (
-                "<right>",
-                &shows(&["a^[[2Jb^M", "^?<85>^@", "漢e\u{301}x"], (0, 1)),
-            ),
-            (
-                "<right>",
-                &shows(&["a^[[2Jb^M", "^?<85>^@", "漢e\u{301}x"], (0, 3)),
-            ),
-            // Every character of the last line has one column, as the terminal shows it.
-            (
-                "<^end><left>",
-                &shows(&["a^[[2Jb^M", "^?<85>^@", "漢e\u{301}x"], (2, 3)),
-            ),
+            ("<right>", &shows(rows, (0, 1))),
+            ("<right>", &shows(rows, (0, 3))),
+            ("<^end><left>", &shows(rows, (2, 8))),
+            ("<left>", &|world: &World| {
+                shows(rows, (2, 3))(world);
+                // The number is no text of the file, so its colours are exchanged.
+                let cells = world.cells();
+                let marked = cells[80..].iter().take(10).map(|cell| cell.exchanged);
+                let expected = "漢 e<301>x".chars().map(|one| "<301>".contains(one));
+                assert!(marked.eq(expected.chain([false])));
+            }),
             ("^s^q", &nothing),
         ],
     );
     assert_eq!(
         world.read("a").unwrap(),
         "a\x1b[2Jb\r\n\u{7f}\u{85}\0\n漢e\u{301}x"
+    );
+}
+
+#[test]
+fn wide_characters_take_two_columns() {
+    let world = World::new(10, 5);
+    // The first line fits exactly, and the second one is too long by a half.
+    world.write("a", "漢字漢字漢\nx漢字漢字漢\nabcde\n");
+    const FIRST: &str = "漢 字 漢 字 漢";
+    const SECOND: &str = "x漢 字 漢 字 >";
+    let start = &[FIRST, SECOND, "abcde"];
+    world.edit(
+        "a",
+        &[
+            ("<right>", &shows(start, (0, 2))),
+            // The column 2 is the second half of a character, so the cursor stands on the first.
+            ("<down>", &shows(start, (1, 1))),
+            // It has not forgotten its column.
+            ("<down>", &shows(start, (2, 2))),
+            ("<up><up>", &shows(start, (0, 2))),
+            // Narrow ones in the place of wide ones, and back.
+            ("<del>", &shows(&["漢 漢 字 漢", SECOND, "abcde"], (0, 2))),
+            ("ab", &shows(&["漢 ab漢 字 漢", SECOND, "abcde"], (0, 4))),
+            ("^z^z", &shows(start, (0, 2))),
+            // It moves by 5 columns. The mark covers the second half of `漢` in the columns 4
+            // and 5.
+            ("<end>", &shows(&["<字 漢", SECOND, "abcde"], (0, 5))),
+            ("<down><end>", &shows(&[FIRST, "< 字 漢", "abcde"], (1, 6))),
+            // The mark `>` would cover a half of the character at the cursor. So the line moves.
+            (
+                "<home>y<end><left><left>",
+                &shows(&[FIRST, "<漢 字 漢", "abcde"], (1, 3)),
+            ),
+            ("<left>", &shows(&[FIRST, "yx漢 字 漢  >", "abcde"], (1, 6))),
+            ("^qt", &nothing),
+        ],
+    );
+}
+
+#[test]
+fn a_very_small_screen_with_wide_characters() {
+    let row = |row: &'static str, column| {
+        move |world: &World| {
+            assert_eq!(world.rows()[0], row);
+            assert_eq!(world.cursor(), (0, column));
+        }
+    };
+    let world = World::new(3, 2);
+    world.write("a", "漢字x");
+    world.edit(
+        "a",
+        &[
+            // Only a half of the second one fits, and there is no room for marks.
+            ("<up>", &row("漢", 0)),
+            // Now it is the first one of which only a half would fit.
+            ("<right>", &row(" 字", 1)),
+            ("<right>", &row("字 x", 2)),
+            ("<right>", &row(" x", 2)),
+            ("^q", &nothing),
+        ],
+    );
+    // One column never shows any of them.
+    let world = World::new(1, 2);
+    world.write("a", "漢x");
+    world.edit(
+        "a",
+        &[
+            ("<up>", &row("", 0)),
+            ("<right>", &row("x", 0)),
+            ("^q", &nothing),
+        ],
+    );
+}
+
+#[test]
+fn names_with_wide_and_invisible_characters() {
+    let world = World::new(40, 3);
+    world.edit(
+        "漢e\u{301}",
+        &[
+            ("<up>", &says("漢 e<301>  ^S save  ^Q end")),
+            ("^s", &says("Saved: 漢 e<301>")),
+            ("^n", &|world: &World| {
+                assert_eq!(world.last_row(), "Name of the file: 漢 e<301>");
+                assert_eq!(world.cursor(), (2, 26));
+            }),
+            ("<back>", &|world: &World| {
+                assert_eq!(world.last_row(), "Name of the file: 漢 e");
+                assert_eq!(world.cursor(), (2, 21));
+            }),
+            // 18 columns are for the question, and 41 for the name. The last 39 fit.
+            ("漢漢漢漢漢漢漢漢漢漢", &|world: &World| {
+                let row = world.last_row();
+                assert_eq!(
+                    row,
+                    format!("me of the file: 漢 e{}", "漢 ".repeat(10)).trim_end()
+                );
+                assert_eq!(world.cursor(), (2, 39));
+            }),
+            ("<esc>^q", &nothing),
+        ],
+    );
+    let long = "漢".repeat(30);
+    world.edit(
+        &long,
+        &[
+            // Of 10 columns, the dots take 2.
+            ("<up>", &says("..漢 漢 漢 漢   ^S save")),
+            // A name that is too long by one column loses a whole character.
+            ("x", &says("..漢 漢 漢 漢  (changed)  ^S save")),
+            ("^qt", &nothing),
+        ],
     );
 }
 

@@ -9,7 +9,12 @@
 mod computer;
 mod copying;
 mod fetching;
+mod links;
+mod links_exchanged;
+mod links_random;
+mod links_replaced;
 mod linux;
+mod linux_links;
 mod linux_texts;
 mod listing;
 mod little_memory;

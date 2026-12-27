@@ -4,8 +4,8 @@ use alloc::string::String;
 use alloc::vec::{IntoIter, Vec};
 
 use protocol::Failure;
-use protocol::files::EntryKind;
-use runtime::files::Listed;
+use protocol::files::Thing;
+use runtime::files::Member;
 use runtime::root::RootCalls;
 
 use crate::path::push;
@@ -15,13 +15,13 @@ use crate::tree::Tree;
 #[derive(Debug)]
 struct Level {
     /// What is still to come.
-    entries: IntoIter<Listed>,
+    entries: IntoIter<Member>,
     /// The length of the path of the folder.
     length: usize,
 }
 
 /// Goes through a folder: a folder comes before what is in it, and everything else in the order
-/// of [`Tree::list`].
+/// of [`Tree::list`]. It does not follow links.
 ///
 /// Folders can be deeper than the stack allows, so the list of those that are not finished is on
 /// the heap.
@@ -58,11 +58,11 @@ impl<'t, 'a, C: RootCalls> Walk<'t, 'a, C> {
         self.is_new
     }
 
-    /// Goes to the next file or folder. Returns `None` after the last one.
+    /// Goes to the next file, folder or link. Returns `None` after the last one.
     ///
     /// If a folder cannot be listed, that is an error, with the path of the folder. After that,
     /// it can go on.
-    pub fn next(&mut self) -> Option<Result<EntryKind, Failure>> {
+    pub fn next(&mut self) -> Option<Result<Thing, Failure>> {
         if self.is_new {
             self.is_new = false;
             match self.tree.list(&self.path) {
@@ -77,8 +77,8 @@ impl<'t, 'a, C: RootCalls> Walk<'t, 'a, C> {
             self.path.truncate(level.length);
             if let Some(entry) = level.entries.next() {
                 push(&mut self.path, &entry.name);
-                self.is_new = entry.kind == EntryKind::Folder;
-                return Some(Ok(entry.kind));
+                self.is_new = entry.thing == Thing::Folder;
+                return Some(Ok(entry.thing));
             }
             self.levels.pop();
         }

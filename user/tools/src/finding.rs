@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use protocol::files::EntryKind;
+use protocol::files::Thing;
 use runtime::command::Command;
 use runtime::root::RootCalls;
 
@@ -48,7 +48,7 @@ enum Test<'w> {
     /// Only what has a name like this.
     Name(&'w str),
     /// Only files, or only folders.
-    Kind(EntryKind),
+    Kind(Thing),
 }
 
 /// Reads the paths, and then the options. Returns `None` after a message.
@@ -80,8 +80,8 @@ fn read<'w, C: RootCalls>(
             return None;
         };
         let test = match (word, value) {
-            ("-type", "f") => Test::Kind(EntryKind::File),
-            ("-type", "d") => Test::Kind(EntryKind::Folder),
+            ("-type", "f") => Test::Kind(Thing::File),
+            ("-type", "d") => Test::Kind(Thing::Folder),
             ("-type", _) => {
                 tool.say(word, "the value must be f or d");
                 return None;
@@ -116,12 +116,12 @@ impl<C: RootCalls> Finder<'_, '_, '_, C> {
     /// Shows what a path leads to, and everything below it. Fails only if nothing more can be
     /// printed.
     fn find(&mut self, path: &str) -> Result<(), Stop> {
-        let kind = match self.tree.look_up(path) {
-            Ok(found) => found.kind,
+        let thing = match self.tree.look_at(path, false) {
+            Ok(details) => details.thing,
             Err(failure) => return self.report(path, failure),
         };
-        self.show(path, kind)?;
-        if kind == EntryKind::File {
+        self.show(path, thing)?;
+        if thing != Thing::Folder {
             return Ok(());
         }
         let mut walk = Walk::new(self.tree, path);
@@ -131,7 +131,7 @@ impl<C: RootCalls> Finder<'_, '_, '_, C> {
                 self.out.send()?;
             }
             match walk.next() {
-                Some(Ok(kind)) => self.show(walk.path(), kind)?,
+                Some(Ok(thing)) => self.show(walk.path(), thing)?,
                 Some(Err(failure)) => self.report(walk.path(), failure)?,
                 None => return Ok(()),
             }
@@ -139,12 +139,12 @@ impl<C: RootCalls> Finder<'_, '_, '_, C> {
     }
 
     /// Prints a path if all tests fit.
-    fn show(&mut self, path: &str, kind: EntryKind) -> Result<(), Stop> {
+    fn show(&mut self, path: &str, thing: Thing) -> Result<(), Stop> {
         // Only the top has no name.
         let name = last_part(path).unwrap_or("/");
         let fits = self.tests.iter().all(|test| match test {
             Test::Name(pattern) => is_like(name, pattern),
-            Test::Kind(wanted) => *wanted == kind,
+            Test::Kind(wanted) => *wanted == thing,
         });
         if fits {
             let path = self.out.path(path);
