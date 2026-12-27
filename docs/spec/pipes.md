@@ -4,7 +4,7 @@ A pipe carries bytes from one program to another: what one writes, the other rea
 
 The shell uses it for `ls | grep txt`: `stdout` of the first program and `stdin` of the second lead to the two ends of one pipe.
 
-**Not done:** waiting for several pipes at once. Nothing keeps one program from using up all pipes together with programs that it has started.
+**Not done:** nothing keeps one program from using up all pipes together with programs that it has started.
 
 ## The two ends
 
@@ -24,7 +24,7 @@ A program that never uses its stream keeps its admission, also after its end. So
 
 If several programs read, each byte goes to one of them. Whoever has waited longest gets its answer first.
 
-**`read` and `write` can wait for 30 programs together,** as many as [`sleep`](clock.md#sleep) can, because a server can keep only so many requests. The next one gets `LimitReached`. So the shell has at most 7 commands in a pipeline, which is 28 for all four shells.
+**`read` and `write` can wait for 30 programs together,** as many as [`sleep`](clock.md#sleep) can, because a server can keep only so many requests. The next one gets `LimitReached`. [Requests that do not wait](streams.md#requests-that-do-not-wait) have no such limit. So the shell has at most 7 commands in a pipeline, which is 28 for all four shells.
 
 ## Operations
 
@@ -50,7 +50,7 @@ The requests of [protocol 5](streams.md#operations) do the rest, with the same b
 
 The caller is the only user of both.
 
-Errors, in order: a word is not 0: `InvalidArgument` with 0. The caller is a user of more than 30 streams here: `LimitReached`. There are 128 pipes: `LimitReached`. There is no memory left: `Full`.
+Errors, in order: a word is not 0: `InvalidArgument` with 0. The caller is a user of more than 62 streams here: `LimitReached`. There are 128 pipes: `LimitReached`. There is no memory left: `Full`.
 
 ## When nobody reads
 
