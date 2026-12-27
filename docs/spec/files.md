@@ -36,6 +36,7 @@ A **link** is an entry that holds a path, its **target.** Unix calls it a symbol
 - `..` after a link leads to the folder above the target, and not above the link.
 - **A link at the end of a path** is followed by `open`, `list`, `set_folder`, `admit_to`, `look_up`, `space_at` and [`entries`](#entries). `remove`, `rename`, `make_folder`, `make_link` and `read_link` mean the link itself. `look_at`, `set_time` and `open` can choose. With a `/` at the end, the target is meant, also for those that can choose. But the requests that always mean the link itself fail with `NotAFolder`, wherever the link leads. That counts directly after the errors of all their paths, and after `NotFound`. So `rm -r link/` cannot empty the target.
 - A path can lead through 40 links. More is `TooManyLinks`, so a link to itself does no harm.
+- It can lead through 1,024 names, together with those in the targets of its links. `.` and `..` count too. More is `TooManyLinks` as well. Otherwise a few long links could keep the server busy for a tenth of a second, and everybody else would wait. A path without links never has so many.
 - The target need not exist, and can have 1,024 bytes of UTF-8, without the byte 0. Whether it is a valid path is checked only when somebody follows it, and if it is none, that is `NotFound`. A disk from Linux can hold a longer target, or one that is no UTF-8. Whoever follows such a link gets `NotFound`, and `read_link` returns the first 1,024 bytes.
 - **Where a link leads depends on who follows it.** A program that sees only `/home/work` can leave a link to `../secret` there. It leads this program nowhere, but a program that sees all of `/home` gets there. Unix does the same. So a program should not follow links in a folder that somebody else fills, if that matters.
 - Links can be on the disk, in `/tmp`, in `/bin` and in `/usr`. On a stick there are none.
@@ -169,7 +170,7 @@ Besides the [errors that all servers share](protocol.md#errors), the protocol ha
 | 106 | `DiskFailed` | [The disk](#where-files-are-kept) does not work. Every operation that needs a file can fail with it |
 | 107 | `OtherPlace` | The old and the new path are at places between which nothing can be renamed, see [`/usb`](#usb) |
 | 108 | `NotALink` | The request is for a link, and the path names something else |
-| 109 | `TooManyLinks` | The path leads through more than 40 links |
+| 109 | `TooManyLinks` | The path leads through more than 40 links, or [more than 1,024 names](#links) |
 
 Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. **Every request with a path** can fail as follows, in this order, and before all errors that its section lists after "the path":
 
@@ -316,7 +317,7 @@ Errors, in order: the position is 2^48 or more: `InvalidArgument` with 2. The ca
 | Request | The program | The length of the path of the top folder | The length of the path of the current folder | 1 for reading, 3 for reading and writing |
 | Answer | 0 | 0 | 0 | 0 |
 
-Both paths are as the caller sees them. A second `admit_to` for the same program replaces the first.
+Both paths are as the caller sees them. **If the second one is `.`, it is always the current folder of the caller, also if that does not exist any more.** Then nobody looks for it, and the new program is in the same situation as the caller: it finds nothing there, but has all its other files. A second `admit_to` for the same program replaces the first.
 
 Errors, in order:
 
