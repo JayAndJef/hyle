@@ -3,6 +3,7 @@
 
 use protocol::Error;
 use protocol::files::{self, LIST};
+use protocol::start_page::Streams;
 use protocol::streams::{self, CLOSE, READ};
 
 use crate::world::{World, ran};
@@ -86,6 +87,38 @@ fn they_say_what_is_wrong() {
             self::ran(result, "", &format!("{message}\n")),
             "{line}"
         );
+    }
+}
+
+#[test]
+fn wc_and_grep_take_a_stdin_that_leads_nowhere_for_an_empty_input() {
+    let world = World::with(&["a"]);
+    for (words, result) in [
+        (&["wc"][..], 0),
+        (&["wc", "-l", "-", "a"], 0),
+        (&["grep", "a"], 1),
+        (&["grep", "-c", "a"], 1),
+    ] {
+        // The console has nothing to type in, so it is empty too.
+        let empty = world.run_words(words);
+        assert_eq!(
+            (empty.result, empty.errors.as_str()),
+            (result, ""),
+            "{words:?}"
+        );
+        assert_eq!(world.run_without_input(words), empty, "{words:?}");
+    }
+    // Without any stream for reading, they say so as before.
+    for (words, result, message) in [
+        (&["wc"][..], 1, "wc: -: not found\n"),
+        (&["grep", "a"], 2, "grep: -: not found\n"),
+    ] {
+        let streams = Streams {
+            stdin: None,
+            ..World::streams()
+        };
+        let ran = world.run_with_streams(words, streams);
+        assert_eq!(ran, self::ran(result, "", message), "{words:?}");
     }
 }
 

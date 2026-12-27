@@ -10,6 +10,7 @@ mod pci;
 mod pipes;
 mod random;
 mod start_page;
+mod start_page_unix;
 mod stick;
 mod sticks_by_page;
 mod streams;

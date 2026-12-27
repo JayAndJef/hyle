@@ -4,9 +4,10 @@
 use std::fmt::Write as _;
 use std::num::NonZeroU64;
 
+use protocol::log;
 use protocol::memory::Pages;
 use protocol::pipes::NO_READER;
-use protocol::start_page::{self, Streams};
+use protocol::start_page::{self, Nowhere, Streams};
 use protocol::streams::{Answer, BUFFER_PAGES, Direction, Kind, Request, VERSION};
 use protocol::{Error, Failure};
 use runtime::clients::Clients;
@@ -277,4 +278,64 @@ fn only_a_pipe_can_be_without_a_reader() {
             assert_eq!(out.finish(), Err(Failure::Error(error)));
         });
     }
+}
+
+/// A log server that only collects.
+#[derive(Default)]
+struct Collector(Vec<String>);
+
+impl Server for Collector {
+    type Request = log::Request;
+
+    fn request(
+        &mut self,
+        request: log::Request,
+        _call: &mut Call<'_, log::Request>,
+    ) -> Result<Outcome<log::Answer>, Error> {
+        Ok(Outcome::Answer(match request {
+            log::Request::Write { text } => {
+                self.0.push(text.as_str().to_owned());
+                log::Answer::Write
+            }
+            _ => return Err(Error::UnknownOperation),
+        }))
+    }
+}
+
+#[test]
+fn a_stream_that_leads_nowhere_loses_the_text_without_an_error() {
+    let root = StandIn::root();
+    let server = StandIn::new(Collector::default());
+    let network = Network::new(&root);
+    network.add(7, name("log"), &server).unwrap();
+    let command = |stdout, stderr| {
+        let nowhere = Nowhere {
+            stdin: true,
+            stdout,
+            stderr,
+        };
+        Command::new(network.root(12), Streams::default()).with_nowhere(nowhere)
+    };
+    // Far more than a writer collects, so that it has to send more than once.
+    let text = [b'a'; 2_000];
+
+    let lost = command(true, true);
+    assert!(lost.stdin().is_none());
+    for mut out in [lost.stdout(), lost.stderr()] {
+        out.add(&text);
+        out.write_str("more\n").unwrap();
+        assert!(!out.has_no_reader());
+        assert_eq!(out.finish(), Ok(()));
+    }
+    // Dropping one sends the rest, which is lost too.
+    write!(lost.stdout(), "dropped").unwrap();
+    assert!(server.server().0.is_empty());
+
+    // Only the one that leads nowhere is lost. The other one goes to the log as before.
+    for (stdout, stderr) in [(true, false), (false, true)] {
+        let command = command(stdout, stderr);
+        write!(command.stdout(), "out").unwrap();
+        write!(command.stderr(), "err").unwrap();
+    }
+    assert_eq!(server.server().0, ["err", "out"]);
 }

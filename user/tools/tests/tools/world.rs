@@ -9,7 +9,7 @@ use abi::SlotName;
 use files::FileServer;
 use protocol::clock::Zone;
 use protocol::files::{Create, EntryKind, How, Rights};
-use protocol::start_page::{self, Streams};
+use protocol::start_page::{self, Nowhere, Streams};
 use protocol::{Error, Message, Name, ProgramNumber};
 use runtime::clients::Clients;
 use runtime::command::Command;
@@ -464,6 +464,28 @@ impl World {
         self.run_program(program, words, streams)
     }
 
+    /// Runs a tool without a stream for reading, because it leads nowhere. The other two
+    /// streams are those of the console.
+    pub fn run_without_input(&self, words: &[&str]) -> Ran {
+        // It may see the files, like every other tool.
+        let (program, streams) = self.prepare(None, None);
+        let streams = Streams {
+            stdin: None,
+            ..streams
+        };
+        let nowhere = Nowhere {
+            stdin: true,
+            ..Nowhere::default()
+        };
+        let command = Command::new(self.network.root(program), streams).with_nowhere(nowhere);
+        let (result, out, errors) = self.end_of(program, &command, words);
+        Ran {
+            result,
+            out: String::from_utf8(out).unwrap(),
+            errors,
+        }
+    }
+
     fn run_program(&self, program: u64, words: &[&str], streams: Streams) -> Ran {
         let (result, out, errors) = self.run_bytes(program, words, streams);
         Ran {
@@ -476,7 +498,18 @@ impl World {
     /// Returns the result, the output, which need not be text, and the messages.
     fn run_bytes(&self, program: u64, words: &[&str], streams: Streams) -> (u64, Vec<u8>, String) {
         let command = Command::new(self.network.root(program), streams);
-        let result = start(&command, words);
+        self.end_of(program, &command, words)
+    }
+
+    /// Runs the tool of a program to its end, and returns the same as
+    /// [`run_bytes`](Self::run_bytes).
+    fn end_of(
+        &self,
+        program: u64,
+        command: &Command<Calls>,
+        words: &[&str],
+    ) -> (u64, Vec<u8>, String) {
+        let result = start(command, words);
         self.network.end(program);
         let mut console = self.console.server();
         let out = std::mem::take(&mut console.output);

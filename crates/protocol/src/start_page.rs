@@ -2,18 +2,28 @@
 //!
 //! `docs/spec/start-page.md` specifies the format. No request carries it. The program that
 //! starts another one writes it, and the runtime of the new program reads it.
+//!
+//! A program for Hyle reads both versions as a [`StartPage`]. The library of Unix programs needs
+//! all of version 2, which is a [`UnixPage`].
 
 use core::num::NonZeroU64;
 
 use crate::name::Name;
 
+mod unix;
+
+pub use unix::{
+    Alarm, Descriptor, Descriptors, Entries, Object, UNIX_HEADER_SIZE, UNIX_VERSION, UnixPage,
+    UnixStart, Use, write_unix,
+};
+
 /// The first bytes of every start page.
 const MAGIC: [u8; 8] = *b"hyle-run";
 
-/// The version of the format.
+/// The version of the format for programs for Hyle.
 pub const VERSION: u32 = 1;
 
-/// How many bytes there are before the first word.
+/// How many bytes there are before the first word in version 1. Version 2 begins with the same.
 pub const HEADER_SIZE: usize = 120;
 
 /// The most Pages that a start page can have.
@@ -85,7 +95,41 @@ pub struct Streams {
     pub stderr: Option<Stream>,
 }
 
-/// A start page that has passed all checks.
+/// Which of the three streams lead nowhere. A program that prints there loses its text, and one
+/// that reads there finds the end. Without a stream, it would print to the log.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Nowhere {
+    /// The one for reading.
+    pub stdin: bool,
+    /// The one for printing.
+    pub stdout: bool,
+    /// The one for messages about errors.
+    pub stderr: bool,
+}
+
+impl Nowhere {
+    /// Returns the sum in the page.
+    fn to_sum(self) -> u32 {
+        u32::from(self.stdin) | u32::from(self.stdout) << 1 | u32::from(self.stderr) << 2
+    }
+
+    /// Undoes [`Nowhere::to_sum`]. Returns `None` if the sum has an unknown part, or if one of
+    /// these streams leads somewhere.
+    fn from_sum(sum: u32, streams: Streams) -> Option<Self> {
+        let nowhere = Self {
+            stdin: sum & 1 != 0,
+            stdout: sum & 2 != 0,
+            stderr: sum & 4 != 0,
+        };
+        let is_wrong = nowhere.stdin && streams.stdin.is_some()
+            || nowhere.stdout && streams.stdout.is_some()
+            || nowhere.stderr && streams.stderr.is_some();
+        (nowhere.to_sum() == sum && !is_wrong).then_some(nowhere)
+    }
+}
+
+/// A start page of one of the two versions, with what a program for Hyle uses of it. That has
+/// passed all checks.
 ///
 /// # Examples
 /// ```
@@ -113,13 +157,15 @@ pub struct Streams {
 pub struct StartPage<'a> {
     /// The three streams.
     streams: Streams,
+    /// Which of them lead nowhere.
+    nowhere: Nowhere,
     /// All words, with their lengths. They have been checked.
     words: &'a [u8],
 }
 
 impl<'a> StartPage<'a> {
     /// Returns how many bytes of the page are used, from its first [`HEADER_SIZE`] bytes.
-    /// Returns `None` if this is no start page of this version. Then nothing more must be read,
+    /// Returns `None` if this is no start page of one of the two versions. Then nothing more must be read,
     /// because nobody knows whether it exists.
     #[must_use]
     pub fn used_size(header: &[u8; HEADER_SIZE]) -> Option<usize> {
@@ -127,10 +173,12 @@ impl<'a> StartPage<'a> {
         let (version, rest) = rest.split_first_chunk()?;
         let (used, _) = rest.split_first_chunk()?;
         let used = usize::try_from(u32::from_le_bytes(*used)).ok()?;
-        let is_right = *magic == MAGIC
-            && u32::from_le_bytes(*version) == VERSION
-            && (HEADER_SIZE..=MAX_SIZE).contains(&used);
-        is_right.then_some(used)
+        let least = match u32::from_le_bytes(*version) {
+            VERSION => HEADER_SIZE,
+            UNIX_VERSION => UNIX_HEADER_SIZE,
+            _ => return None,
+        };
+        (*magic == MAGIC && (least..=MAX_SIZE).contains(&used)).then_some(used)
     }
 
     /// Reads a page. `bytes` are those that are used, and no others.
@@ -138,28 +186,30 @@ impl<'a> StartPage<'a> {
     /// Returns `None` if anything in it is wrong.
     #[must_use]
     pub fn read(bytes: &'a [u8]) -> Option<Self> {
-        let (header, words) = bytes.split_first_chunk::<HEADER_SIZE>()?;
-        if Self::used_size(header)? != bytes.len() {
-            return None;
-        }
-        let (count, zeros) = header.get(16..STREAMS_AT)?.split_first_chunk()?;
-        if zeros != [0; 4] {
-            return None;
-        }
-        let (streams, _) = header.get(STREAMS_AT..)?.as_chunks::<STREAM_SIZE>();
-        let mut streams = streams.iter();
-        let mut next = || Stream::from_bytes(streams.next()?);
-        let streams = Streams {
-            stdin: next()?,
-            stdout: next()?,
-            stderr: next()?,
+        let header = Header::read(bytes)?;
+        let is_unix = header.version == UNIX_VERSION;
+        let (nowhere, all) = if is_unix {
+            let sum = number_at(bytes, unix::NOWHERE_AT)?;
+            let nowhere = Nowhere::from_sum(sum, header.streams)?;
+            (nowhere, bytes.get(UNIX_HEADER_SIZE..)?)
+        } else {
+            (Nowhere::default(), bytes.get(HEADER_SIZE..)?)
         };
-        let mut rest = words;
+        let mut rest = all;
         // Every word takes at least 4 bytes, so a wrong count ends this soon.
-        for _ in 0..u32::from_le_bytes(*count) {
+        for _ in 0..header.words {
             (_, rest) = read_word(rest)?;
         }
-        rest.is_empty().then_some(Self { streams, words })
+        // In version 2, the rest is for the library of Unix programs.
+        if !is_unix && !(rest.is_empty() && header.descriptors == 0) {
+            return None;
+        }
+        let words = all.get(..all.len().checked_sub(rest.len())?)?;
+        Some(Self {
+            streams: header.streams,
+            nowhere,
+            words,
+        })
     }
 
     /// Returns the three streams.
@@ -168,11 +218,59 @@ impl<'a> StartPage<'a> {
         self.streams
     }
 
+    /// Returns which of the three streams lead nowhere.
+    #[must_use]
+    pub const fn nowhere(&self) -> Nowhere {
+        self.nowhere
+    }
+
     /// Returns the words. For a tool, the first one is its name.
     #[must_use]
     pub const fn words(&self) -> Words<'a> {
         Words { rest: self.words }
     }
+}
+
+/// The bytes that both versions begin with.
+struct Header {
+    /// Which version it is.
+    version: u32,
+    /// How many words there are.
+    words: u32,
+    /// How many descriptors there are. In version 1, this must be 0.
+    descriptors: u32,
+    /// The three streams.
+    streams: Streams,
+}
+
+impl Header {
+    /// Reads them from a page with exactly the bytes that are used.
+    fn read(page: &[u8]) -> Option<Self> {
+        if StartPage::used_size(page.first_chunk()?)? != page.len() {
+            return None;
+        }
+        let (streams, _) = page
+            .get(STREAMS_AT..HEADER_SIZE)?
+            .as_chunks::<STREAM_SIZE>();
+        let mut streams = streams.iter();
+        let mut next = || Stream::from_bytes(streams.next()?);
+        Some(Self {
+            version: number_at(page, 8)?,
+            words: number_at(page, 16)?,
+            descriptors: number_at(page, 20)?,
+            streams: Streams {
+                stdin: next()?,
+                stdout: next()?,
+                stderr: next()?,
+            },
+        })
+    }
+}
+
+/// Reads the number with 32 bits at this place.
+fn number_at(bytes: &[u8], place: usize) -> Option<u32> {
+    let number = bytes.get(place..)?.first_chunk()?;
+    Some(u32::from_le_bytes(*number))
 }
 
 /// Goes through the words of a [`StartPage`].
@@ -194,10 +292,15 @@ impl<'a> Iterator for Words<'a> {
 
 /// Reads the word at the start of `bytes`. Returns what follows it too.
 fn read_word(bytes: &[u8]) -> Option<(&str, &[u8])> {
+    let (word, rest) = read_entry(bytes)?;
+    Some((str::from_utf8(word).ok()?, rest))
+}
+
+/// The same for bytes that need not be text.
+fn read_entry(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     let (length, rest) = bytes.split_first_chunk()?;
     let length = usize::try_from(u32::from_le_bytes(*length)).ok()?;
-    let (word, rest) = rest.split_at_checked(length)?;
-    Some((str::from_utf8(word).ok()?, rest))
+    rest.split_at_checked(length)
 }
 
 /// Passes the bytes of a start page to `put`, piece by piece. Returns how many they are. The

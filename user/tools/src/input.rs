@@ -52,7 +52,7 @@ impl<'t, 'a, C: RootCalls> Inputs<'t, 'a, C> {
         }
     }
 
-    /// Opens a file, or `stdin` for `-`.
+    /// Opens a file, or `stdin` for `-`. If that leads nowhere, nothing is in it.
     ///
     /// # Errors
     /// Those of [`Tree::open`], and `NotFound` if there is no `stdin`.
@@ -60,9 +60,12 @@ impl<'t, 'a, C: RootCalls> Inputs<'t, 'a, C> {
         let is_stdin = path == "-";
         let stream = if is_stdin {
             let stdin = self.tool.command.stdin();
-            stdin.ok_or(protocol::Error::NotFound)?
+            if stdin.is_none() && !self.tool.command.nowhere().stdin {
+                return Err(protocol::Error::NotFound.into());
+            }
+            stdin
         } else {
-            self.tree()?.open(path, How::Read)?.stream
+            Some(self.tree()?.open(path, How::Read)?.stream)
         };
         Ok(Input {
             path,
@@ -78,8 +81,8 @@ impl<'t, 'a, C: RootCalls> Inputs<'t, 'a, C> {
 pub struct Input<'p, 'a, C: RootCalls> {
     /// The argument, for messages.
     pub path: &'p str,
-    /// Where the bytes come from.
-    stream: Stream<'a, C>,
+    /// Where the bytes come from, or `None` if there are none.
+    stream: Option<Stream<'a, C>>,
     /// Whether this is `stdin`, which stays open.
     pub is_stdin: bool,
 }
@@ -87,7 +90,7 @@ pub struct Input<'p, 'a, C: RootCalls> {
 impl<C: RootCalls> Input<'_, '_, C> {
     /// Returns the number of the file, if this is one.
     pub fn file(&self) -> Option<NonZeroU64> {
-        file_behind(&self.stream)
+        file_behind(self.stream.as_ref()?)
     }
 
     /// Reads the next bytes into `piece`, and returns them. None means the end. Before that, it
@@ -101,7 +104,10 @@ impl<C: RootCalls> Input<'_, '_, C> {
         out: &mut Output<'_, '_, C>,
     ) -> Result<&'b [u8], Stop> {
         out.send()?;
-        match self.stream.read(piece) {
+        let Some(stream) = &self.stream else {
+            return Ok(&[]);
+        };
+        match stream.read(piece) {
             Ok(count) => Ok(piece.get(..count).unwrap_or_default()),
             Err(failure) => Err(out.report(self.path, failure)),
         }
@@ -110,9 +116,11 @@ impl<C: RootCalls> Input<'_, '_, C> {
 
 impl<C: RootCalls> Drop for Input<'_, '_, C> {
     fn drop(&mut self) {
-        if !self.is_stdin {
+        if !self.is_stdin
+            && let Some(stream) = &self.stream
+        {
             // Nobody needs the file any more, so an error changes nothing.
-            let _ = self.stream.close();
+            let _ = stream.close();
         }
     }
 }
