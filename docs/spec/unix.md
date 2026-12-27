@@ -34,6 +34,8 @@ The first three boxes are one program. On Linux, the kernel does the work of the
 
 **The layer never uses a request that [waits](protocol.md#rules-that-keep-servers-running),** because the program could not hear a signal then. It uses requests that answer at once, and waits only for its one Notification. There it hears of streams, signals, ended programs and its alarm. The one exception is a file on [a stick](files.md#usb): such a request can take as long as the stick does, no handler runs meanwhile, and the layer asks again if too many others wait there.
 
+**If `pipes` or a terminal ends while a program waits for it, nobody signals.** The program notices that only at its next signal, for example after Ctrl+C, and the request then fails with `EIO`. If it asks only afterwards, it gets `EIO` at once. Programs for Hyle always notice it at once, because they wait at the server itself.
+
 ## Three kinds of answers
 
 | | Means |
@@ -120,7 +122,7 @@ A program can have 256 descriptors. The table is in the program itself. Behind a
 
 **Two different things never have the same pair.** `grep` and `diff` rely on that. For what is `S_IFCHR`, `st_rdev` is `st_dev` × 256 + `st_ino`. `st_nlink` is always 1. `st_size` is the size of a file or the length of the target of a link, and 0 for everything else, also for a folder. So `[ -s folder ]` is always false.
 
-**The layer itself supplies these files.** `/dev` counts as a folder that nobody can change. A list of it is empty, and it cannot be the current folder: `chdir` fails with `EACCES`.
+**The layer itself supplies these files.** `/dev` counts as a folder that nobody can change. A list of it has only `.` and `..`, and it cannot be the current folder: `chdir` fails with `EACCES`.
 
 | Path | Is |
 |---|---|
@@ -154,7 +156,7 @@ Hyle has no users. What a program may do is decided by [permissions](../how/perm
 |---|---|
 | `mmap` of new memory | [Counts at once](memory-server.md#the-memory-of-a-program), and not at its first use. So `ENOMEM` comes early, and a program is never ended later because RAM is missing |
 | `mmap` with `PROT_NONE` | Keeps the addresses and counts nothing. `mprotect` then makes them usable |
-| `mprotect` for memory that is in use | Works if nothing changes. Otherwise it is missing: `ENOTSUP` |
+| `mprotect` for memory that is in use | Works if nothing changes. Otherwise it is missing: `ENOTSUP`. A file that was mapped only for reading can be written to all the same, because the layer had to fill it, so there `PROT_WRITE` works too |
 | Write and execute together | Never: `ENOTSUP` |
 | `mmap` of a file with `MAP_PRIVATE` | The file is read at once. Changes that others make later do not show, which POSIX leaves open |
 | `mmap` of something else, such as a pipe or a folder | `ENODEV` |

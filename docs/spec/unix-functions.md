@@ -251,7 +251,7 @@ What the servers answer becomes one of these numbers in `errno`. Where a functio
 | `NotFound` | `ENOENT` for a path, `EBADF` for a stream, `ESRCH` for a program |
 | `NotAllowed` | `EACCES` for a path, `EBADF` for a stream that is not for reading or writing, `EPERM` for a program |
 | `AlreadyExists` | `EEXIST` |
-| `LimitReached` | `EMFILE` for streams, `EAGAIN` for programs, `ENOMEM` for memory. Otherwise `EAGAIN` |
+| `LimitReached` | `EMFILE` for streams, but `ENFILE` for a new pipe if the program itself has at most 62 streams at `pipes`, `EAGAIN` for programs, `ENOMEM` for memory. Otherwise `EAGAIN` |
 | `OutOfMemory` | `ENOMEM` |
 | `Gone`, `UnknownOperation`, and everything that the layer does not know | `EIO` |
 | `NotYet` | `EAGAIN`, if the program does not want to wait |
