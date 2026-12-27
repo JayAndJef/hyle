@@ -6,6 +6,7 @@
 //! | `/home/settings.conf` | [`user()`] | [`User`]: keyboard, font, colours, time zone and prompt |
 //! | `system.conf` | [`system()`] | A [`Program`] for each program: priority, memory, time, ports and interrupts |
 //! | `system.conf` | [`disk_partition()`] | Which partition `/home` is on |
+//! | `system.conf` | [`uses_network()`] | Whether Hyle may use a network card |
 //!
 //! **A mistake never stops anything.** The first two functions always return a value for every setting,
 //! and it is the one that is built in where the file has none or a wrong one. They pass each
@@ -25,6 +26,7 @@
 //! | `src/user.rs` | The settings of the user |
 //! | `src/system.rs` | The settings of the system, and the checks across several of them |
 //! | `src/partition.rs` | The setting `disk.partition` |
+//! | `src/network.rs` | The setting `network` |
 //!
 //! # Examples
 //! ```
@@ -54,12 +56,14 @@
 
 mod lines;
 mod mistake;
+mod network;
 mod number;
 mod partition;
 mod system;
 mod user;
 
 pub use mistake::{InFile, Mistake, Reason};
+pub use network::uses_network;
 pub use partition::{DiskPartition, disk_partition};
 pub use system::{Interrupts, MAX_TIME, Memory, Ports, Program, Share, system};
 pub use user::{Colours, Font, Layout, User, user};

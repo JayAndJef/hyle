@@ -8,7 +8,7 @@ use partitions::Id;
 use crate::lines::read;
 use crate::mistake::{Mistake, Reason};
 use crate::number::number;
-use crate::partition;
+use crate::{network, partition};
 
 /// The highest priority that a program can have. `init` itself has the next one.
 const MAX_PRIORITY: u64 = 61;
@@ -232,7 +232,7 @@ struct Lines {
 ///   both do not count, as far as they are from the file. This repeats until the order is right.
 ///
 /// It also reports the mistakes in `disk.partition`, but [`disk_partition`](crate::disk_partition)
-/// returns the value.
+/// returns the value. The same goes for `network` and [`uses_network`](crate::uses_network).
 ///
 /// All three checks rely on a `built_in` that has no such mistake itself.
 ///
@@ -277,6 +277,10 @@ pub fn system<'a, const N: usize>(
             let id = Id::parse(value).ok_or(Reason::WrongValue)?;
             let is_same = *partition.get_or_insert(id) == id;
             return is_same.then_some(()).ok_or(Reason::OtherPartition);
+        }
+        if name == network::NAME {
+            let is_right = network::value(value).is_some();
+            return is_right.then_some(()).ok_or(Reason::WrongValue);
         }
         let (name, setting) = name.split_once('.').ok_or(Reason::UnknownName)?;
         let mut both = programs.iter_mut().zip(&mut lines);
