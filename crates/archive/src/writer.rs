@@ -1,6 +1,7 @@
 //! Writing an archive.
 
-use crate::{ALIGNMENT, ENTRY, FORMAT, HEADER, MAX_FILES, end_of_entries, stored};
+use crate::{ALIGNMENT, Contents, ENTRY, FORMAT, HEADER, MAX_FILES};
+use crate::{Misplaced, Names, end_of_entries, is_name};
 
 /// Why files cannot be written as an archive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8,10 +9,15 @@ pub enum WriteError {
     /// There are more than [`MAX_FILES`] files.
     TooManyFiles,
     /// A name does not have 1 to [`MAX_NAME`](crate::MAX_NAME) characters from
-    /// `!` to `~`.
+    /// `!` to `~`, has a `:`, or has a part that is empty, `.` or `..`.
     Name,
     /// Two files have the same name.
     SameName,
+    /// A name is that of a folder in which another file lies.
+    Folder,
+    /// The target of a link does not have 1 to [`MAX_TARGET`](crate::MAX_TARGET) bytes, or has
+    /// the byte 0.
+    Target,
     /// The size of the archive does not fit into a `usize`.
     TooLarge,
     /// The room for the archive does not have exactly the size that [`size`]
@@ -23,35 +29,51 @@ pub enum WriteError {
 ///
 /// # Errors
 /// Every error of [`write()`] except [`WriteError::WrongRoom`].
-pub fn size(files: &[(&str, &[u8])]) -> Result<usize, WriteError> {
+pub fn size<'a>(files: &[(&'a str, impl Copy + Into<Contents<'a>>)]) -> Result<usize, WriteError> {
     if files.len() > MAX_FILES {
         return Err(WriteError::TooManyFiles);
     }
-    let mut end = end_of_entries(files.len()).ok_or(WriteError::TooLarge)?;
-    for (index, (name, contents)) in files.iter().enumerate() {
-        if stored(name).is_none() {
-            return Err(WriteError::Name);
-        }
-        if files.iter().take(index).any(|(other, _)| other == name) {
-            return Err(WriteError::SameName);
-        }
-        (_, end) = place(end, contents.len()).ok_or(WriteError::TooLarge)?;
+    if !files.iter().all(|(name, _)| is_name(name)) {
+        return Err(WriteError::Name);
     }
-    Ok(end)
+    let mut names = Names::NONE;
+    let mut count: usize = 0;
+    let mut end = end_of_names(files).ok_or(WriteError::TooLarge)?;
+    for (name, contents) in in_order(files) {
+        // They come in the right order.
+        names.add(name).map_err(|misplaced| match misplaced {
+            Misplaced::Folder => WriteError::Folder,
+            Misplaced::Same | Misplaced::Order => WriteError::SameName,
+        })?;
+        if !contents.is_valid() {
+            return Err(WriteError::Target);
+        }
+        count = count.saturating_add(1);
+        (_, end) = place(end, contents.bytes().len()).ok_or(WriteError::TooLarge)?;
+    }
+    // `in_order` has only one of those with the same name.
+    if count == files.len() {
+        Ok(end)
+    } else {
+        Err(WriteError::SameName)
+    }
 }
 
-/// Writes the archive with these names and contents into `room`, with the files
-/// in the given order and as close together as the format allows.
+/// Writes the archive with these names and contents into `room`, as close together as the
+/// format allows. They can come in any order. The contents are bytes, or [`Contents`] if there
+/// are links.
 ///
 /// `room` must have exactly the size that [`size`] returns, because a reader
 /// refuses an archive with bytes left over. What it held before does not matter.
 ///
 /// # Errors
 /// Then nothing has been written.
-/// - [`WriteError::TooManyFiles`], [`WriteError::Name`], [`WriteError::SameName`]
-///   and [`WriteError::TooLarge`] if the format does not allow these files.
 /// - [`WriteError::WrongRoom`] if `room` has another size.
-pub fn write(files: &[(&str, &[u8])], room: &mut [u8]) -> Result<(), WriteError> {
+/// - All others if the format does not allow these files.
+pub fn write<'a>(
+    files: &[(&'a str, impl Copy + Into<Contents<'a>>)],
+    room: &mut [u8],
+) -> Result<(), WriteError> {
     if room.len() != size(files)? {
         return Err(WriteError::WrongRoom);
     }
@@ -60,29 +82,56 @@ pub fn write(files: &[(&str, &[u8])], room: &mut [u8]) -> Result<(), WriteError>
 }
 
 /// Writes the archive. Returns `None` if something does not fit.
-fn put_all(files: &[(&str, &[u8])], room: &mut [u8]) -> Option<()> {
+fn put_all<'a>(files: &[(&'a str, impl Copy + Into<Contents<'a>>)], room: &mut [u8]) -> Option<()> {
     room.fill(0);
-    put(room, 0, &number(FORMAT))?;
-    put(room, 8, &number(files.len().try_into().ok()?))?;
-    let mut end = end_of_entries(files.len())?;
+    let mut name_at = end_of_entries(files.len())?;
+    let mut end = end_of_names(files)?;
+    put(room, 0, &FORMAT.to_le_bytes())?;
+    put(room, 8, &number(files.len())?)?;
+    put(room, 16, &number(end.checked_sub(name_at)?)?)?;
     let entries = (HEADER..).step_by(ENTRY);
-    for (entry, (name, contents)) in entries.zip(files) {
+    for (entry, (name, contents)) in entries.zip(in_order(files)) {
+        let bytes = contents.bytes();
         let start;
-        (start, end) = place(end, contents.len())?;
-        put(room, entry, &stored(name)?)?;
-        put(
-            room,
-            entry.checked_add(24)?,
-            &number(start.try_into().ok()?),
-        )?;
-        put(
-            room,
-            entry.checked_add(32)?,
-            &number(contents.len().try_into().ok()?),
-        )?;
-        put(room, start, contents)?;
+        (start, end) = place(end, bytes.len())?;
+        put(room, entry, &number(start)?)?;
+        put(room, entry.checked_add(8)?, &number(bytes.len())?)?;
+        let name_size = u32::try_from(name.len()).ok()?;
+        put(room, entry.checked_add(16)?, &name_size.to_le_bytes())?;
+        put(room, entry.checked_add(20)?, &contents.kind().to_le_bytes())?;
+        put(room, name_at, name.as_bytes())?;
+        name_at = name_at.checked_add(name.len())?;
+        put(room, start, bytes)?;
     }
     Some(())
+}
+
+/// Returns the files in the order of their names. If several have the same name, only one of
+/// them comes.
+///
+/// It searches all of them for each one. For the largest archive, that is 16 million names, and
+/// it happens only when an image is built.
+fn in_order<'f, 'a: 'f>(
+    files: &'f [(&'a str, impl Copy + Into<Contents<'a>>)],
+) -> impl Iterator<Item = (&'a str, Contents<'a>)> + 'f {
+    let after = |last: &str| {
+        let later = files.iter().filter(move |(name, _)| *name > last);
+        later.min_by_key(|(name, _)| *name)
+    };
+    // No name is empty.
+    core::iter::successors(after(""), move |(last, _)| after(last))
+        .map(|(name, contents)| (*name, (*contents).into()))
+}
+
+/// Returns where the names of these files end.
+fn end_of_names<'a>(files: &[(&'a str, impl Copy + Into<Contents<'a>>)]) -> Option<usize> {
+    let mut lengths = files.iter().map(|(name, _)| name.len());
+    lengths.try_fold(end_of_entries(files.len())?, usize::checked_add)
+}
+
+/// Returns a size as the format stores it.
+fn number(size: usize) -> Option<[u8; 8]> {
+    Some(u64::try_from(size).ok()?.to_le_bytes())
 }
 
 /// Returns where a file of `length` bytes starts and ends if everything before it
@@ -90,11 +139,6 @@ fn put_all(files: &[(&str, &[u8])], room: &mut [u8]) -> Option<()> {
 fn place(end: usize, length: usize) -> Option<(usize, usize)> {
     let start = end.checked_next_multiple_of(ALIGNMENT)?;
     Some((start, start.checked_add(length)?))
-}
-
-/// Returns a number as the format stores it.
-const fn number(value: u64) -> [u8; 8] {
-    value.to_le_bytes()
 }
 
 /// Copies `bytes` to `offset`, or returns `None` if they do not fit there.
