@@ -27,6 +27,9 @@ pub const USER: u32 = 1000;
 /// The largest request that the file server takes. Programs use it as the size of their buffers.
 const BLOCK: i64 = 262_144;
 
+/// How many links a path can lead through, as at the file server.
+const MAX_LINKS: u32 = 40;
+
 /// What `stat` returns, in the order of the library.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -248,6 +251,51 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
         let folder = self.with_files(|files| files.folder());
         let folder = folder.map_err(|failure| About::Path.errno(failure))?;
         Ok(join(&folder, path))
+    }
+
+    /// Returns a path from the top without `..`, by looking where it leads.
+    ///
+    /// `rm -r` opens `a/b/..`, removes `b`, and goes on with what it has opened.
+    fn without_parents(&mut self, path: String) -> Result<String, Errno> {
+        if !path.split('/').any(|part| part == "..") {
+            return Ok(path);
+        }
+        let mut done = String::new();
+        // The last one is the next.
+        let mut rest: Vec<String> = path.rsplit('/').map(String::from).collect();
+        let mut links = 0;
+        while let Some(part) = rest.pop() {
+            match part.as_str() {
+                "" | "." => continue,
+                ".." => {
+                    done.truncate(done.rfind('/').unwrap_or(0));
+                    continue;
+                }
+                _ => {}
+            }
+            let next = join(&done, &part);
+            // Only before `..` does it matter whether this is a link.
+            let matters = rest.iter().any(|part| part == "..");
+            if !matters || self.details(&next, false)?.thing != Thing::Link {
+                done = next;
+                continue;
+            }
+            links += 1;
+            if links > MAX_LINKS {
+                return Err(Errno::ELOOP);
+            }
+            let target = self.with_files(|files| files.read_link(&next));
+            let target = target.map_err(|failure| About::Path.errno(failure))?;
+            let target = String::from_utf8(target).map_err(|_| Errno::ENOENT)?;
+            if target.starts_with('/') {
+                done.clear();
+            }
+            rest.extend(target.rsplit('/').map(String::from));
+        }
+        if done.is_empty() {
+            done.push('/');
+        }
+        Ok(done)
     }
 
     /// Returns the error for a change at a path that has failed.
@@ -500,8 +548,9 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
         if usage.has(Use::WRITE) {
             return Err(Errno::EISDIR);
         }
+        let whole = self.whole_path(path)?;
         let object = Object::Folder(Folder {
-            path: self.whole_path(path)?,
+            path: self.without_parents(whole)?,
             ..Folder::default()
         });
         self.table.open(Description { object, usage }, ends_at_exec)
@@ -721,8 +770,21 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
     }
 
     /// `chmod` and its relatives. Changes nothing, but says so if a protection was wanted.
-    fn change_rights(&mut self, folder: u64, path: Option<&[u8]>, rights: u64) -> Answer {
-        let stat = self.existing(folder, path, true)?;
+    fn change_rights(
+        &mut self,
+        folder: u64,
+        path: Option<&[u8]>,
+        rights: u64,
+        flags: u64,
+    ) -> Answer {
+        if flags & !file::AT_NO_LINK != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let stat = self.existing(folder, path, flags & file::AT_NO_LINK == 0)?;
+        // POSIX has this error for systems on which a link has no rights of its own.
+        if u64::from(stat.mode) & file::KIND == file::IS_LINK {
+            return Err(Errno::ENOTSUP);
+        }
         let fixed = [Place::Bin, Place::Usr].map(device_of);
         if fixed.contains(&stat.device) {
             return Err(Errno::EROFS);
@@ -994,9 +1056,10 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
             request::LINK | request::LINKAT | request::MKNOD | request::MKNODAT => {
                 Err(Errno::EPERM)
             }
-            request::CHMOD => self.change_rights(HERE, Some(text(a)), b),
-            request::FCHMOD => self.change_rights(a, None, b),
-            request::FCHMODAT | request::FCHMODAT2 => self.change_rights(a, Some(text(b)), c),
+            request::CHMOD => self.change_rights(HERE, Some(text(a)), b, 0),
+            request::FCHMOD => self.change_rights(a, None, b, 0),
+            request::FCHMODAT => self.change_rights(a, Some(text(b)), c, 0),
+            request::FCHMODAT2 => self.change_rights(a, Some(text(b)), c, d),
             request::CHOWN => self.change_owner(HERE, Some(text(a)), [b, c], true),
             request::LCHOWN => self.change_owner(HERE, Some(text(a)), [b, c], false),
             request::FCHOWN => self.change_owner(a, None, [b, c], true),
