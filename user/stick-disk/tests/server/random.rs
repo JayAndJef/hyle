@@ -189,7 +189,7 @@ proptest! {
 #[test]
 fn junk_does_no_harm() {
     let mut served = 0;
-    for seed in 1..1_000_u64 {
+    for seed in 1..2_000_u64 {
         let world = World::with(home());
         {
             let mut world = world.borrow_mut();
@@ -219,5 +219,5 @@ fn junk_does_no_harm() {
         }
         served += usize::from(run(&world) == SERVED);
     }
-    assert!(served > 250, "{served}");
+    assert!(served > 500, "{served}");
 }

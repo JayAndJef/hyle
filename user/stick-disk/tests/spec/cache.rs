@@ -151,11 +151,15 @@ fn a_reason_that_says_nothing() {
                 stick.fail(REQUEST_SENSE, 0, times, trouble);
             });
             assert_eq!(over.world.count_lines(NEVER_STORED), 0, "{trouble:?}");
-            let count = stick.borrow().count(SYNCHRONIZE);
-            println!(
-                "{trouble:?} {times} times: {:?}, {count} attempts",
-                over.end
-            );
+            if times == 1 {
+                // It has a second attempt, and that one works.
+                assert_eq!(over.end, None, "{trouble:?}");
+                assert!(stick.borrow().count(SYNCHRONIZE) >= 2, "{trouble:?}");
+            } else {
+                // "If the same comes again, the stick counts as unknown."
+                assert_unused(&over, &format!("{trouble:?}"));
+                assert_eq!(stick.borrow().count(SYNCHRONIZE), 2, "{trouble:?}");
+            }
         }
     }
 }
