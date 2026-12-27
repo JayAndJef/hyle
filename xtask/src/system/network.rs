@@ -386,9 +386,25 @@ fn cable(person: &mut Person, far: &FarEnd) -> Result {
 
 /// Sends thousands of packets with nonsense in them. All programs must stay the same.
 fn hostile_packets(person: &mut Person, far: &FarEnd) -> Result {
+    // Meanwhile, terminal 2 has a connection, and many of the packets claim to belong to it.
+    let is_waiting = |rows: &[String]| rows.last().is_some_and(|row| row == PROMPT);
+    person.switch("2")?;
+    person.wait_for("terminal 2", COMMAND, is_waiting)?;
+    let received = far.received();
+    person.type_line("fetch 10.0.2.2/silent")?;
+    person.control.press(&["ret"])?;
+    let start = Instant::now();
+    while far.received() == received {
+        check(start.elapsed() < COMMAND, "fetch asks for nothing", &[])?;
+        thread::sleep(Duration::from_millis(20));
+    }
+    person.switch("1")?;
+    person.wait_for("terminal 1", COMMAND, is_waiting)?;
     let before = programs(person, "")?;
+    let has_fetch = before.iter().any(|row| row.ends_with(" fetch"));
+    check(has_fetch, "fetch does not run", &before)?;
     let answers = far.packets();
-    far.send_raw(nonsense(HOSTILE));
+    far.send_raw(nonsense(HOSTILE, far.visitor()));
     let start = Instant::now();
     while far.waiting() > 0 {
         if start.elapsed() > LONG {
@@ -401,7 +417,17 @@ fn hostile_packets(person: &mut Person, far: &FarEnd) -> Result {
     ready(person)?;
     person.expect("fetch 10.0.2.2/hello", &[HELLO])?;
     let after = programs(person, "")?;
-    check(after == before, "a program has started again", &after)?;
+    // The one in terminal 2 still waits too.
+    check(
+        after == before,
+        "a program has ended or started again",
+        &after,
+    )?;
+    person.switch("2")?;
+    person.control.press(&["ctrl", "c"])?;
+    person.wait_for("the end of fetch", COMMAND, is_waiting)?;
+    person.switch("1")?;
+    person.wait_for("terminal 1", COMMAND, is_waiting)?;
     // Otherwise `net` would have dropped nearly all of them at the first look.
     let answers = far.packets() - answers;
     check(
@@ -438,23 +464,27 @@ fn flood(person: &mut Person, far: &FarEnd) -> Result {
     let is_waiting = |rows: &[String]| rows.last().is_some_and(|row| row == PROMPT);
     person.switch("2")?;
     person.wait_for("terminal 2", COMMAND, is_waiting)?;
-    let received = far.received();
     person.type_line("allow network probe flood")?;
     person.control.press(&["ret"])?;
     thread::sleep(Duration::from_secs(1));
     person.switch("1")?;
     person.wait_for("terminal 1", COMMAND, is_waiting)?;
+    let received = far.received();
     let together = time(person)?;
+    let meanwhile = far.received() - received;
     person.expect("fetch 10.0.2.2/hello", &[HELLO])?;
-    let received = far.received() - received;
+    // It has gone on until now.
+    let received = far.received();
+    thread::sleep(Duration::from_millis(500));
+    check(far.received() > received, "the flood has ended", &[])?;
     write_time(
-        &format!("computing, and {received} bytes meanwhile"),
+        &format!("computing, and {meanwhile} bytes meanwhile"),
         together,
     )?;
     write_time("the same alone", alone)?;
     check(
-        received > 1 << 20,
-        &format!("only {received} bytes were sent"),
+        meanwhile > 1 << 20,
+        &format!("only {meanwhile} bytes were sent"),
         &[],
     )?;
     // Its share is the same. Only starting the program can take a little longer.
@@ -471,8 +501,8 @@ fn flood(person: &mut Person, far: &FarEnd) -> Result {
     person.wait_for("terminal 1", COMMAND, is_waiting).map(drop)
 }
 
-/// Returns packets that begin like real ones, and go on with noise.
-fn nonsense(count: usize) -> Vec<Vec<u8>> {
+/// Returns packets that begin like real ones, and go on with noise. Many are for this port.
+fn nonsense(count: usize, visitor: u16) -> Vec<Vec<u8>> {
     let mut noise = noise(count * 64).into_iter();
     let mut next = || usize::from(noise.next().unwrap_or(0));
     let packets = std::iter::repeat_with(|| {
@@ -516,6 +546,11 @@ fn nonsense(count: usize) -> Vec<Vec<u8>> {
             // The ports of DNS, DHCP and web servers.
             put(34, &[[0, 53], [0, 67], [0, 80]][next() % 3]);
             put(36, &[[0, 68], [31, 144], [192, 0]][next() % 3]);
+            if next() % 2 == 0 {
+                // From the web server to the connection that is open now.
+                put(34, &[0, 80]);
+                put(36, &visitor.to_be_bytes());
+            }
         }
         if depth > 3 && size >= 34 {
             packet[24..26].fill(0);
