@@ -19,6 +19,10 @@ use crate::system::Person;
 
 /// The C library. All others need it.
 const LIBRARY: &str = "musl";
+/// A file in a folder of `ports/` with the names of others, whose libraries it uses.
+const NEEDS: &str = "needs";
+/// The folder in which a finished program puts what is only for others that need it.
+const FOR_OTHERS: &str = "for-others";
 /// The name of our own tests of it, which are in `user/unix/posix`.
 const TESTS: &str = "posix-tests";
 /// How long a line may take.
@@ -89,10 +93,15 @@ pub fn build(names: &[String]) -> Result<String> {
     let tools = join_with_layer()?;
     build_tests(tools)?;
     let names = if names.is_empty() { &all } else { names };
+    let mut failed = Vec::new();
     for name in names {
-        if build_port(name, tools)? {
-            println!("built {name}");
+        if let Err(error) = build_port(name, tools) {
+            println!("ERROR {name}: {error}");
+            failed.push(name.as_str());
         }
+    }
+    if !failed.is_empty() {
+        return Err(format!("not built: {}", failed.join(", ")));
     }
     let ready = all.iter().filter(|name| out_of(name).exists());
     let ready: Vec<&str> = ready.map(String::as_str).collect();
@@ -155,16 +164,21 @@ fn stamp_of(port: &str) -> Option<String> {
 
 /// Builds one port, unless nothing has changed. `tools` stands for the compiler and the library.
 /// Returns whether it was built.
-fn build_port(port: &str, tools: u64) -> Result<bool> {
+fn build_port(port: &str, tools: u64) -> Result {
     let recipe = root().join("ports").join(port);
+    let needs = needs_of(&recipe)?;
     let mut hash = DefaultHasher::new();
     tools.hash(&mut hash);
+    for need in &needs {
+        build_port(need, tools).map_err(|error| format!("{port} needs {need}: {error}"))?;
+        stamp_of(need).hash(&mut hash);
+    }
     for path in inside(&recipe)?.iter().filter(|path| path.is_file()) {
         (name_of(path), read(path)?).hash(&mut hash);
     }
     let stamp = hash.finish().to_string();
     if stamp_of(port).as_ref() == Some(&stamp) {
-        return Ok(false);
+        return Ok(());
     }
     let (stamps, source, out) = (
         folder().join("stamps"),
@@ -185,18 +199,29 @@ fn build_port(port: &str, tools: u64) -> Result<bool> {
     }
     logged(
         &format!("unix-{port}"),
-        &mut in_a_box(&recipe, &source, &out),
+        &mut in_a_box(&recipe, &source, &out, &needs),
     )?;
     if port != LIBRARY {
         finish_all(&out)?;
     }
     write(&stamps.join(port), stamp.as_bytes())?;
-    Ok(true)
+    println!("built {port}");
+    Ok(())
+}
+
+/// Returns the names of the programs whose libraries this one uses.
+fn needs_of(recipe: &Path) -> Result<Vec<String>> {
+    let path = recipe.join(NEEDS);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text = String::from_utf8(read(&path)?).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(text.split_whitespace().map(str::to_owned).collect())
 }
 
 /// Describes a call to `build.sh` of a port. It sees the programs of this computer, but neither the
 /// network nor the files of the user, and can only write to its own two folders.
-fn in_a_box(recipe: &Path, source: &Path, out: &Path) -> Command {
+fn in_a_box(recipe: &Path, source: &Path, out: &Path, needs: &[String]) -> Command {
     let jobs = thread::available_parallelism().map_or(1, usize::from);
     let tools = folder().join("tools");
     // For the library, this is still empty.
@@ -218,6 +243,10 @@ fn in_a_box(recipe: &Path, source: &Path, out: &Path) -> Command {
         ("--bind", out, "/out"),
     ] {
         bwrap.arg(kind).arg(from).arg(to);
+    }
+    for need in needs {
+        bwrap.arg("--ro-bind").arg(out_of(need).join(FOR_OTHERS));
+        bwrap.arg(format!("/needs/{need}"));
     }
     for (name, value) in [
         ("PATH", "/hyle/bin:/usr/bin"),

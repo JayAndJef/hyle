@@ -7,6 +7,17 @@ Each folder here says how to get one program from others and how to build it for
 | `musl` | The C library | 1.2.6 | MIT | [musl.libc.org](https://musl.libc.org) |
 | `bash` | The shell | 5.3 | GPL 3 or later | [gnu.org/software/bash](https://www.gnu.org/software/bash/) |
 | `sed` | Changes text line by line | 4.9 | GPL 3 or later | [gnu.org/software/sed](https://www.gnu.org/software/sed/) |
+| `coreutils` | The small commands: `ls`, `cp`, `sort`, `cut`, `tr` and more than 80 others | 9.13 | GPL 3 or later | [gnu.org/software/coreutils](https://www.gnu.org/software/coreutils/) |
+| `grep` | Finds lines | 3.12 | GPL 3 or later | [gnu.org/software/grep](https://www.gnu.org/software/grep/) |
+| `gawk` | Runs programs in `awk` | 5.4.2 | GPL 3 or later | [gnu.org/software/gawk](https://www.gnu.org/software/gawk/) |
+| `diffutils` | Compares files: `diff`, `cmp` | 3.12 | GPL 3 or later | [gnu.org/software/diffutils](https://www.gnu.org/software/diffutils/) |
+| `findutils` | Finds files, and starts commands for them: `find`, `xargs` | 4.11.0 | GPL 3 or later | [gnu.org/software/findutils](https://www.gnu.org/software/findutils/) |
+| `tar` | Puts many files into one | 1.35 | GPL 3 or later | [gnu.org/software/tar](https://www.gnu.org/software/tar/) |
+| `gzip` | Makes files smaller | 1.15 | GPL 3 or later | [gnu.org/software/gzip](https://www.gnu.org/software/gzip/) |
+| `make` | Builds what has changed | 4.4.1 | GPL 3 or later | [gnu.org/software/make](https://www.gnu.org/software/make/) |
+| `ncurses` | A library that draws on the terminal, and the description of Hyle's terminal | 6.6 | MIT, slightly changed | [gnu.org/software/ncurses](https://www.gnu.org/software/ncurses/) |
+| `less` | Shows long texts | 710 | GPL 3 or later, or its own | [greenwoodsoftware.com/less](https://www.greenwoodsoftware.com/less/) |
+| `nano` | An editor | 9.4 | GPL 3 or later | [nano-editor.org](https://www.nano-editor.org) |
 | `base` | The files `passwd` and `group` for `/usr/etc` | | As Hyle | Written for Hyle |
 
 ## What is in a folder
@@ -17,6 +28,7 @@ Each folder here says how to get one program from others and how to build it for
 | `source` | If there is no `src`: the address of an archive, and its SHA-256 in the second line. The archive goes into `vendor/` |
 | `*.patch` | Our changes to the source |
 | `build.sh` | The commands that build it |
+| `needs` | If it uses the library of another program: the names of these |
 
 GNU programs come as archives, because their repositories lack the finished `configure`.
 
@@ -28,9 +40,9 @@ GNU programs come as archives, because their repositories lack the finished `con
 |---|---|
 | `CONFIGURE` | The options for `configure` |
 | `JOBS` | How many processors there are |
-| `OUT` | Where the finished files go. `$OUT/usr` becomes `/usr`, and `$OUT/bin` belongs to `/bin` |
+| `OUT` | Where the finished files go. `$OUT/usr` becomes `/usr`, and `$OUT/bin` belongs to `/bin`. `$OUT/for-others` never gets into Hyle: programs that need this one see it as `/needs/NAME` |
 
-The compiler is `hyle-cc`. It is `gcc` of this computer, with the library and the start of a program for Hyle. A program is built again only if its folder, the compiler or the library has changed. If something fails, the log is `target/xtask/unix-NAME.log`.
+The compiler is `hyle-cc`. It is `gcc` of this computer, with the library and the start of a program for Hyle. A program is built again only if its folder, the compiler or the library has changed, or a program that it needs. If something fails, the log is `target/xtask/unix-NAME.log`.
 
 ## Adding a program
 
