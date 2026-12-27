@@ -766,6 +766,9 @@ fn compare(limit: u64, begins: Vec<(usize, Option<Folders>)>, steps: Vec<Step>) 
     runner.check_tree();
     runner.check_the_end();
     place::check();
+    drop(runner);
+    drop(world);
+    root.server().give_memory_back();
 }
 
 proptest! {
