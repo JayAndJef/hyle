@@ -1,4 +1,5 @@
 //! `open`, and what a stream leads to.
+#![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
 use protocol::Error;
 use protocol::files::{FULL, IS_A_FOLDER, NOT_A_FOLDER};
@@ -9,20 +10,39 @@ use crate::common::*;
 /// Returns whether the page allows this sum.
 fn is_valid(how: u64) -> bool {
     let has = |bit| how & bit != 0;
-    let changes = [AT_THE_END, MAKE, EMPTY, MUST_BE_NEW].into_iter().any(has);
-    how < 64
+    let changes = has(AT_THE_END) || has(EMPTY);
+    how < 128
         && (has(FOR_READING) || has(FOR_WRITING))
         && (has(FOR_WRITING) || !changes)
         && (has(MAKE) || !has(MUST_BE_NEW))
 }
 
+/// Returns whether this sum makes a file without writing to it.
+fn makes_only_to_read(how: u64) -> bool {
+    how & MAKE != 0 && how & FOR_WRITING == 0
+}
+
+/// But for those of the next test.
 #[test]
 fn every_sum_of_bits_does_what_the_page_says() {
+    let sums = (0..300).chain([1 << 32 | 1, 1 << 63 | 2, u64::MAX]);
+    check_sums(sums.filter(|how| !makes_only_to_read(*how)));
+}
+
+/// `how` is wrong if it "has 4 or 16 without 2, or has 32 without 8". So 8 needs no 2, and "the
+/// caller may not change something here, and `how` has 2, or the file would have to be made".
+#[test]
+fn a_file_can_be_made_only_to_be_read() {
+    check_sums((0..300).filter(|how| makes_only_to_read(*how)));
+}
+
+/// Opens a file that exists and one that does not, with each of these sums.
+fn check_sums(sums: impl Iterator<Item = u64>) {
     let root = StandIn::root();
     let world = World::new(&root, 100);
     let init = world.init();
     let without_buffer = world.new_program(20, 1);
-    for how in (0..200).chain([1 << 32 | 1, 1 << 63 | 2, u64::MAX]) {
+    for how in sums {
         for exists in [false, true] {
             init.fill("a", b"old");
             if !exists {
@@ -103,7 +123,7 @@ fn errors_of_open_come_in_the_order_of_the_page() {
     assert_eq!(program.open("/bin/tool", new), Err(Error::AlreadyExists));
     // 5. The rights count before the number of streams.
     let (first, _) = program.open("/bin/tool", FOR_READING).unwrap();
-    for _ in 1..32 {
+    for _ in 1..64 {
         program.open("/bin/tool", FOR_READING).unwrap();
     }
     for how in [FOR_WRITING, make] {
@@ -133,6 +153,24 @@ fn errors_of_open_come_in_the_order_of_the_page() {
     assert!(program.open("/bin/tool", FOR_READING).is_ok());
 }
 
+/// Making a file is a change, also if the stream is only for reading.
+#[test]
+fn errors_of_making_a_file_only_to_read_it() {
+    let root = StandIn::root();
+    let world = World::new(&root, 100);
+    let init = world.init();
+    init.fill("/bin/tool", b"abc");
+    let program = world.child(20, &init, ("/", "/"), READ_WRITE);
+    let make = FOR_READING | MAKE;
+    assert_eq!(program.open("/home", make), Err(IS_A_FOLDER));
+    assert_eq!(program.open("/none/", make), Err(NOT_A_FOLDER));
+    assert_eq!(program.open("/bin/none", make), Err(Error::NotAllowed));
+    // This one has nothing to make, so it needs no right to change something.
+    assert_eq!(program.open("/bin/tool", make).unwrap().1, 3);
+    let new = program.open("/bin/tool", make | MUST_BE_NEW);
+    assert_eq!(new, Err(Error::AlreadyExists));
+}
+
 #[test]
 fn a_failed_open_changes_nothing() {
     let root = StandIn::root();
@@ -142,7 +180,7 @@ fn a_failed_open_changes_nothing() {
     let program = world.child(20, &init, ("/", "/"), READ_WRITE);
     let changed = program.open("/bin/a", FOR_WRITING | EMPTY);
     assert_eq!(changed, Err(Error::NotAllowed));
-    for _ in 0..32 {
+    for _ in 0..64 {
         init.open("/bin/a", FOR_READING).unwrap();
     }
     let failed = init.open("/bin/a", FOR_WRITING | EMPTY);
@@ -270,14 +308,14 @@ fn an_open_file_stays_the_same_when_it_gets_another_path() {
 }
 
 #[test]
-fn a_program_can_use_32_streams() {
+fn a_program_can_use_64_streams() {
     let root = StandIn::root();
     let world = World::new(&root, 100);
     let init = world.init();
     init.fill("/a", b"");
     let other = world.child(20, &init, ("/", "/"), READ_ONLY);
     let open = || init.open("/a", FOR_READING).map(|(stream, _)| stream);
-    let mut streams: Vec<_> = (0..32).map(|_| open().unwrap()).collect();
+    let mut streams: Vec<_> = (0..64).map(|_| open().unwrap()).collect();
     assert_eq!(open(), Err(Error::LimitReached));
     assert!(other.open("/a", FOR_READING).is_ok());
 
@@ -288,7 +326,7 @@ fn a_program_can_use_32_streams() {
     streams.push(0);
     streams.sort_unstable();
     streams.dedup();
-    assert_eq!(streams.len(), 34);
+    assert_eq!(streams.len(), 66);
 }
 
 #[test]

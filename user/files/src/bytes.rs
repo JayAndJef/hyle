@@ -131,6 +131,36 @@ impl Bytes {
         count
     }
 
+    /// Cuts bytes off at the end, or adds zeros there. That can take `room` more pieces, which come
+    /// from `spare` first, and the others go there.
+    ///
+    /// Returns `false` if there is no room or no memory for all of it. Then nothing has changed.
+    pub(crate) fn set_size(&mut self, size: usize, room: usize, spare: &mut Spare) -> bool {
+        let old = self.pieces.len();
+        let wanted = size.div_ceil(PIECE);
+        self.grow(wanted, room, spare);
+        if self.pieces.len() < wanted {
+            self.pieces.truncate(old);
+            return false;
+        }
+        if wanted < self.pieces.len() {
+            let mut rest = Self {
+                pieces: self.pieces.split_off(wanted),
+                size: 0,
+            };
+            spare.take_from(&mut rest);
+        }
+        let used = size % PIECE;
+        if size < self.size
+            && used > 0
+            && let Some(last) = self.pieces.last_mut()
+        {
+            last.get_mut(used..).unwrap_or_default().fill(0);
+        }
+        self.size = size;
+        true
+    }
+
     /// Adds pieces until there are `wanted`, or no more room.
     fn grow(&mut self, wanted: usize, room: usize, spare: &mut Spare) {
         let missing = wanted.saturating_sub(self.pieces.len()).min(room);
@@ -189,6 +219,24 @@ mod tests {
         assert_eq!(contents(&bytes), expected);
         assert_eq!(bytes.read(PIECE + 8, &mut [0; 4]), 0);
         assert_eq!(bytes.read(usize::MAX, &mut [0; 4]), 0);
+    }
+
+    #[test]
+    fn what_is_cut_off_does_not_come_back() {
+        let mut bytes = Bytes::default();
+        let mut spare = Spare::default();
+        assert_eq!(bytes.write(0, &[7; 2 * PIECE], 2, &mut spare), 2 * PIECE);
+        assert!(bytes.set_size(5, 0, &mut spare));
+        assert_eq!(contents(&bytes), [7; 5]);
+        assert!(!bytes.set_size(2 * PIECE + 1, 1, &mut spare));
+        assert_eq!(contents(&bytes), [7; 5]);
+        // The piece that is added was in use before.
+        assert!(bytes.set_size(2 * PIECE, 1, &mut spare));
+        let mut expected = vec![0; 2 * PIECE];
+        expected[..5].fill(7);
+        assert_eq!(contents(&bytes), expected);
+        assert!(bytes.set_size(0, 0, &mut spare));
+        assert_eq!(contents(&bytes), []);
     }
 
     #[test]

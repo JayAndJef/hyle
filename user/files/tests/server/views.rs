@@ -55,7 +55,10 @@ fn init_sees_everything() {
     let root = StandIn::root();
     let world = World::new(&root, 100);
     let init = world.init();
-    assert_eq!(init.names("/"), Ok(vec!["bin".into(), "home".into()]));
+    assert_eq!(
+        init.names("/"),
+        Ok(["bin", "home", "tmp"].map(String::from).into())
+    );
     assert_eq!(init.names("/bin"), Ok(vec![]));
     assert_eq!(init.names("/home"), Ok(vec![]));
     init.fill("/bin/tool", b"code");
@@ -422,10 +425,8 @@ fn errors_of_admit_to_come_in_the_order_of_the_page() {
     for rights in [0, 2, 4, 5, 7, u64::MAX] {
         assert_eq!(ask(&without_buffer, NOBODY, "", "", rights), Err(wrong(4)));
         assert_eq!(ask(&program, NOBODY, "", "", rights), Err(wrong(4)));
-        // The page leaves open which one counts if the program is the caller: only the server
-        // can see that, and such a mistake can count later.
-        let both = ask(&program, 20, "", "", rights).unwrap_err();
-        assert!([wrong(1), wrong(4)].contains(&both));
+        // "Word 4 is not 1 or 3: 4. The program is the caller: 1."
+        assert_eq!(ask(&program, 20, "", "", rights), Err(wrong(4)));
     }
     // 2. The paths.
     assert_eq!(
@@ -484,7 +485,7 @@ fn a_folder_with_a_similar_name_is_not_in_the_top_folder() {
 }
 
 #[test]
-fn a_program_can_have_64_admissions_waiting() {
+fn a_program_can_have_256_admissions_waiting() {
     let root = StandIn::root();
     let world = World::new(&root, 100);
     let init = world.init();
@@ -492,37 +493,37 @@ fn a_program_can_have_64_admissions_waiting() {
     let program = world.child(20, &init, ("/", "/"), READ_ONLY);
     let (stream, _) = program.open("/a", FOR_READING).unwrap();
     // Those for streams count too.
-    for number in 0..32 {
+    for number in 0..128 {
         assert_eq!(program.let_into(100 + number, "/", "/", READ_ONLY), Ok(()));
         assert_eq!(program.let_in(stream, 100 + number), Ok(()));
     }
     let full = Err(Error::LimitReached);
-    assert_eq!(program.let_into(200, "/", "/", READ_ONLY), full);
-    assert_eq!(program.let_in(stream, 200), full);
+    assert_eq!(program.let_into(500, "/", "/", READ_ONLY), full);
+    assert_eq!(program.let_in(stream, 500), full);
     // The other errors count before.
     assert_eq!(
-        program.let_into(200, "/", "/", READ_WRITE),
+        program.let_into(500, "/", "/", READ_WRITE),
         Err(Error::NotAllowed)
     );
-    assert_eq!(program.let_in(stream + 100, 200), Err(Error::NotFound));
-    // Each program has its own 64.
-    assert_eq!(init.let_into(200, "/", "/", READ_ONLY), Ok(()));
+    assert_eq!(program.let_in(stream + 100, 500), Err(Error::NotFound));
+    // Each program has its own 256.
+    assert_eq!(init.let_into(500, "/", "/", READ_ONLY), Ok(()));
 
     // Both kinds for one program end with one `take_back`.
     assert_eq!(program.take_back(100), Ok(()));
-    assert_eq!(program.let_into(201, "/", "/", READ_ONLY), Ok(()));
-    assert_eq!(program.let_in(stream, 202), Ok(()));
-    assert_eq!(program.let_into(203, "/", "/", READ_ONLY), full);
+    assert_eq!(program.let_into(501, "/", "/", READ_ONLY), Ok(()));
+    assert_eq!(program.let_in(stream, 502), Ok(()));
+    assert_eq!(program.let_into(503, "/", "/", READ_ONLY), full);
     // One that is used does not wait any more.
     let child = world.program(101, 20);
     assert!(child.uses(stream));
-    assert_eq!(program.let_into(204, "/", "/", READ_ONLY), Ok(()));
-    assert_eq!(program.let_into(205, "/", "/", READ_ONLY), Ok(()));
-    assert_eq!(program.let_into(206, "/", "/", READ_ONLY), full);
+    assert_eq!(program.let_into(504, "/", "/", READ_ONLY), Ok(()));
+    assert_eq!(program.let_into(505, "/", "/", READ_ONLY), Ok(()));
+    assert_eq!(program.let_into(506, "/", "/", READ_ONLY), full);
     // One that is forgotten does not wait either: program 102 has another creator.
     let stranger = world.program(102, 1);
     assert_eq!(stranger.folder(), Err(Error::NotAllowed));
-    assert_eq!(program.let_into(206, "/", "/", READ_ONLY), Ok(()));
+    assert_eq!(program.let_into(506, "/", "/", READ_ONLY), Ok(()));
 }
 
 #[test]

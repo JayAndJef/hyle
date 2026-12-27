@@ -7,37 +7,41 @@
 //! and when all others have ended, nothing of them may count any more.
 //!
 //! **What makes hard cases frequent:**
-//! - There are few names, so paths collide often. `bin`, `home`, `.` and `..` are among them.
+//! - There are few names, so paths collide often. `bin`, `home`, `tmp`, `usr`,
+//!   `.` and `..` are among them.
+//! - Links lead to what exists, to each other, to themselves or nowhere, and many paths go
+//!   through one.
 //! - Most sequences have 4 to 24 Pages for files, so the server is often full.
+//!   `/tmp` has 2 to 12.
 //! - Programs end in the middle, with all that they have created. New ones take their place.
-//! - Some steps repeat a request until a limit is reached: 32 streams, and 64 admissions.
-//! - In half of the sequences, some or all other programs have a small buffer.
+//! - Some steps repeat a request until a limit is reached: 64 streams, and 256 admissions.
+//! - In half of the sequences, some or all other programs have a small buffer, sometimes with
+//!   only 4 Pages.
 //! - Every step can name what does not exist, or be wrong in another way.
 //!
 //! **What the test does by itself,** because the pages leave the result open otherwise:
 //! - If only some of the waiting streams have room, or if a message comes that is no request,
 //!   the program sends `describe` before. Then the test asks which streams the program has.
-//! - When a program has ended, everybody who has admitted it calls `take_back`, as the page
-//!   about streams says.
-//! - After a write at the end of a file, it sets the position, if somebody can read there.
+//! - After a write to a stream that writes at the end of its file, it sets the position.
 //!
-//! **How often each answer comes** was measured in three runs. Every request succeeds at least
-//! 150 times in a run, `read` and `write` also more than 200 times with a small buffer. Most of
-//! the errors come more than 50 times. The rarest is a word that must be 0 and is not, in requests
-//! without any other word: 1 to 4 times each. After a change of the weights,
-//! measure again: a case that never comes is not tested.
+//! **How often each answer comes** was measured in two runs in RAM. Every request succeeds more
+//! than 100 times in a run. The rarest errors come 1 to 5 times each: a length of 0 or too many
+//! bytes, a place too far behind the end for `write_now`, and a word that must be 0 and is not, in
+//! requests with few other words. After a change of the weights, measure again: a case that never
+//! comes is not tested.
 #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::select;
+use protocol::memory::Limit;
 use protocol::streams;
-use protocol::{Error, Message, TypedRequest};
+use protocol::{Error, Message, ProgramNumber, TypedRequest};
 use runtime::either::Either;
 use runtime::stand_in::StandIn;
 
 use crate::common::*;
-use crate::model::{Model, Request, Text, pattern};
+use crate::model::{About, MAX_STREAMS, Model, Request, Text, Way, pattern};
 use crate::place::{self, ON_DISK};
 
 /// How many programs there are besides `init`.
@@ -53,7 +57,7 @@ const FIRST: u64 = 20;
 const FAR: u64 = 100_000;
 
 /// The number of the first program that only has a buffer. With 16 of these, everybody else has a
-/// small one.
+/// small one, and with 64 a very small one.
 const STRANGERS: u64 = 50_000;
 
 /// What `admit_to` gets for a new program: top folder, current folder, and rights.
@@ -74,8 +78,8 @@ enum Step {
     AdmitToAll(usize),
     /// A program ends with all that it has created, and a new one takes the place of each.
     Replace(usize, usize, Option<Folders>),
-    /// So many seconds pass.
-    Tick(u64),
+    /// So many seconds and billionths of a second pass.
+    Tick(u64, u32),
 }
 
 /// The first byte of a path that [`Runner::choose_path`] replaces by one that exists. No text
@@ -87,6 +91,13 @@ const IS_FILE: u8 = 0xfd;
 const IS_FOLDER: u8 = 0xfb;
 /// The same for a new or old name in a folder that exists. The third byte is the name.
 const IN_FOLDER: u8 = 0xfc;
+/// The same for a link that exists.
+const IS_LINK: u8 = 0xfa;
+/// The same for a path that goes on behind a link. The third byte says how.
+const BEHIND_LINK: u8 = 0xf9;
+
+/// What [`BEHIND_LINK`] puts behind the path of a link.
+const BEHIND: [&str; 6] = ["/", "/a", "/b", "/..", "/../a", "/."];
 
 /// A path that exists, or that could be made.
 fn path() -> impl Strategy<Value = Text> {
@@ -96,8 +107,12 @@ fn path() -> impl Strategy<Value = Text> {
         3 => any::<u8>().prop_map(|which| Text(vec![IS_FOLDER, which])),
         6 => (any::<u8>(), select(b"ab".to_vec()))
             .prop_map(|(which, name)| Text(vec![IN_FOLDER, which, name])),
+        2 => any::<u8>().prop_map(|which| Text(vec![IS_LINK, which])),
+        3 => (any::<u8>(), 0..BEHIND.len() as u8)
+            .prop_map(|(which, how)| Text(vec![BEHIND_LINK, which, how])),
         6 => any_path(),
     ]
+    .boxed()
 }
 
 /// A path in the way in which people write it, or wrong.
@@ -108,11 +123,18 @@ fn any_path() -> impl Strategy<Value = Text> {
         1 => Just("ab"),
         2 => Just("home"),
         1 => Just("bin"),
+        2 => Just("tmp"),
+        1 => Just("usr"),
         3 => Just(".."),
         1 => Just("."),
     ];
     let slashes = prop_oneof![15 => Just("/"), 1 => Just("//")];
-    let start = prop_oneof![5 => Just(""), 5 => Just("/"), 1 => Just("/home/")];
+    let start = prop_oneof![
+        5 => Just(""),
+        5 => Just("/"),
+        1 => Just("/home/"),
+        1 => Just("/tmp/"),
+    ];
     let end = prop_oneof![9 => Just(""), 1 => Just("/")];
     let right = (start, vec((names, slashes), 0..4), end).prop_map(|(start, names, end)| {
         let mut path = String::from(start);
@@ -137,6 +159,20 @@ fn any_path() -> impl Strategy<Value = Text> {
     prop_oneof![40 => right, 1 => wrong]
 }
 
+/// The target of a link. Nobody checks it before somebody follows the link.
+fn target() -> impl Strategy<Value = Text> {
+    let odd = select(vec![
+        Text::new("a:b"),
+        Text::new([b'n'; 253]),
+        Text::new([b'/'; 1_024]),
+        Text::new("a/"),
+        Text::new("/"),
+        Text::new(".."),
+        Text::new("../../../a"),
+    ]);
+    prop_oneof![5 => path(), 6 => any_path(), 2 => odd]
+}
+
 /// Top folder, current folder and rights. Most of them work.
 fn folders() -> impl Strategy<Value = Folders> {
     let both = prop_oneof![
@@ -159,7 +195,10 @@ fn how() -> impl Strategy<Value = u64> {
         3 => Just(FOR_WRITING | MAKE | EMPTY),
         3 => Just(FOR_READING | FOR_WRITING | MAKE | AT_THE_END),
         2 => Just(FOR_WRITING | MAKE | MUST_BE_NEW),
-        2 => 0..70_u64,
+        1 => Just(FOR_READING | FOR_WRITING | DO_NOT_FOLLOW),
+        1 => Just(FOR_WRITING | MAKE | DO_NOT_FOLLOW),
+        1 => Just(FOR_READING | MAKE),
+        2 => 0..135_u64,
     ]
 }
 
@@ -183,6 +222,80 @@ fn position() -> impl Strategy<Value = u64> {
         3 => 0..60_000_u64,
         2 => gap - 2..gap + 20,
         1 => select(vec![(1 << 48) - 1, 1 << 48, u64::MAX]),
+    ]
+}
+
+/// How `read` and `write` are asked.
+fn way() -> impl Strategy<Value = Way> {
+    prop_oneof![
+        4 => Just(Way::Plain),
+        1 => Just(Way::Now),
+        3 => position().prop_map(Way::At),
+    ]
+}
+
+/// How far `seek` goes.
+fn distance() -> impl Strategy<Value = i64> {
+    let edges = [i64::MIN, i64::MAX, 1 << 48, (1 << 48) - 1, -(1 << 48)];
+    prop_oneof![
+        6 => -20..20_i64,
+        2 => -5_000..5_000_i64,
+        1 => select(edges.to_vec()),
+    ]
+}
+
+/// A path, or a stream that `Runner::choose` picks.
+fn about() -> impl Strategy<Value = About> {
+    prop_oneof![
+        5 => path().prop_map(About::Path),
+        3 => (0..100_u64).prop_map(About::Stream),
+    ]
+}
+
+/// The seconds for `set_time`.
+fn seconds() -> impl Strategy<Value = u64> {
+    prop_oneof![
+        8 => 0..5_000_u64,
+        2 => select(vec![(1 << 48) - 1, 1 << 48, u64::MAX]),
+    ]
+}
+
+/// Word 4 of `set_time`.
+fn billionths() -> impl Strategy<Value = u64> {
+    let itself = THE_LINK_ITSELF;
+    let wrong = vec![1_000_000_000, itself | 1_000_000_000, 1 << 33, u64::MAX];
+    prop_oneof![
+        8 => 0..1_000_000_000_u64,
+        5 => (0..1_000_000_000_u64).prop_map(move |more| itself | more),
+        1 => select(wrong),
+    ]
+}
+
+/// One of the requests about links, sizes and times.
+fn newer_request() -> impl Strategy<Value = Request> {
+    let stream = || 0..100_u64;
+    let from = prop_oneof![20 => 0..=2_u64, 1 => 3..5_u64];
+    let itself = prop_oneof![20 => 0..=1_u64, 1 => 2..4_u64];
+    let name = prop_oneof![
+        8 => Just(Text::new("")),
+        8 => select(["a", "aa", "bin", "h"].map(Text::new).to_vec()),
+        1 => select(vec![Text::new(".."), Text::new([b'n'; 253])]),
+    ];
+    prop_oneof![
+        16 => (target(), path()).prop_map(|(target, path)| Request::MakeLink { target, path }),
+        5 => path().prop_map(|path| Request::ReadLink { path }),
+        8 => (about(), itself).prop_map(|(about, itself)| Request::LookAt { about, itself }),
+        7 => (about(), seconds(), billionths())
+            .prop_map(|(about, seconds, rest)| Request::SetTime { about, seconds, rest }),
+        5 => (path(), name).prop_map(|(path, after)| Request::Entries { path, after }),
+        5 => path().prop_map(|path| Request::SpaceAt { path }),
+        6 => (stream(), distance(), from)
+            .prop_map(|(stream, by, from)| Request::Seek { stream, by, from }),
+        8 => (stream(), position())
+            .prop_map(|(stream, size)| Request::SetSize { stream, size }),
+        2 => (stream(), 0..5_u64)
+            .prop_map(|(stream, directions)| Request::Ready { stream, directions }),
+        1 => Just(Request::Listen),
     ]
 }
 
@@ -217,16 +330,19 @@ fn request() -> impl Strategy<Value = Request> {
     let streams = prop_oneof![
         6 => (stream(), position())
             .prop_map(|(stream, position)| Request::MoveTo { stream, position }),
-        7 => (stream(), count()).prop_map(|(stream, most)| Request::Read { stream, most }),
-        11 => (stream(), count(), any::<u8>())
-            .prop_map(|(stream, count, first)| Request::Write { stream, count, first }),
+        9 => (stream(), count(), way())
+            .prop_map(|(stream, most, way)| Request::Read { stream, most, way }),
+        14 => (stream(), count(), any::<u8>(), way()).prop_map(|(stream, count, first, way)| {
+            Request::Write { stream, count, first, way }
+        }),
         5 => stream().prop_map(|stream| Request::Close { stream }),
         6 => (stream(), program())
             .prop_map(|(stream, program)| Request::Admit { stream, program }),
         2 => program().prop_map(|program| Request::TakeBack { program }),
         2 => stream().prop_map(|stream| Request::Kind { stream }),
     ];
-    prop_oneof![7 => files, 4 => streams]
+    // In boxes, because the type of all this is too large for the stack otherwise.
+    prop_oneof![7 => files.boxed(), 4 => streams.boxed(), 5 => newer_request().boxed()]
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -234,8 +350,8 @@ fn step() -> impl Strategy<Value = Step> {
     let unknown = select(vec![
         0,
         0x5_0002,
-        0x5_0016,
-        0x6_001b,
+        0x5_001a,
+        0x6_0025,
         0x7_0010,
         0x1_0006_0010,
     ]);
@@ -252,7 +368,8 @@ fn step() -> impl Strategy<Value = Step> {
         1 => (who(), 0..100_u64).prop_map(|(who, stream)| Step::AdmitMany(who, stream)),
         4 => (who(), who(), prop::option::weighted(0.95, folders()))
             .prop_map(|(who, creator, folders)| Step::Replace(who, creator, folders)),
-        6 => (1..50_u64).prop_map(Step::Tick),
+        6 => (0..50_u64, 0..1_000_000_000_u32)
+            .prop_map(|(seconds, billionths)| Step::Tick(seconds, billionths)),
     ]
 }
 
@@ -281,10 +398,10 @@ fn outcome(answer: Result<[u64; 4], Error>) -> Result<(), Error> {
 
 impl<'w, 'a> Runner<'w, 'a> {
     /// Starts with `init` alone.
-    fn new(world: &'w World<'a>, limit: u64) -> Self {
+    fn new(world: &'w World<'a>, limit: u64, tmp: u64) -> Self {
         let mut runner = Self {
             world,
-            model: Model::new(limit, START),
+            model: Model::new(limit, tmp, START),
             members: vec![Member {
                 program: world.new_program(1, 1),
                 creator: 0,
@@ -314,7 +431,22 @@ impl<'w, 'a> Runner<'w, 'a> {
             | Request::MakeFolder { path }
             | Request::Remove { path, .. }
             | Request::LookUp { path }
+            | Request::LookAt {
+                about: About::Path(path),
+                ..
+            }
+            | Request::SetTime {
+                about: About::Path(path),
+                ..
+            }
+            | Request::ReadLink { path }
+            | Request::Entries { path, .. }
+            | Request::SpaceAt { path }
             | Request::SetFolder { path } => self.choose_path(who, path),
+            Request::MakeLink { target, path } => {
+                self.choose_path(who, target);
+                self.choose_path(who, path);
+            }
             Request::Rename { old, new } => {
                 self.choose_path(who, old);
                 self.choose_path(who, new);
@@ -330,6 +462,17 @@ impl<'w, 'a> Runner<'w, 'a> {
             | Request::Read { stream, .. }
             | Request::Write { stream, .. }
             | Request::Close { stream }
+            | Request::Seek { stream, .. }
+            | Request::SetSize { stream, .. }
+            | Request::Ready { stream, .. }
+            | Request::LookAt {
+                about: About::Stream(stream),
+                ..
+            }
+            | Request::SetTime {
+                about: About::Stream(stream),
+                ..
+            }
             | Request::Kind { stream } => *stream = self.choose_stream(who, *stream),
             Request::AdmitTo { program, .. } | Request::TakeBack { program } => {
                 *program = self.choose_program(who, *program);
@@ -345,28 +488,32 @@ impl<'w, 'a> Runner<'w, 'a> {
     /// Replaces a path that only says which one of those that exist is meant.
     fn choose_path(&self, who: u64, path: &mut Text) {
         let (kind, which, name) = match path.0[..] {
-            [kind @ (EXISTS | IS_FILE | IS_FOLDER), which] => (kind, which, None),
-            [IN_FOLDER, which, name] => (IN_FOLDER, which, Some(char::from(name))),
+            [kind @ (EXISTS | IS_FILE | IS_FOLDER | IS_LINK), which] => {
+                (kind, which, String::new())
+            }
+            [IN_FOLDER, which, name] => (IN_FOLDER, which, format!("/{}", char::from(name))),
+            [BEHIND_LINK, which, how] => (IS_LINK, which, BEHIND[usize::from(how)].into()),
             _ => return,
         };
         let mut seen = self.model.seen_by(who);
-        seen.retain(|(path, is_folder)| {
+        seen.retain(|(path, seen)| {
             // Nobody can rename the first folders, and few can use `/bin`. So they are rare.
             let is_first = match kind {
-                IN_FOLDER => path == "/bin",
-                _ => ["/", "/bin", "/home"].contains(&path.as_str()),
+                IN_FOLDER => ["/bin", "/usr"].contains(&path.as_str()),
+                _ => ["/", "/bin", "/usr", "/home", "/tmp"].contains(&path.as_str()),
             };
             let is_kind = match kind {
                 EXISTS => true,
-                IS_FILE => !is_folder,
-                _ => *is_folder,
+                IS_FILE => *seen == FILE,
+                IS_LINK => *seen == LINK,
+                _ => *seen == FOLDER_KIND,
             };
             is_kind && (!is_first || which % 8 == 0)
         });
         let chosen = seen.get(usize::from(which) % seen.len().max(1));
         let mut chosen = chosen.map_or("/a", |(path, _)| path).to_owned();
-        if let Some(name) = name {
-            chosen = format!("{}/{name}", chosen.trim_end_matches('/'));
+        if !name.is_empty() {
+            chosen = format!("{}{name}", chosen.trim_end_matches('/'));
         }
         *path = Text::new(chosen);
     }
@@ -410,6 +557,10 @@ impl<'w, 'a> Runner<'w, 'a> {
     /// Writes what a request needs into the buffer. Returns its label and its words.
     fn encode(program: &Program<'_, '_>, request: &Request) -> (u64, [u64; 4]) {
         let one = |label, path: &[u8], word| (label, [program.put(path), word, 0, 0]);
+        let encode_about = |about: &About| match about {
+            About::Path(path) => [program.put(path), 0],
+            About::Stream(stream) => [0, *stream],
+        };
         match request {
             Request::Describe(protocol) => (protocol << 16, [0; 4]),
             Request::Buffer(protocol) => (protocol << 16 | 1, [0; 4]),
@@ -438,15 +589,50 @@ impl<'w, 'a> Runner<'w, 'a> {
             Request::SetFolder { path } => one(SET_FOLDER, path, 0),
             Request::Folder => (FOLDER, [0; 4]),
             Request::Space => (SPACE, [0; 4]),
-            Request::Read { stream, most } => (READ, [*stream, *most, 0, 0]),
+            Request::Read { stream, most, way } => match way {
+                Way::Plain => (READ, [*stream, *most, 0, 0]),
+                Way::Now => (READ_NOW, [*stream, *most, 0, 0]),
+                Way::At(place) => (READ_AT, [*stream, *most, *place, 0]),
+            },
             Request::Write {
                 stream,
                 count,
                 first,
+                way,
             } => {
                 program.put(&pattern((*count).min(program.room() as u64), *first));
-                (WRITE, [*stream, *count, 0, 0])
+                match way {
+                    Way::Plain => (WRITE, [*stream, *count, 0, 0]),
+                    Way::Now => (WRITE_NOW, [*stream, *count, 0, 0]),
+                    Way::At(place) => (WRITE_AT, [*stream, *count, *place, 0]),
+                }
             }
+            Request::Seek { stream, by, from } => (SEEK, [*stream, by.cast_unsigned(), *from, 0]),
+            Request::SetSize { stream, size } => (SET_SIZE, [*stream, *size, 0, 0]),
+            Request::LookAt { about, itself } => {
+                let [path, stream] = encode_about(about);
+                (LOOK_AT, [path, stream, *itself, 0])
+            }
+            Request::SetTime {
+                about,
+                seconds,
+                rest,
+            } => {
+                let [path, stream] = encode_about(about);
+                (SET_TIME, [path, stream, *seconds, *rest])
+            }
+            Request::MakeLink { target, path } => {
+                let [target, path] = program.put_both(target, path);
+                (MAKE_LINK, [target, path, 0, 0])
+            }
+            Request::ReadLink { path } => one(READ_LINK, path, 0),
+            Request::Entries { path, after } => {
+                let [path, after] = program.put_both(path, after);
+                (ENTRIES, [path, after, 0, 0])
+            }
+            Request::SpaceAt { path } => one(SPACE_AT, path, 0),
+            Request::Ready { stream, directions } => (READY, [*stream, *directions, 0, 0]),
+            Request::Listen => (LISTEN, [0; 4]),
             Request::Close { stream } => (CLOSE, [*stream, 0, 0, 0]),
             Request::Admit { stream, program } => (ADMIT, [*stream, *program, 0, 0]),
             Request::TakeBack { program } => (TAKE_BACK, [*program, 0, 0, 0]),
@@ -463,9 +649,9 @@ impl<'w, 'a> Runner<'w, 'a> {
     /// Sends a request and compares the answer. Returns it.
     fn ask(&mut self, index: usize, request: &Request) -> Result<(), Error> {
         let who = self.members[index].program.number;
-        // `admit_to` is the only request that uses all four words.
+        // Only these two use all four words.
         if let Request::Spoiled(inner) = request
-            && matches!(**inner, Request::AdmitTo { .. })
+            && matches!(**inner, Request::AdmitTo { .. } | Request::SetTime { .. })
         {
             return self.ask(index, inner);
         }
@@ -476,7 +662,7 @@ impl<'w, 'a> Runner<'w, 'a> {
         );
         let forgets = matches!(request, Request::LookUp { path } if path.len() > 6);
         if !self.model.has_buffer(who) && !needs_none && !forgets {
-            self.ask(index, &Request::Buffer(6)).unwrap();
+            self.ask(index, &Request::Buffer(6))?;
         }
         let program = &self.members[index].program;
         let (label, words) = Self::encode(program, request);
@@ -491,18 +677,25 @@ impl<'w, 'a> Runner<'w, 'a> {
             self.check_space();
         }
 
+        let may_lack_place = self.model.may_lack_place(who);
         let verdict = self.model.judge(who, request);
         let program = &self.members[index].program;
         let answer = program.ask(label, &words);
+        if may_lack_place && answer == Err(Error::LimitReached) {
+            return outcome(answer);
+        }
         assert!(
             verdict.allows(outcome(answer)),
             "{who} gets {answer:?} for {request:?}, but the page says {verdict:?}"
         );
         if let Ok(words) = answer {
             let bytes = match request {
-                Request::List { .. } | Request::Folder | Request::Read { .. } => {
-                    program.get(words[0])
-                }
+                Request::List { .. }
+                | Request::Entries { .. }
+                | Request::LookAt { .. }
+                | Request::ReadLink { .. }
+                | Request::Folder
+                | Request::Read { .. } => program.get(words[0]),
                 _ => Vec::new(),
             };
             let had_buffer = self.model.has_buffer(who);
@@ -596,14 +789,6 @@ impl<'w, 'a> Runner<'w, 'a> {
             self.model.end(*number);
         }
         self.world.server.signal(1);
-        for number in &family {
-            for giver in self.model.givers(*number) {
-                let is_giver = |member: &Member<'_, '_>| member.program.number == giver;
-                let index = self.members.iter().position(is_giver).unwrap();
-                let request = Request::TakeBack { program: *number };
-                assert_eq!(self.ask(index, &request), Ok(()));
-            }
-        }
         family.len()
     }
 
@@ -617,6 +802,17 @@ impl<'w, 'a> Runner<'w, 'a> {
                 | Request::Write { stream, .. }
                 | Request::Close { stream }
                 | Request::Admit { stream, .. }
+                | Request::Seek { stream, .. }
+                | Request::SetSize { stream, .. }
+                | Request::Ready { stream, .. }
+                | Request::LookAt {
+                    about: About::Stream(stream),
+                    ..
+                }
+                | Request::SetTime {
+                    about: About::Stream(stream),
+                    ..
+                }
                 | Request::Kind { stream } = request
                     && stream < 85
                 {
@@ -638,7 +834,8 @@ impl<'w, 'a> Runner<'w, 'a> {
                 let number = self.members[index].program.number;
                 self.choose(number, &mut request);
                 let answer = self.ask(index, &request);
-                if let Request::Write { stream, .. } = request
+                if let Request::Write { stream, way, .. } = request
+                    && !matches!(way, Way::At(_))
                     && answer.is_ok()
                 {
                     // The page leaves open whether a write at the end moves the position.
@@ -681,7 +878,7 @@ impl<'w, 'a> Runner<'w, 'a> {
             Step::AdmitMany(index, stream) => {
                 let index = who(index);
                 let stream = self.choose_stream(self.members[index].program.number, stream);
-                for program in FAR..FAR + 80 {
+                for program in FAR..FAR + 270 {
                     if self
                         .ask(index, &Request::Admit { stream, program })
                         .is_err()
@@ -699,9 +896,10 @@ impl<'w, 'a> Runner<'w, 'a> {
                     }
                 }
             }
-            Step::Tick(seconds) => {
-                self.model.now += seconds;
-                self.world.clock.set(self.model.now);
+            Step::Tick(seconds, billionths) => {
+                let now = (self.model.now.0 + seconds, billionths);
+                self.model.now = now;
+                self.world.clock.set_exactly(now.0, now.1);
             }
         }
         self.check_space();
@@ -710,20 +908,44 @@ impl<'w, 'a> Runner<'w, 'a> {
     /// Lets `init` go through the whole tree, and read all files.
     fn check_tree(&mut self) {
         let _ = self.ask(0, &Request::Buffer(6));
-        for (path, is_folder) in self.model.tree() {
+        for (path, kind) in self.model.tree() {
             let path = if path.is_empty() { "/".into() } else { path };
             let path = Text::new(path);
+            let about = About::Path(path.clone());
+            assert_eq!(self.ask(0, &Request::LookAt { about, itself: 1 }), Ok(()));
+            assert_eq!(
+                self.ask(
+                    0,
+                    &Request::SpaceAt {
+                        path: Text::new("/")
+                    }
+                ),
+                Ok(())
+            );
+            if kind == LINK {
+                assert_eq!(self.ask(0, &Request::ReadLink { path }), Ok(()));
+                continue;
+            }
             assert_eq!(self.ask(0, &Request::LookUp { path: path.clone() }), Ok(()));
-            if is_folder {
+            assert_eq!(
+                self.ask(0, &Request::SpaceAt { path: path.clone() }),
+                Ok(())
+            );
+            if kind == FOLDER_KIND {
                 // The folders are small, so all of it comes at once or the rest at the end.
                 for after in ["", "b"] {
                     let (path, after) = (path.clone(), Text::new(after));
+                    let entries = Request::Entries {
+                        path: path.clone(),
+                        after: after.clone(),
+                    };
+                    assert_eq!(self.ask(0, &entries), Ok(()));
                     assert_eq!(self.ask(0, &Request::List { path, after }), Ok(()));
                 }
                 continue;
             }
             let own = self.model.streams_of(1);
-            if own.len() == 32 {
+            if own.len() == MAX_STREAMS {
                 assert_eq!(self.ask(0, &Request::Close { stream: own[0] }), Ok(()));
             }
             let before = self.model.streams_of(1);
@@ -733,10 +955,12 @@ impl<'w, 'a> Runner<'w, 'a> {
             streams.retain(|stream| !before.contains(stream));
             let stream = streams[0];
             let most = self.members[0].program.room() as u64;
+            let way = Way::Plain;
+            let read = Request::Read { stream, most, way };
             while !self.model.is_at_the_end(stream) {
-                assert_eq!(self.ask(0, &Request::Read { stream, most }), Ok(()));
+                assert_eq!(self.ask(0, &read), Ok(()));
             }
-            assert_eq!(self.ask(0, &Request::Read { stream, most }), Ok(()));
+            assert_eq!(self.ask(0, &read), Ok(()));
             assert_eq!(self.ask(0, &Request::Close { stream }), Ok(()));
         }
         self.check_space();
@@ -760,15 +984,31 @@ impl<'w, 'a> Runner<'w, 'a> {
 }
 
 /// Carries out the steps with the server and with the model.
-fn compare(limit: u64, strangers: u64, begins: Vec<(usize, Option<Folders>)>, steps: Vec<Step>) {
+fn compare(
+    (limit, tmp): (u64, u64),
+    has_usr: bool,
+    strangers: u64,
+    begins: Vec<(usize, Option<Folders>)>,
+    steps: Vec<Step>,
+) {
     let root = StandIn::root();
-    let world = World::new(&root, limit);
+    // `/bin` and `/usr` have no limit of their own, so the server needs enough memory.
+    let memory = Limit::new(90_000).unwrap();
+    root.server()
+        .set_limit(ProgramNumber::new(SERVER).unwrap(), memory);
+    let world = World::with_tmp(&root, limit, Some(tmp), place::files(limit));
     for number in 0..strangers {
         let stranger = world.new_program(STRANGERS + number, 1);
-        assert_eq!(stranger.ask(0x6_0001, &[]).unwrap()[1], 64);
+        let pages = if number < 16 { 64 } else { 16 };
+        assert_eq!(stranger.ask(0x6_0001, &[]).unwrap()[1], pages);
     }
-    let mut runner = Runner::new(&world, limit);
+    let mut runner = Runner::new(&world, limit, tmp);
     runner.model.strangers = strangers as usize;
+    if has_usr {
+        // As `init` does if the image has files of Unix programs.
+        let path = Text::new("/usr");
+        assert_eq!(runner.ask(0, &Request::MakeFolder { path }), Ok(()));
+    }
     for (creator, folders) in begins {
         runner.begin(creator, folders);
     }
@@ -794,10 +1034,12 @@ proptest! {
     #[test]
     fn it_behaves_like_a_list_of_paths(
         limit in prop_oneof![9 => 4..25_u64, 1 => Just(400_u64)],
-        strangers in prop_oneof![1 => Just(0), 1 => 12..=16_u64],
+        tmp in prop_oneof![9 => 2..12_u64, 1 => Just(400_u64)],
+        has_usr in any::<bool>(),
+        strangers in prop_oneof![10 => Just(0), 9 => 12..=16_u64, 1 => Just(64)],
         begins in vec((0..=OTHERS, prop::option::weighted(0.95, folders())), OTHERS),
         steps in vec(step(), 0..300),
     ) {
-        compare(limit, strangers, begins, steps);
+        compare((limit, tmp), has_usr, strangers, begins, steps);
     }
 }

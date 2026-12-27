@@ -3,23 +3,53 @@
 use core::num::NonZeroU64;
 
 use protocol::Error;
-use protocol::files::EntryKind;
+use protocol::files::{EntryKind, Moment, Thing};
 
 /// The number of a file or folder. Nothing else has the same one as long as it exists, and that
 /// is also as long as somebody [holds](Store::hold) it.
 pub type Number = NonZeroU64;
 
-/// What a [`Store`] knows about a file or folder, apart from its contents.
+/// What a [`Store`] knows about a file, folder or link, apart from its contents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Node {
     /// Its number.
     pub number: Number,
-    /// Whether it is a file or a folder.
-    pub kind: EntryKind,
-    /// How many bytes a file has. 0 for a folder.
+    /// What it is.
+    pub thing: Thing,
+    /// How many bytes a file has, or the target of a link. 0 for a folder.
     pub size: u64,
-    /// When it was last changed, in seconds since 1970.
-    pub time: u64,
+    /// When it was last changed.
+    pub time: Moment,
+}
+
+impl Node {
+    /// Returns what programs see that know no links. A link counts as a file.
+    pub(crate) const fn kind(&self) -> EntryKind {
+        match self.thing {
+            Thing::Folder => EntryKind::Folder,
+            Thing::File | Thing::Link => EntryKind::File,
+        }
+    }
+}
+
+/// Something that [`Store::make`] makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum New<'a> {
+    /// An empty file.
+    File,
+    /// An empty folder.
+    Folder,
+    /// A link with this target.
+    Link(&'a str),
+}
+
+impl From<EntryKind> for New<'_> {
+    fn from(kind: EntryKind) -> Self {
+        match kind {
+            EntryKind::File => Self::File,
+            EntryKind::Folder => Self::Folder,
+        }
+    }
 }
 
 /// How much room a [`Store`] has, in Pages.
@@ -31,7 +61,8 @@ pub struct Space {
     pub free: u64,
 }
 
-/// Keeps files and folders. It knows numbers and names, but no paths, programs or rights.
+/// Keeps files, folders and links. It knows numbers and names, but no paths, programs or rights.
+/// It follows no link.
 ///
 /// There are three: [`Ram`](crate::ram::Ram), [`DiskFiles`](crate::redox::DiskFiles), and
 /// [`Joined`](crate::joined::Joined), which makes one tree of the other two. The functions are
@@ -50,7 +81,7 @@ pub trait Store {
     /// Returns the folder that holds everything else.
     fn top(&mut self) -> Result<Node, Error>;
 
-    /// Returns what is known about a file or folder.
+    /// Returns what is known about a file, folder or link.
     fn look(&mut self, number: Number) -> Result<Node, Error>;
 
     /// Finds something in a folder by its name.
@@ -69,7 +100,7 @@ pub trait Store {
         each: impl FnMut(&str, Node) -> bool,
     ) -> Result<(), Error>;
 
-    /// Makes an empty file or folder. The folder has nothing with this name.
+    /// Makes something new. The folder has nothing with this name.
     ///
     /// # Errors
     /// [`FULL`](protocol::files::FULL) without room for it.
@@ -77,12 +108,12 @@ pub trait Store {
         &mut self,
         folder: Number,
         name: &str,
-        kind: EntryKind,
-        time: u64,
+        new: New<'_>,
+        time: Moment,
     ) -> Result<Node, Error>;
 
-    /// Removes a file or an empty folder. A file that somebody holds loses only its name.
-    fn remove(&mut self, folder: Number, name: &str, time: u64) -> Result<(), Error>;
+    /// Removes a file, a link or an empty folder. A file that somebody holds loses only its name.
+    fn remove(&mut self, folder: Number, name: &str, time: Moment) -> Result<(), Error>;
 
     /// Moves something from one folder and name to another one. What is there is removed in the
     /// same step. It is no folder with something in it, and not the same file or folder. The new
@@ -90,9 +121,14 @@ pub trait Store {
     ///
     /// # Errors
     /// [`FULL`](protocol::files::FULL) without room for the name.
-    fn rename(&mut self, from: (Number, &str), to: (Number, &str), time: u64) -> Result<(), Error>;
+    fn rename(
+        &mut self,
+        from: (Number, &str),
+        to: (Number, &str),
+        time: Moment,
+    ) -> Result<(), Error>;
 
-    /// Copies the bytes of a file from `position` on. Returns how many, which is less than asked
+    /// Copies the bytes of a file, or of the target of a link, from `position` on. Returns how many, which is less than asked
     /// for only at the end of the file.
     fn read(&mut self, file: Number, position: u64, bytes: &mut [u8]) -> Result<usize, Error>;
 
@@ -108,12 +144,22 @@ pub trait Store {
         file: Number,
         position: u64,
         bytes: &[u8],
-        time: u64,
+        time: Moment,
     ) -> Result<usize, Error>;
 
     /// Takes all bytes out of a file. Returns what is known about it then, so that nothing can
     /// fail after the change.
-    fn clear(&mut self, file: Number, time: u64) -> Result<Node, Error>;
+    fn clear(&mut self, file: Number, time: Moment) -> Result<Node, Error>;
+
+    /// Makes a file as long as this. What it gets more is full of zeros, and nobody asks for more
+    /// than 1 MiB of them.
+    ///
+    /// # Errors
+    /// [`FULL`](protocol::files::FULL) without room for all of it. The file has not changed then.
+    fn set_size(&mut self, file: Number, size: u64, time: Moment) -> Result<(), Error>;
+
+    /// Changes only the time of a file, folder or link.
+    fn set_time(&mut self, number: Number, time: Moment) -> Result<(), Error>;
 
     /// Keeps a file until somebody calls [`release`](Self::release) as often as this, also if it
     /// is removed.
@@ -124,10 +170,6 @@ pub trait Store {
 
     /// Returns how much room there is.
     fn space(&mut self) -> Result<Space, Error>;
-
-    /// Sets the time of the folder that holds everything else, for a change that this store does
-    /// not see.
-    fn touch_top(&mut self, time: u64) -> Result<(), Error>;
 
     /// Returns whether anything can be changed.
     fn is_writable(&self) -> bool;
@@ -153,16 +195,17 @@ impl Store for NoDisk {
         fn find(Number, &str) -> Result<Option<Node>, Error>;
         fn is_empty(Number) -> Result<bool, Error>;
         fn list(Number, &str, impl FnMut(&str, Node) -> bool) -> Result<(), Error>;
-        fn make(Number, &str, EntryKind, u64) -> Result<Node, Error>;
-        fn remove(Number, &str, u64) -> Result<(), Error>;
-        fn rename((Number, &str), (Number, &str), u64) -> Result<(), Error>;
+        fn make(Number, &str, New<'_>, Moment) -> Result<Node, Error>;
+        fn remove(Number, &str, Moment) -> Result<(), Error>;
+        fn rename((Number, &str), (Number, &str), Moment) -> Result<(), Error>;
         fn read(Number, u64, &mut [u8]) -> Result<usize, Error>;
-        fn write(Number, u64, &[u8], u64) -> Result<usize, Error>;
-        fn clear(Number, u64) -> Result<Node, Error>;
+        fn write(Number, u64, &[u8], Moment) -> Result<usize, Error>;
+        fn clear(Number, Moment) -> Result<Node, Error>;
+        fn set_size(Number, u64, Moment) -> Result<(), Error>;
+        fn set_time(Number, Moment) -> Result<(), Error>;
         fn hold(Number) -> Result<(), Error>;
         fn release(Number) -> Result<(), Error>;
         fn space() -> Result<Space, Error>;
-        fn touch_top(u64) -> Result<(), Error>;
     }
 
     fn is_writable(&self) -> bool {

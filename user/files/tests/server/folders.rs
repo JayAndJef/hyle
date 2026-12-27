@@ -279,7 +279,7 @@ fn rename_moves_a_folder_with_all_that_is_in_it() {
     assert_eq!(init.rename("/a", "/home/new/"), Ok(()));
     assert_eq!(init.contents("/home/new/b/c/x"), b"deep");
     assert_eq!(init.number_of("/home/new/b/c"), number);
-    assert_eq!(init.names("/").unwrap(), ["ab", "bin", "home"]);
+    assert_eq!(init.names("/").unwrap(), ["ab", "bin", "home", "tmp"]);
     assert_eq!(init.contents("/ab/y"), b"near");
     // Nothing was added to the folder itself, or removed.
     assert_eq!(init.time_of("/home/new"), START);
@@ -385,7 +385,7 @@ fn errors_of_rename_come_in_the_order_of_the_page() {
     // None of these has changed anything.
     assert_eq!(
         program.names("/").unwrap(),
-        ["bin", "empty", "file", "full", "home"]
+        ["bin", "empty", "file", "full", "home", "tmp"]
     );
     assert_eq!(program.names("/full").unwrap(), ["file", "in"]);
     assert_eq!(program.names("/bin").unwrap(), ["file"]);

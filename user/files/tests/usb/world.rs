@@ -277,7 +277,11 @@ impl Program {
     pub fn open(&self, path: &str, number: u64) -> Result<(u64, u64), Error> {
         let [path] = self.put([path]);
         let how = how(number);
-        match self.ask(files::Request::Open { path, how })? {
+        match self.ask(files::Request::Open {
+            path,
+            how,
+            follow: true,
+        })? {
             files::Answer::Open { stream, size } => Ok((stream, size)),
             _ => panic!("this is the answer to another request"),
         }

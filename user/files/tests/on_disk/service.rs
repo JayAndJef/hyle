@@ -353,7 +353,11 @@ fn files_stay_open_while_the_disk_is_gone() {
         create: protocol::files::Create::IfMissing,
         empty: false,
     };
-    let open = protocol::files::Request::Open { path: 7, how };
+    let open = protocol::files::Request::Open {
+        path: 7,
+        how,
+        follow: true,
+    };
     let protocol::files::Answer::Open { stream, .. } = ask(open).unwrap() else {
         panic!("this is no stream");
     };

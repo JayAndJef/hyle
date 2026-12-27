@@ -32,11 +32,24 @@ pub const ADMIT_TO: u64 = 0x6_0017;
 pub const SET_FOLDER: u64 = 0x6_0018;
 pub const FOLDER: u64 = 0x6_0019;
 pub const SPACE: u64 = 0x6_001a;
+pub const SEEK: u64 = 0x6_001b;
+pub const READ_AT: u64 = 0x6_001c;
+pub const WRITE_AT: u64 = 0x6_001d;
+pub const SET_SIZE: u64 = 0x6_001e;
+pub const LOOK_AT: u64 = 0x6_001f;
+pub const SET_TIME: u64 = 0x6_0020;
+pub const MAKE_LINK: u64 = 0x6_0021;
+pub const READ_LINK: u64 = 0x6_0022;
+pub const ENTRIES: u64 = 0x6_0023;
+pub const SPACE_AT: u64 = 0x6_0024;
 pub const READ: u64 = 0x5_0010;
 pub const WRITE: u64 = 0x5_0011;
 pub const CLOSE: u64 = 0x5_0012;
 pub const ADMIT: u64 = 0x5_0013;
 pub const KIND: u64 = 0x5_0015;
+pub const READ_NOW: u64 = 0x5_0016;
+pub const WRITE_NOW: u64 = 0x5_0017;
+pub const READY: u64 = 0x5_0018;
 
 /// A request as numbers.
 #[derive(Clone, Copy, Debug)]
@@ -192,7 +205,7 @@ impl World {
     pub fn program(&self, number: u64, creator: u64) -> Program<'_> {
         let mut program = self.new_program(number, creator);
         let [share, pages, ..] = program.ask(0x6_0001, &[]).unwrap();
-        assert!([16, 64].contains(&pages), "{pages}");
+        assert!([4, 16, 64].contains(&pages), "{pages}");
         program.map(share);
         program
     }
@@ -388,6 +401,17 @@ impl Program<'_> {
 
     pub fn rename(&self, old: &str, new: &str) -> Result<(), Error> {
         self.tell(RENAME, &self.put_both(old, new))
+    }
+
+    /// Makes a link without a word to `stick`.
+    pub fn make_link(&self, target: &str, path: &str) {
+        let made = self.ask_now(MAKE_LINK, &self.put_both(target, path));
+        assert_eq!(made, Ok([0; 4]), "{path}");
+    }
+
+    pub fn read_link(&self, path: &str) -> Result<String, Error> {
+        let [length, ..] = self.ask(READ_LINK, &[self.put(path.as_bytes())])?;
+        Ok(String::from_utf8(self.get(length)).unwrap())
     }
 
     pub fn move_to(&self, stream: u64, position: u64) -> Result<u64, Error> {

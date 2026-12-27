@@ -32,6 +32,16 @@ fn words_that_are_not_used_must_be_0() {
         (SET_FOLDER, 1),
         (FOLDER, 0),
         (SPACE, 0),
+        (SEEK, 3),
+        (READ_AT, 3),
+        (WRITE_AT, 3),
+        (SET_SIZE, 2),
+        (LOOK_AT, 3),
+        (SET_TIME, 4),
+        (MAKE_LINK, 2),
+        (READ_LINK, 1),
+        (ENTRIES, 2),
+        (SPACE_AT, 1),
         (0x5_0000, 0),
         (0x5_0001, 0),
         (READ, 2),
@@ -40,6 +50,10 @@ fn words_that_are_not_used_must_be_0() {
         (ADMIT, 2),
         (TAKE_BACK, 1),
         (KIND, 1),
+        (READ_NOW, 2),
+        (WRITE_NOW, 2),
+        (READY, 2),
+        (LISTEN, 0),
     ];
     for (label, used) in used {
         for unused in used..4 {
@@ -62,11 +76,11 @@ fn unknown_operations_are_refused() {
         0xffff,
         0x5_0002,
         0x5_000f,
-        0x5_0016,
+        0x5_001a,
         0x5_ffff,
         0x6_0002,
         0x6_000f,
-        0x6_001b,
+        0x6_0025,
         0x6_ffff,
         0x4_0010,
         0x7_0010,
@@ -321,9 +335,10 @@ fn space_counts_as_the_page_says() {
     let root = StandIn::root();
     let world = World::new(&root, 100);
     let init = world.init();
-    // The page leaves open whether the top folder counts too.
+    // "A folder counts as 1, also `/`." The other one is `/home`, because `/bin` and `/tmp` have
+    // room of their own.
     let start = init.free(100);
-    assert!([97, 98].contains(&start));
+    assert_eq!(start, 98);
     init.make_folder("/a").unwrap();
     init.expect_free(100, start - 1);
     let (stream, _) = init.open("/a/x", FOR_WRITING | MAKE).unwrap();
@@ -410,13 +425,15 @@ fn errors_of_admit_come_in_the_order_of_the_page() {
     let highest = (1 << 48) - 1;
     assert_eq!(init.let_in(stream, highest), Ok(()));
 
-    // Twice is once. Otherwise 63 more would not fit.
+    // Twice is once. The server "watches 256 programs already" after 254 more, because `init` is
+    // one of them.
     assert_eq!(init.let_in(stream, highest), Ok(()));
-    for number in 0..63 {
+    for number in 0..254 {
         assert_eq!(init.let_in(stream, 100 + number), Ok(()));
     }
-    assert_eq!(init.let_in(stream, 200), Err(Error::LimitReached));
-    assert_eq!(init.let_in(1_000, 200), Err(Error::NotFound));
+    assert_eq!(init.let_in(stream, 400), Err(Error::LimitReached));
+    assert_eq!(init.let_in(stream, highest), Ok(()));
+    assert_eq!(init.let_in(1_000, 400), Err(Error::NotFound));
     assert_eq!(init.let_in(stream, 0), Err(wrong(2)));
 }
 
@@ -491,7 +508,7 @@ fn without_room_an_admission_is_forgotten() {
     let init = world.init();
     init.fill("/a", b"abc");
     let program = world.child(20, &init, ("/", "/"), READ_ONLY);
-    let own: Vec<_> = (0..32)
+    let own: Vec<_> = (0..64)
         .map(|_| program.open("/a", FOR_READING).unwrap().0)
         .collect();
     let free = init.free(100);

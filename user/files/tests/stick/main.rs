@@ -9,6 +9,8 @@
 //! | `presence` | When there is a `/usb`, and what happens when it goes |
 //! | `queue` | Who waits, and who does not |
 //! | `requests` | Every operation, and the order of its errors |
+//! | `links` | Links that lead to a stick from elsewhere |
+//! | `newer` | The operations of version 3 |
 //! | `walls` | That no program reaches anything outside of its top folder |
 //! | `random` | Several programs at once, compared with a simple model |
 #![expect(
@@ -17,6 +19,8 @@
     reason = "a test fails by panicking"
 )]
 
+mod links;
+mod newer;
 mod paper;
 mod presence;
 mod queue;

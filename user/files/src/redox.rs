@@ -14,7 +14,7 @@
 //! | Needs free blocks also to remove something | [`DiskFiles::kept`] |
 //! | Mixes up its list of removed files that are still open, as soon as that has a second block | [`MAX_NAMELESS`] |
 //! | Can write after a request that only reads, at every 1,024th state | [`DiskFiles::read`] never ends a transaction with success |
-//! | Sets no times of folders, and none backwards | [`touch`] |
+//! | Sets no times of folders or links, and none backwards | [`touch`] |
 //! | Loses names without an error if too many long ones, or too many with the same checksum, are in one block of a folder | [`DiskFiles::add_name`] counts them |
 //! | Stores a block of a folder as the compiler lays it out | A test notices if a new compiler does it in another way |
 //! | Takes a failed read for a name that does not exist, in some places | [`CachedDisk`] refuses to write after one |
@@ -31,7 +31,7 @@ use core::fmt;
 use core::ops::Range;
 
 use protocol::Error;
-use protocol::files::{DISK_FAILED, EntryKind, FULL, check_name};
+use protocol::files::{DISK_FAILED, FULL, Moment, Thing, check_name};
 use redoxfs::{
     BLOCK_SIZE, DirEntry, FileSystem, HEADER_RING, Header, Node as DiskNode, SIGNATURE,
     Transaction, TreeData, TreePtr, VERSION,
@@ -42,7 +42,7 @@ use crate::ahead::Readers;
 use crate::blocks::{BLOCK, Blocks, Broken, MOST};
 use crate::cached::{CachedDisk, RedoxDisk};
 use crate::memory;
-use crate::store::{Node, Number, Space, Store};
+use crate::store::{New, Node, Number, Space, Store};
 
 /// The result of a function of the library.
 type DiskResult<T = ()> = code::Result<T>;
@@ -220,9 +220,9 @@ impl<D: RedoxDisk> DiskFiles<D> {
         let mut files = Self {
             top: Node {
                 number: TOP,
-                kind: EntryKind::Folder,
+                thing: Thing::Folder,
                 size: 0,
-                time: 0,
+                time: Moment::default(),
             },
             tried: Some(newest.generation()),
             nameless: BTreeSet::new(),
@@ -245,7 +245,7 @@ impl<D: RedoxDisk> DiskFiles<D> {
     fn check_contents(&mut self) -> Result<(), WhyNot> {
         let nameless = self.look_into(|step| {
             let top = step.read_tree(TreePtr::<DiskNode>::root())?;
-            let top = node_of(&top).filter(|top| top.kind == EntryKind::Folder);
+            let top = node_of(&top).filter(|top| top.thing == Thing::Folder);
             let top = top.ok_or(code::Error::new(EIO))?;
             let list = step.header.release;
             if list.is_null() {
@@ -493,7 +493,7 @@ impl<D: RedoxDisk> DiskFiles<D> {
     }
 
     /// Notes that these folders have a new time on the disk.
-    fn note_time(&mut self, folders: &[Number], time: u64) {
+    fn note_time(&mut self, folders: &[Number], time: Moment) {
         if folders.contains(&TOP) {
             self.top.time = time;
         }
@@ -693,27 +693,31 @@ fn pointer(number: Number) -> Result<TreePtr<DiskNode>, Error> {
     id_of(number).map(TreePtr::new)
 }
 
-/// Returns what programs learn about a file or folder. `None` for anything else, such as a
-/// symbolic link.
+/// Returns what programs learn about a file, folder or link. `None` for anything else, such as a
+/// socket.
 fn node_of(node: &TreeData<DiskNode>) -> Option<Node> {
     let number = Number::new(u64::from(node.id()))?;
-    let (kind, size) = if node.data().is_file() {
-        (EntryKind::File, node.data().size())
+    let (thing, size) = if node.data().is_file() {
+        (Thing::File, node.data().size())
     } else if node.data().is_dir() {
-        (EntryKind::Folder, 0)
+        (Thing::Folder, 0)
+    } else if node.data().is_symlink() {
+        (Thing::Link, node.data().size())
     } else {
         return None;
     };
-    let (time, _) = node.data().mtime();
+    let (seconds, nanoseconds) = node.data().mtime();
     Some(Node {
         number,
-        kind,
+        thing,
         size,
-        time,
+        // Another system can have stored a time that programs could not know.
+        time: Moment::new(seconds, nanoseconds).unwrap_or_default(),
     })
 }
 
-/// Returns how many bytes a record of a file has: 128 KiB, unless the disk says otherwise.
+/// Returns how many bytes a record of a file has: 128 KiB, unless the disk says otherwise. One of a
+/// link has 4,096.
 fn record_size(node: &TreeData<DiskNode>) -> u64 {
     node.data().record_level().bytes()
 }
@@ -732,8 +736,8 @@ fn fill_last_record<D: RedoxDisk>(step: &mut Step<'_, D>, file: TreePtr<DiskNode
 
 /// Does the same with a file in memory. Returns whether that has changed it.
 fn lengthen(node: &mut TreeData<DiskNode>) -> DiskResult<bool> {
-    // A short file lies in the block with its size, and a folder has whole records.
-    if !node.data().is_file() || node.data().has_inline_data() {
+    // What is short lies in the block with its size, and a folder has whole records.
+    if node.data().is_dir() || node.data().has_inline_data() {
         return Ok(false);
     }
     let size = node.data().size();
@@ -760,11 +764,22 @@ fn check_for_records(bytes: u64) -> DiskResult {
     memory::check_for(bytes.saturating_add(FOR_CHANGING)).map_err(|_| code::Error::new(ENOMEM))
 }
 
-/// Sets the time of a folder, also backwards. The library sets it only when it makes one.
-fn touch<D: RedoxDisk>(step: &mut Step<'_, D>, folder: TreePtr<DiskNode>, time: u64) -> DiskResult {
-    let mut node = step.read_tree(folder)?;
-    node.data_mut().set_mtime(time, 0);
+/// Sets the time of anything, also backwards. The library sets that of a folder only when it makes
+/// one.
+fn touch<D: RedoxDisk>(
+    step: &mut Step<'_, D>,
+    node: TreePtr<DiskNode>,
+    time: Moment,
+) -> DiskResult {
+    let mut node = step.read_tree(node)?;
+    set_time(&mut node, time);
     step.sync_tree(node)
+}
+
+/// Sets the time of something in memory.
+fn set_time(node: &mut TreeData<DiskNode>, time: Moment) {
+    node.data_mut()
+        .set_mtime(time.seconds(), time.nanoseconds());
 }
 
 /// Finds something in a folder, of any kind.
@@ -811,13 +826,14 @@ fn check_entry<D: RedoxDisk>(
     is_there.then_some(()).ok_or(code::Error::new(ENOSPC))
 }
 
-/// Writes a part of a file, with zeros between its end and `position`.
+/// Writes a part of a file, with zeros between its end and `position`. Without `bytes`, the file only
+/// gets so long.
 fn write_part<D: RedoxDisk>(
     step: &mut Step<'_, D>,
     file: TreePtr<DiskNode>,
     position: u64,
     bytes: &[u8],
-    time: u64,
+    time: Moment,
     room: u64,
 ) -> DiskResult {
     let mut node = step.read_tree(file)?;
@@ -846,7 +862,7 @@ fn write_part<D: RedoxDisk>(
     if node.data().blocks().saturating_sub(blocks) > room {
         return Err(code::Error::new(ENOSPC));
     }
-    node.data_mut().set_mtime(time, 0);
+    set_time(&mut node, time);
     step.sync_tree(node)
 }
 
@@ -889,7 +905,7 @@ impl<D: RedoxDisk> Store for DiskFiles<D> {
         Ok(node.as_ref().and_then(node_of))
     }
 
-    /// Something that appears in no list also counts, such as a link.
+    /// Something that appears in no list also counts, such as a socket.
     fn is_empty(&mut self, folder: Number) -> Result<bool, Error> {
         let folder = pointer(folder)?;
         let node = self.look_into(|step| step.read_tree(folder))?;
@@ -927,28 +943,36 @@ impl<D: RedoxDisk> Store for DiskFiles<D> {
         &mut self,
         folder: Number,
         name: &str,
-        kind: EntryKind,
-        time: u64,
+        new: New<'_>,
+        time: Moment,
     ) -> Result<Node, Error> {
         let above = folder;
         let folder = pointer(folder)?;
         self.check_room()?;
-        let mode = match kind {
-            EntryKind::File => DiskNode::MODE_FILE | 0o644,
-            EntryKind::Folder => DiskNode::MODE_DIR | 0o755,
+        let mode = match new {
+            New::File => DiskNode::MODE_FILE | 0o644,
+            New::Folder => DiskNode::MODE_DIR | 0o755,
+            New::Link(_) => DiskNode::MODE_SYMLINK | 0o777,
         };
         let node = self.add_name(folder, 1, |step| {
-            let node = step.create_node(folder, name, mode, time, 0)?;
+            let (seconds, nanoseconds) = (time.seconds(), time.nanoseconds());
+            let node = step.create_node(folder, name, mode, seconds, nanoseconds)?;
+            let node = node.ptr();
             check_entry(step, folder, name, node.id())?;
+            if let New::Link(target) = new {
+                let mut link = step.read_tree(node)?;
+                step.write_node_inner(&mut link, &mut 0, target.as_bytes())?;
+                step.sync_tree(link)?;
+            }
             touch(step, folder, time)?;
-            Ok(node)
+            step.read_tree(node)
         });
         let node = node.map_err(|error| self.meaning(error))?;
         self.note_time(&[above], time);
         node_of(&node).ok_or(DISK_FAILED)
     }
 
-    fn remove(&mut self, folder: Number, name: &str, time: u64) -> Result<(), Error> {
+    fn remove(&mut self, folder: Number, name: &str, time: Moment) -> Result<(), Error> {
         let above = folder;
         let folder = pointer(folder)?;
         let found = self.look_into(|step| find(step, folder, name))?;
@@ -969,7 +993,7 @@ impl<D: RedoxDisk> Store for DiskFiles<D> {
         &mut self,
         (from, old): (Number, &str),
         (to, new): (Number, &str),
-        time: u64,
+        time: Moment,
     ) -> Result<(), Error> {
         let folders = [from, to];
         let (from, to) = (pointer(from)?, pointer(to)?);
@@ -1025,7 +1049,7 @@ impl<D: RedoxDisk> Store for DiskFiles<D> {
         file: Number,
         position: u64,
         bytes: &[u8],
-        time: u64,
+        time: Moment,
     ) -> Result<usize, Error> {
         let file = pointer(file)?;
         self.check_room()?;
@@ -1043,20 +1067,51 @@ impl<D: RedoxDisk> Store for DiskFiles<D> {
         }
     }
 
-    fn clear(&mut self, file: Number, time: u64) -> Result<Node, Error> {
+    fn clear(&mut self, file: Number, time: Moment) -> Result<Node, Error> {
         let file = pointer(file)?;
         let node = self.change(|step| {
             let mut node = step.read_tree(file)?;
             check_records(&node)?;
             lengthen(&mut node)?;
             step.truncate_node_inner(&mut node, 0)?;
-            node.data_mut().set_mtime(time, 0);
+            set_time(&mut node, time);
             let changed = node_of(&node);
             step.sync_tree(node)?;
             Ok(changed)
         });
         let node = node.map_err(|error| self.meaning(error))?;
         node.ok_or(DISK_FAILED)
+    }
+
+    fn set_size(&mut self, file: Number, size: u64, time: Moment) -> Result<(), Error> {
+        let before = self.look(file)?.size;
+        let file = pointer(file)?;
+        let result = if size > before {
+            self.check_room()?;
+            let room = self.free();
+            self.change(|step| write_part(step, file, size, &[], time, room))
+        } else {
+            // This works also without free blocks, like emptying a file.
+            self.change(|step| {
+                let mut node = step.read_tree(file)?;
+                check_records(&node)?;
+                if size < before {
+                    lengthen(&mut node)?;
+                    step.truncate_node_inner(&mut node, size)?;
+                }
+                set_time(&mut node, time);
+                step.sync_tree(node)
+            })
+        };
+        result.map_err(|error| self.meaning(error))
+    }
+
+    fn set_time(&mut self, number: Number, time: Moment) -> Result<(), Error> {
+        let node = pointer(number)?;
+        let result = self.change(|step| touch(step, node, time));
+        result.map_err(|error| self.meaning(error))?;
+        self.note_time(&[number], time);
+        Ok(())
     }
 
     /// Only notes it in memory, so it cannot fail. If the computer stops, nobody holds the file
@@ -1092,13 +1147,6 @@ impl<D: RedoxDisk> Store for DiskFiles<D> {
             pages,
             free: self.free().min(pages),
         })
-    }
-
-    fn touch_top(&mut self, time: u64) -> Result<(), Error> {
-        let result = self.change(|step| touch(step, TreePtr::root(), time));
-        result.map_err(|error| self.meaning(error))?;
-        self.note_time(&[TOP], time);
-        Ok(())
     }
 
     fn is_writable(&self) -> bool {

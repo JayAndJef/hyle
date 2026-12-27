@@ -9,7 +9,9 @@ use std::vec;
 use std::vec::Vec;
 
 use proptest::prelude::*;
-use protocol::files::{Answer, Entries, FULL, PATH_TOO_LONG, Position, Request, TOO_FAR};
+use protocol::files::{
+    Answer, Entries, FULL, PATH_TOO_LONG, Place, Position, Request, TOO_FAR, Thing,
+};
 use protocol::programs::LAST_SLOT;
 use protocol::{Message, TypedRequest};
 use runtime::client::Connection;
@@ -108,7 +110,11 @@ impl<'a, C: RootCalls> Program<'a, C> {
     fn open(&self, path: &str, how: u64) -> Result<(u64, u64), Error> {
         let how = How::from_number(how).unwrap();
         let path = self.put(path);
-        match self.ask(Request::Open { path, how })? {
+        match self.ask(Request::Open {
+            path,
+            how,
+            follow: true,
+        })? {
             Answer::Open { stream, size } => Ok((stream, size)),
             answer => panic!("{answer:?}"),
         }
@@ -260,7 +266,7 @@ fn the_example_of_the_page_works() {
     let (names, bytes, more) = program.list("/", "").unwrap();
     assert_eq!(
         (names, bytes, more),
-        (vec!["bin".into(), "home".into()], 43, false)
+        (["bin", "home", "tmp"].map(String::from).into(), 64, false)
     );
 }
 
@@ -296,7 +302,7 @@ fn only_changes_need_the_time() {
 fn a_gap_has_zeros_also_where_the_file_had_bytes() {
     let (root, clock) = (StandIn::root(), Paper::default());
     // Room for the first folders, one file, and 257 Pages of it.
-    let server = start(&root, &clock, 3 + 1 + 257);
+    let server = start(&root, &clock, 2 + 1 + 257);
     let init = Program::new(&root, &server, 1);
     let (stream, _) = init.open("/a", 11).unwrap();
     assert_eq!(init.write(stream, &[9; 10_000]), Ok(10_000));
@@ -323,7 +329,7 @@ fn a_gap_has_zeros_also_where_the_file_had_bytes() {
 #[test]
 fn a_gap_that_does_not_fit_changes_nothing() {
     let (root, clock) = (StandIn::root(), Paper::default());
-    let server = start(&root, &clock, 3 + 1 + 2);
+    let server = start(&root, &clock, 2 + 1 + 2);
     let init = Program::new(&root, &server, 1);
     let (stream, _) = init.open("/a", 10).unwrap();
     init.move_to(stream, 8192).unwrap();
@@ -339,22 +345,23 @@ fn a_file_counts_until_its_last_stream_ends() {
     let (root, clock) = (StandIn::root(), Paper::default());
     let server = start(&root, &clock, 10);
     let init = Program::new(&root, &server, 1);
-    assert_eq!(init.free(), 7);
+    // `/` and `/home` count. `/bin` and `/tmp` have room of their own.
+    assert_eq!(init.free(), 8);
     let (stream, _) = init.open("/a", 11).unwrap();
     init.write(stream, &[1; 4097]).unwrap();
     init.remove("/a", EntryKind::File).unwrap();
-    assert_eq!(init.free(), 4);
+    assert_eq!(init.free(), 5);
     // An admission that waits is a user too.
     let program = ProgramNumber::new(20).unwrap();
     init.ask(streams::Request::Admit { stream, program })
         .unwrap();
     init.close(stream).unwrap();
-    assert_eq!(init.free(), 4);
+    assert_eq!(init.free(), 5);
     let other = Program::new(&root, &server, 20);
     assert_eq!(other.read(stream, 1), Ok(vec![]));
     root.end(20);
     server.signal(1);
-    assert_eq!(init.free(), 7);
+    assert_eq!(init.free(), 8);
     assert!(server.server().opened.stream(stream).is_err());
 }
 
@@ -544,13 +551,13 @@ fn a_long_folder_comes_in_pieces() {
 }
 
 #[test]
-fn a_program_can_open_32_files() {
+fn a_program_can_open_64_files() {
     let (root, clock) = (StandIn::root(), Paper::default());
     let server = start(&root, &clock, 100);
     let init = Program::new(&root, &server, 1);
     init.let_into(20, "/", "/", Rights::ReadWrite).unwrap();
     let program = Program::new(&root, &server, 20);
-    let mut streams: Vec<u64> = (0..32).map(|_| program.open("/a", 10).unwrap().0).collect();
+    let mut streams: Vec<u64> = (0..64).map(|_| program.open("/a", 10).unwrap().0).collect();
     // It counts before the room, and nothing has been made.
     assert_eq!(program.open("/b", 10), Err(Error::LimitReached));
     assert_eq!(program.look_up("/b"), Err(Error::NotFound));
@@ -580,8 +587,9 @@ fn a_path_that_is_too_long_counts_after_a_missing_folder() {
 }
 
 /// Paths that lead to few places, so that requests often meet.
-const PATHS: [&str; 12] = [
+const PATHS: [&str; 16] = [
     "/", "a", "b/", "a/b", "../a", "/bin", "/home/a", "b/../b", "a//./b/", ".", "/a", "a/b/a",
+    "/tmp", "/tmp/a", "/usr", "/usr/a",
 ];
 
 proptest! {
@@ -592,8 +600,8 @@ proptest! {
         steps in prop::collection::vec(
             (
                 0..4_usize,
-                prop_oneof![0x5_0010..0x5_0016_u64, 0x6_0010..0x6_001b_u64],
-                (0..12_usize, 0..12_usize),
+                prop_oneof![0x5_0010..0x5_001a_u64, 0x6_0010..0x6_0025_u64],
+                (0..16_usize, 0..16_usize),
                 (0..4_u64, prop_oneof![0..64_u64, any::<u64>()]),
             ),
             1..80,
@@ -616,12 +624,17 @@ proptest! {
             let (old, new) = program.put_both(PATHS[first], PATHS[second]);
             let words = match label {
                 0x6_0010 | 0x6_0013 => [old, number, 0, 0],
-                0x6_0011 | 0x6_0014 => [old, new, 0, 0],
-                0x6_0016 => [kind + 1, number, 0, 0],
+                0x6_0011 | 0x6_0014 | 0x6_0021 | 0x6_0023 => [old, new, 0, 0],
+                0x6_0016 | 0x6_001e => [kind + 1, number, 0, 0],
+                0x6_001b => [kind + 1, number, new % 3, 0],
+                0x6_001c | 0x6_001d => [kind + 1, new, number, 0],
+                0x6_001f => [old, 0, kind % 2, 0],
+                0x6_0020 => [old, 0, number, (kind % 2) << 32],
                 0x6_0017 => [20 + kind, old, new, 3],
                 0x6_0019 | 0x6_001a => [0; 4],
                 0x6_0010..0x7_0000 => [old, 0, 0, 0],
                 0x5_0012 | 0x5_0015 => [kind + 1, 0, 0, 0],
+                0x5_0019 => [0; 4],
                 0x5_0013 => [kind + 1, 20 + number % 3, 0, 0],
                 0x5_0014 => [20 + kind, 0, 0, 0],
                 _ => [kind + 1, number, 0, 0],
@@ -638,19 +651,29 @@ proptest! {
             let _ = programs[0].close(stream);
         }
         let mut server = server.server();
-        // Only what lies in the tree counts now.
-        let mut folders = vec![server.opened.store.top().unwrap()];
-        let mut pages = 0;
-        while let Some(folder) = folders.pop() {
-            pages += 1;
-            server.opened.store.list(folder.number, "", |_, node| {
-                match node.kind {
-                    EntryKind::Folder => folders.push(node),
-                    EntryKind::File => pages += 1 + node.size.div_ceil(4096),
-                }
-                true
-            }).unwrap();
+        // Only what lies in the tree counts now, each thing at its own place.
+        let store = &mut server.opened.store;
+        let mut nodes = vec![store.top().unwrap()];
+        let mut pages = [0; 4];
+        while let Some(node) = nodes.pop() {
+            let place = store.part_of(node.number);
+            pages[place.number() as usize - 1] += match node.thing {
+                Thing::Folder | Thing::Link => 1,
+                Thing::File => 1 + node.size.div_ceil(4096),
+            };
+            if node.thing == Thing::Folder {
+                store.list(node.number, "", |_, node| {
+                    nodes.push(node);
+                    true
+                }).unwrap();
+            }
         }
-        prop_assert_eq!(server.opened.store.space().unwrap().free, 30 - pages);
+        let [main, bin, usr, tmp] = pages;
+        prop_assert_eq!(store.space().unwrap().free, 30 - main);
+        // `init` can have removed these two, and their top folders count all the same.
+        prop_assert_eq!(store.space_of(Place::Bin).unwrap().pages, bin.max(1));
+        prop_assert_eq!(store.space_of(Place::Usr).unwrap().pages, usr.max(1));
+        let space = store.space_of(Place::Tmp).unwrap();
+        prop_assert_eq!((space.pages, space.free), (4_096, 4_096 - tmp));
     }
 }

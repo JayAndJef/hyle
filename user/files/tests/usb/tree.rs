@@ -24,7 +24,7 @@ const MUST_BE_NEW: u64 = 32;
 fn the_files_of_a_stick_are_in_usb() {
     let world = World::with(&["a.txt", "d/", "d/b"]).stay();
     let init = world.init();
-    assert_eq!(init.names("/"), Ok("bin home usb".into()));
+    assert_eq!(init.names("/"), Ok("bin home tmp usb".into()));
     assert_eq!(init.names("/usb"), Ok("a.txt d".into()));
     assert_eq!(init.contents("/usb/d/b"), b"d/b");
     init.fill("/usb/new", b"some bytes");
@@ -58,7 +58,7 @@ fn without_a_stick_there_is_no_usb() {
     for world in [without_server, without_stick, full, small, deaf] {
         let init = world.init();
         init.fill("/home/a", b"a");
-        assert_eq!(init.names("/"), Ok("bin home".into()));
+        assert_eq!(init.names("/"), Ok("bin home tmp".into()));
         assert_eq!(init.look_up("/usb"), Err(Error::NotFound));
         assert_eq!(init.names("/usb"), Err(Error::NotFound));
         assert_eq!(init.open("/usb/a", READ), Err(Error::NotFound));
@@ -71,13 +71,13 @@ fn without_a_stick_there_is_no_usb() {
         assert_eq!(init.open("/usb", WRITE | MAKE), Err(Error::NotAllowed));
         assert_eq!(init.rename("/home/a", "/usb"), Err(Error::NotAllowed));
         assert_eq!(init.make_folder("/usb/x"), Err(Error::NotFound));
-        assert_eq!(init.names("/"), Ok("bin home".into()));
+        assert_eq!(init.names("/"), Ok("bin home tmp".into()));
         // Other names are not special.
         init.make_folder("/USB").unwrap();
         init.make_folder("/home/usb").unwrap();
         init.make_folder("/home/usb/x").unwrap();
         init.make_folder("/usb2").unwrap();
-        assert_eq!(init.names("/"), Ok("USB bin home usb2".into()));
+        assert_eq!(init.names("/"), Ok("USB bin home tmp usb2".into()));
     }
 }
 
@@ -85,7 +85,7 @@ fn without_a_stick_there_is_no_usb() {
 fn the_server_looks_for_stick_when_somebody_needs_it() {
     let world = World::without_server().stay();
     let init = world.init();
-    assert_eq!(init.names("/"), Ok("bin home".into()));
+    assert_eq!(init.names("/"), Ok("bin home tmp".into()));
     world.start_stick();
     world.plug_in(Paper::with(&["a"]));
     assert_eq!(init.names("/home"), Ok(String::new()));
@@ -93,7 +93,7 @@ fn the_server_looks_for_stick_when_somebody_needs_it() {
     init.rename("/home/x", "/home/y").unwrap();
     // Nothing of this needs the stick.
     assert_eq!(world.stick().asked, 0);
-    assert_eq!(init.names("/"), Ok("bin home usb".into()));
+    assert_eq!(init.names("/"), Ok("bin home tmp usb".into()));
     assert_eq!(init.contents("/usb/a"), b"a");
 
     // Somebody else has the place, until it is free.
@@ -114,8 +114,11 @@ fn the_list_of_the_top_has_usb_at_its_place() {
     }
     let (entries, more) = init.list_once("/", "").unwrap();
     let names: Vec<_> = entries.iter().map(|(name, ..)| name.as_str()).collect();
-    assert_eq!(names, ["a", "bin", "home", "usa", "usb", "usb2", "z"]);
-    assert!(!more && entries[4] == ("usb".into(), FOLDER, 0));
+    assert_eq!(
+        names,
+        ["a", "bin", "home", "tmp", "usa", "usb", "usb2", "z"]
+    );
+    assert!(!more && entries[5] == ("usb".into(), FOLDER, 0));
     assert_eq!(init.list_once("/", "usa").unwrap().0.len(), 3);
     assert_eq!(init.list_once("/", "usb").unwrap().0.len(), 2);
     assert_eq!(init.list_once("/", "usb1").unwrap().0.len(), 2);
@@ -124,7 +127,7 @@ fn the_list_of_the_top_has_usb_at_its_place() {
 
     // It comes last too.
     let world = World::with(&["a"]).stay();
-    assert_eq!(world.init().names("/"), Ok("bin home usb".into()));
+    assert_eq!(world.init().names("/"), Ok("bin home tmp usb".into()));
     // Only the top of the tree has it, and not that of every program.
     let child = world.child(20, ("/home", "/home"), Rights::ReadWrite);
     assert_eq!(child.names("/"), Ok(String::new()));
@@ -136,19 +139,21 @@ fn the_list_of_the_top_has_usb_at_its_place() {
 fn a_full_buffer_ends_before_usb() {
     let world = World::with(&["a"]).stay();
     let init = world.init();
-    // Each entry has 18 + 250 bytes, so 978 of them and not 979 fit into 262,144 bytes.
+    // Each entry has 18 + 250 bytes, and the last one 21 less. The buffer has 262,144 bytes.
     let name = |number: usize| format!("m{number:0>249}");
-    for number in 0..978 {
+    for number in 0..977 {
         init.make_folder(&format!("/{}", name(number))).unwrap();
     }
+    init.make_folder(&format!("/m{:0>228}", 977)).unwrap();
     let (entries, more) = init.list_once("/", "home").unwrap();
-    // 978 × 268 is 262,104, and the 21 bytes of `usb` fit too.
-    assert_eq!((entries.len(), more), (979, false));
+    // 978 × 268 − 21 is 262,083, and the 21 bytes of `tmp` and those of `usb` fit too.
+    assert_eq!((entries.len(), more), (980, false));
     init.make_folder(&format!("/n{}", "n".repeat(6))).unwrap();
-    // Now 15 bytes are left.
+    // Now 15 bytes are left behind `tmp`.
     let (entries, more) = init.list_once("/", "home").unwrap();
-    assert_eq!((entries.len(), more), (979, true));
-    let last = &entries[978].0;
+    assert_eq!((entries.len(), more), (980, true));
+    let last = &entries[979].0;
+    assert_eq!(last, "tmp");
     let (entries, more) = init.list_once("/", last).unwrap();
     assert_eq!((entries, more), (vec![("usb".into(), FOLDER, 0)], false));
     // This one has no room. `usb` would fit, but then a program would miss the other.
@@ -239,7 +244,7 @@ fn points_go_before_anybody_looks() {
         "/usb/a/../a",
         "/usb/./a",
         "/home/../usb/a",
-        "/none/../usb//a",
+        "/home/..//usb//a",
         "//usb//.//a",
         "../../usb/a",
         "/usb/../../usb/a",
@@ -254,12 +259,16 @@ fn points_go_before_anybody_looks() {
     for path in [
         "/usb/../home/x",
         "/usb/none/../../home/x",
-        "/usb/../none/../home/x",
+        "/usb/../home/../home/x",
     ] {
         assert_eq!(init.contents(path), b"in home", "{path}");
     }
     assert_eq!(world.jobs(), "");
-    // Without `/usb` on the way, the old rule holds.
+    // Up to `/usb`, and behind it when the path has left it, every folder must exist.
+    assert_eq!(init.look_up("/none/../usb/a"), Err(Error::NotFound));
+    assert_eq!(init.look_up("/home/x/../usb/a"), Err(NOT_A_FOLDER));
+    let outside = init.look_up("/usb/../none/../home/x");
+    assert_eq!(outside, Err(Error::NotFound));
     assert_eq!(init.look_up("/none/../home/x"), Err(Error::NotFound));
     assert_eq!(init.look_up("/usb/../home/none/y"), Err(Error::NotFound));
     assert_eq!(init.names("/usb/none/.."), Ok("a d".into()));
@@ -272,7 +281,10 @@ fn points_go_before_anybody_looks() {
     assert_eq!(init.folder(), Ok("/usb/d/e".into()));
     assert_eq!(init.contents("../../a"), b"a");
     assert_eq!(init.contents("../../../home/x"), b"in home");
-    assert_eq!(init.names("../../../../../.."), Ok("bin home usb".into()));
+    assert_eq!(
+        init.names("../../../../../.."),
+        Ok("bin home tmp usb".into())
+    );
     init.set_folder("..").unwrap();
     assert_eq!(init.folder(), Ok("/usb/d".into()));
     init.set_folder("../..").unwrap();
@@ -734,8 +746,8 @@ fn streams_have_their_errors() {
     world.stick().paper().largest = 4;
     assert_eq!(init.write(writes, b"12345"), Ok(4));
     assert_eq!(init.write(writes, b"5"), Err(FULL));
-    // A program can have 32 streams.
-    for _ in 0..30 {
+    // A program can have 64 streams.
+    for _ in 0..62 {
         init.open("/usb/a", READ).unwrap();
     }
     world.jobs();

@@ -195,10 +195,7 @@ impl Model {
                 if path.is_empty() {
                     return Err(IS_A_FOLDER);
                 }
-                let (create, empty) = match how {
-                    How::Read => (Create::Never, false),
-                    How::Write { create, empty, .. } => (*create, *empty),
-                };
+                let (create, empty) = (how.create(), how.empties());
                 let (entries, written, name) = self.parent(path)?;
                 if entry(entries, name).is_none() {
                     if create == Create::Never {
@@ -305,6 +302,7 @@ fn how() -> impl Strategy<Value = How> {
     let create = select(vec![Create::Never, Create::IfMissing, Create::MustBeNew]);
     prop_oneof![
         1 => Just(How::Read),
+        1 => any::<bool>().prop_map(|must_be_new| How::MakeAndRead { must_be_new }),
         4 => (create, any::<bool>()).prop_map(|(create, empty)| writing(create, empty)),
     ]
 }

@@ -29,7 +29,11 @@ fn remove(program: &Program, path: &str) -> Asked<Request> {
 fn open(program: &Program, path: &str, number: u64) -> Asked<Request> {
     let [path] = program.put([path]);
     let how = how(number);
-    program.begin(Request::Open { path, how })
+    program.begin(Request::Open {
+        path,
+        how,
+        follow: true,
+    })
 }
 
 /// Returns this many programs that see everything, from number 20 on.
@@ -67,7 +71,7 @@ fn others_are_served_while_a_job_runs() {
     two.remove("/home/d/y", FILE).unwrap();
     two.remove("/home/d", FOLDER).unwrap();
     two.set_folder("/home").unwrap();
-    assert_eq!(two.names("/"), Ok("bin home usb".into()));
+    assert_eq!(two.names("/"), Ok("bin home tmp usb".into()));
     assert_eq!(two.names("/usb/../home"), Ok("x".into()));
     assert_eq!(two.ask(Request::Space).map(drop), Ok(()));
     // Neither do these need the stick.
@@ -219,7 +223,7 @@ fn thirty_requests_can_wait() {
     );
     // Everything else goes on.
     programs[30].fill("/home/x", b"x");
-    assert_eq!(programs[30].names("/"), Ok("bin home usb".into()));
+    assert_eq!(programs[30].names("/"), Ok("bin home tmp usb".into()));
 
     // One place is free after one answer, and after the end of a program.
     world.step();
@@ -418,7 +422,7 @@ fn stick_can_end_at_every_moment() {
             // Nobody has told the server yet. It notices this as soon as it asks.
             let is_told = jobs % 2 == 0;
             if !is_told {
-                assert_eq!(programs[2].names("/"), Ok("bin home".into()));
+                assert_eq!(programs[2].names("/"), Ok("bin home tmp".into()));
             }
             world.tell();
             assert_eq!(renames.result(), failed(DISK_FAILED), "{jobs}");
@@ -450,7 +454,7 @@ fn a_new_stick_server_does_not_get_the_old_requests() {
     world.start_stick();
     world.plug_in(Paper::with(&["a"]));
     // The server connects to the new one before it hears of the end of the old one.
-    assert_eq!(programs[2].names("/"), Ok("bin home usb".into()));
+    assert_eq!(programs[2].names("/"), Ok("bin home tmp usb".into()));
     world.tell();
     world.settle();
     assert_eq!(begun.result(), failed(DISK_FAILED));

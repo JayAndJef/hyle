@@ -14,7 +14,7 @@
 //! | In a request | The state before it, or that after it |
 //! | After `DiskFailed` | The state before or after that request, until the next one that works |
 //!
-//! Times count too. Each disk is also [checked](crate::check) without the server, before it has
+//! Times count too, to the billionth of a second, and so do links with their targets. Each disk is also [checked](crate::check) without the server, before it has
 //! started and after. Then the sequence goes on with one of these disks, so a mistake in the
 //! repair shows as well.
 //!
@@ -34,39 +34,54 @@ use crate::check::check;
 use crate::common::*;
 use crate::paper::{Dice, Faults, Paper};
 
-/// What is at a path: the bytes of a file or `None` for a folder, and the time.
-type Entry = (Option<Rc<Vec<u8>>>, u64);
+/// What is at a path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum What {
+    /// With its bytes.
+    File(Rc<Vec<u8>>),
+    Folder,
+    /// With its target.
+    Link(Vec<u8>),
+}
 
-/// Everything outside of `/bin`.
+/// Seconds and billionths of a second.
+type Time = (u64, u32);
+
+/// What is at a path, and the time of its last change.
+type Entry = (What, Time);
+
+/// Everything on the disk, so nothing of `/bin`, `/usr` and `/tmp`.
 type Tree = BTreeMap<String, Entry>;
 
 /// Reads the whole tree with requests.
 pub fn read_tree(init: &Program<'_, '_>) -> Tree {
-    let mut tree = Tree::from([(String::new(), (None, init.time_of("/")))]);
+    let top = init.look_at("/", false).unwrap();
+    let mut tree = Tree::from([(String::new(), (What::Folder, top.time))]);
     let mut folders = vec![String::new()];
     while let Some(folder) = folders.pop() {
-        let mut after = String::new();
-        loop {
-            let (items, more) = init.list_once(&format!("{folder}/"), &after).unwrap();
-            for item in items {
-                after = String::from_utf8(item.name).unwrap();
-                let path = format!("{folder}/{after}");
-                if path == "/bin" {
-                    continue;
-                }
-                let contents = if item.kind == FILE {
+        for member in init.entries(&format!("{folder}/")).unwrap() {
+            let name = String::from_utf8(member.name).unwrap();
+            let path = format!("{folder}/{name}");
+            if ["/bin", "/usr", "/tmp"].contains(&path.as_str()) {
+                continue;
+            }
+            let what = match member.kind {
+                FILE => {
                     let contents = init.contents(&path);
-                    assert_eq!(contents.len() as u64, item.size);
-                    Some(Rc::new(contents))
-                } else {
+                    assert_eq!(contents.len() as u64, member.size);
+                    What::File(Rc::new(contents))
+                }
+                LINK => {
+                    let target = init.read_link(&path).unwrap();
+                    assert_eq!(target.len() as u64, member.size);
+                    What::Link(target)
+                }
+                _ => {
                     folders.push(path.clone());
-                    None
-                };
-                tree.insert(path, (contents, item.time));
-            }
-            if !more {
-                break;
-            }
+                    What::Folder
+                }
+            };
+            tree.insert(path, (what, member.time));
         }
     }
     tree
@@ -77,7 +92,11 @@ fn difference(left: &Tree, right: &Tree) -> Option<String> {
     let paths = left.keys().chain(right.keys());
     let show = |tree: &Tree, path| {
         let entry = tree.get(path);
-        entry.map(|(contents, time)| (contents.as_ref().map(|bytes| bytes.len()), *time))
+        entry.map(|(what, time)| match what {
+            What::File(bytes) => format!("{} bytes, {time:?}", bytes.len()),
+            What::Folder => format!("a folder, {time:?}"),
+            What::Link(target) => format!("a link to {}, {time:?}", target.escape_ascii()),
+        })
     };
     paths.into_iter().find_map(|path| {
         (left.get(path) != right.get(path))
@@ -119,6 +138,10 @@ struct Counts {
     partial: u64,
     /// How often the server has crashed after a failure.
     crashes: u64,
+    /// How often these have worked.
+    links: u64,
+    sizes: u64,
+    times: u64,
 }
 
 struct Run<'w, 'a> {
@@ -126,7 +149,7 @@ struct Run<'w, 'a> {
     disk: &'w Paper,
     dice: &'w mut Dice,
     counts: &'w mut Counts,
-    now: u64,
+    now: Time,
     plan: Plan,
     /// What the answers say.
     tree: Tree,
@@ -142,10 +165,10 @@ fn parent(path: &str) -> String {
 }
 
 impl Run<'_, '_> {
-    /// Returns one of the paths of this kind.
-    fn choose(&mut self, is_file: bool) -> Option<String> {
-        let paths = self.tree.iter().filter(|(path, (contents, _))| {
-            contents.is_some() == is_file && !["", "/home"].contains(&path.as_str())
+    /// Returns the path of a folder, or of anything else.
+    fn choose(&mut self, is_folder: bool) -> Option<String> {
+        let paths = self.tree.iter().filter(|(path, (what, _))| {
+            (*what == What::Folder) == is_folder && !["", "/home"].contains(&path.as_str())
         });
         let paths: Vec<_> = paths.map(|(path, _)| path.clone()).collect();
         let index = self.dice.below(paths.len().max(1) as u64);
@@ -157,7 +180,7 @@ impl Run<'_, '_> {
         let folder = if self.dice.one_in(3) {
             String::new()
         } else {
-            self.choose(false).unwrap_or_else(|| "/home".into())
+            self.choose(true).unwrap_or_else(|| "/home".into())
         };
         let name = ["a", "b", "c", "a longer name"][self.dice.below(4) as usize];
         format!("{folder}/{name}")
@@ -224,7 +247,7 @@ impl Run<'_, '_> {
             let files = DiskFiles::open(disk.clone(), 16).unwrap();
             let root = StandIn::root();
             let world = World::with(&root, 50, Some(files));
-            world.clock.set(self.now);
+            world.clock.set_exactly(self.now.0, self.now.1);
             let tree = read_tree(&world.init());
             assert_eq!(check(&disk), 0, "files without a name are left");
             drop(world);
@@ -255,11 +278,12 @@ impl Run<'_, '_> {
         let path = if self.dice.one_in(3) {
             self.place()
         } else {
-            self.choose(true).unwrap_or_else(|| "/home/a".into())
+            self.choose(false).unwrap_or_else(|| "/home/a".into())
         };
         let old = match self.tree.get(&path) {
-            Some((None, _)) => return,
-            Some((Some(contents), _)) => Some(Rc::clone(contents)),
+            // Random links lead anywhere.
+            Some((What::Folder | What::Link(_), _)) => return,
+            Some((What::File(contents), _)) => Some(Rc::clone(contents)),
             None => None,
         };
         let empties = self.dice.one_in(3);
@@ -281,7 +305,7 @@ impl Run<'_, '_> {
             return;
         }
         let contents = Rc::new(Vec::new());
-        let entry = (Some(Rc::clone(&contents)), self.now);
+        let entry = (What::File(Rc::clone(&contents)), self.now);
         let after = self.with(&path, entry, is_new);
         if self.settle(answer.map(|_| ()), vec![after]) {
             let stream = answer.unwrap().0;
@@ -319,10 +343,14 @@ impl Run<'_, '_> {
         };
         let bytes = self.bytes(count);
         let stream = self.open[index].stream;
-        if self.init.move_to(stream, position).is_err() {
-            return;
-        }
-        let answer = self.init.write(stream, &bytes);
+        let answer = if self.dice.one_in(3) {
+            self.init.write_at(stream, &bytes, position)
+        } else {
+            if self.init.move_to(stream, position).is_err() {
+                return;
+            }
+            self.init.write(stream, &bytes)
+        };
         // It tries smaller parts if there is too little room, and says so only if it works.
         let counts = match answer {
             Ok(taken) => {
@@ -343,7 +371,7 @@ impl Run<'_, '_> {
         let results: Vec<_> = counts.iter().map(result).collect();
         let path = self.open[index].path.clone();
         let trees = results.iter().map(|contents| match &path {
-            Some(path) => self.with(path, (Some(Rc::clone(contents)), self.now), false),
+            Some(path) => self.with(path, (What::File(Rc::clone(contents)), self.now), false),
             None => self.tree.clone(),
         });
         let trees = trees.collect();
@@ -352,6 +380,82 @@ impl Run<'_, '_> {
             for open in self.open.iter_mut().filter(|open| open.file == file) {
                 open.contents = Rc::clone(&results[0]);
             }
+        }
+    }
+
+    /// Makes an open file shorter or longer.
+    fn set_size(&mut self) {
+        if self.open.is_empty() {
+            return self.open();
+        }
+        let index = self.dice.below(self.open.len() as u64) as usize;
+        let old = Rc::clone(&self.open[index].contents);
+        let size = match self.dice.below(4) {
+            0 => self.dice.below(old.len() as u64 + 1),
+            1 => 4_096 * self.dice.below(old.len() as u64 / 4_096 + 1),
+            2 => old.len() as u64 + self.dice.below(5_000),
+            _ => old.len() as u64 + self.dice.below(300_000),
+        };
+        if size == old.len() as u64 {
+            // The page leaves open whether that is a change.
+            return;
+        }
+        let answer = self.init.set_size(self.open[index].stream, size);
+        let mut contents = Vec::clone(&old);
+        contents.resize(size as usize, 0);
+        let contents = Rc::new(contents);
+        let after = match &self.open[index].path {
+            Some(path) => self.with(path, (What::File(Rc::clone(&contents)), self.now), false),
+            None => self.tree.clone(),
+        };
+        if self.settle(answer, vec![after]) {
+            self.counts.sizes += 1;
+            let file = self.open[index].file;
+            for open in self.open.iter_mut().filter(|open| open.file == file) {
+                open.contents = Rc::clone(&contents);
+            }
+        }
+    }
+
+    /// Changes the time of anything.
+    fn set_time(&mut self) {
+        let is_folder = self.dice.one_in(3);
+        let path = self.choose(is_folder);
+        let path = path.unwrap_or_else(|| "/home".into());
+        let Some(entry) = self.tree.get(&path) else {
+            return;
+        };
+        let time = (
+            self.dice.below(1 << 48),
+            self.dice.below(1_000_000_000) as u32,
+        );
+        let entry = (entry.0.clone(), time);
+        let answer = self.init.set_time_itself(&path, time.0, time.1);
+        // This is no error of `set_time`.
+        assert_ne!(answer, Err(FULL));
+        let after = self.with(&path, entry, false);
+        if self.settle(answer, vec![after]) {
+            self.counts.times += 1;
+        }
+    }
+
+    /// Makes a link, sometimes with a target that needs a block of its own or that is no path.
+    fn make_link(&mut self) {
+        let path = self.place();
+        if self.tree.contains_key(&path) {
+            return;
+        }
+        let target = match self.dice.below(4) {
+            0 => "x".repeat(1 + self.dice.below(1_024) as usize),
+            1 => self.place(),
+            2 => "../a".into(),
+            _ => "/".repeat(1_023) + "a",
+        };
+        let answer = self.init.make_link(&target, &path);
+        let entry = (What::Link(target.into_bytes()), self.now);
+        let after = self.with(&path, entry, true);
+        if self.settle(answer, vec![after]) {
+            self.counts.links += 1;
         }
     }
 
@@ -364,7 +468,7 @@ impl Run<'_, '_> {
 
     fn remove(&mut self) {
         let is_file = !self.dice.one_in(4);
-        let Some(path) = self.choose(is_file) else {
+        let Some(path) = self.choose(!is_file) else {
             return;
         };
         if self.has_contents(&path) {
@@ -373,6 +477,8 @@ impl Run<'_, '_> {
         let answer = self
             .init
             .remove(&path, if is_file { FILE } else { FOLDER_KIND });
+        // "`remove`, `rename` and emptying a file still work."
+        assert_ne!(answer, Err(FULL));
         let mut after = self.tree.clone();
         after.remove(&path);
         after.get_mut(&parent(&path)).unwrap().1 = self.now;
@@ -388,7 +494,7 @@ impl Run<'_, '_> {
 
     fn rename(&mut self) {
         let is_file = !self.dice.one_in(3);
-        let Some(old) = self.choose(is_file) else {
+        let Some(old) = self.choose(!is_file) else {
             return;
         };
         let new = self.place();
@@ -396,12 +502,13 @@ impl Run<'_, '_> {
         if new == old || new.starts_with(&inside) || self.has_contents(&new) {
             return;
         }
-        if let Some((contents, _)) = self.tree.get(&new)
-            && contents.is_some() != is_file
+        if let Some((what, _)) = self.tree.get(&new)
+            && (*what == What::Folder) == is_file
         {
             return;
         }
         let answer = self.init.rename(&old, &new);
+        assert_ne!(answer, Err(FULL));
         let move_path = |path: &str| {
             if path == old || path.starts_with(&inside) {
                 Some(path.replacen(&old, &new, 1))
@@ -427,7 +534,7 @@ impl Run<'_, '_> {
             return;
         }
         let answer = self.init.make_folder(&path);
-        let after = self.with(&path, (None, self.now), true);
+        let after = self.with(&path, (What::Folder, self.now), true);
         self.settle(answer, vec![after]);
     }
 
@@ -446,12 +553,15 @@ impl Run<'_, '_> {
     }
 
     fn step(&mut self) {
-        match self.dice.below(20) {
+        match self.dice.below(27) {
             0..4 => self.open(),
             4..11 => self.write(),
             11..13 => self.remove(),
             13..16 => self.rename(),
             16..18 => self.make_folder(),
+            18..20 => self.make_link(),
+            20..23 => self.set_size(),
+            23..25 => self.set_time(),
             _ => self.close(),
         }
         while self.open.len() > 5 {
@@ -475,7 +585,7 @@ fn run(seed: u64, plan: Plan, counts: &mut Counts) {
     let mut dice = Dice::new(seed);
     let mut disk = Paper::new(plan.blocks);
     let mut expected: Option<Vec<Tree>> = None;
-    let mut now = START;
+    let mut now = (START, 0);
     for _ in 0..plan.starts {
         let root = StandIn::root();
         disk.take_moments();
@@ -504,8 +614,8 @@ fn run(seed: u64, plan: Plan, counts: &mut Counts) {
         }
         let mut crashes = false;
         for step in 0..plan.steps {
-            run.now += 1;
-            world.clock.set(run.now);
+            run.now = (run.now.0 + 1, run.dice.below(1_000_000_000) as u32);
+            world.clock.set_exactly(run.now.0, run.now.1);
             // Everything works for a while, then something fails for a while.
             if step % 8 == 0 {
                 let faults = if step % 16 == 8 {
@@ -556,6 +666,7 @@ fn run_many(usual: u64, plan: impl Fn(u64) -> Plan) -> Counts {
         }
     }
     println!("{counts:?}");
+    assert!(counts.links > 15 && counts.sizes > 30 && counts.times > 20);
     counts
 }
 
@@ -565,7 +676,7 @@ fn a_power_cut_never_leaves_half_of_a_request() {
         blocks: 6_000,
         faults: Faults::default(),
         most: 262_144,
-        steps: 40,
+        steps: 55,
         starts: 3,
     });
     assert!(counts.others > 40 && counts.failed == 0 && counts.full == 0);
@@ -582,7 +693,7 @@ fn a_power_cut_after_failures_never_leaves_half_of_a_request() {
             ends: [0, 0, 0, 60][seed as usize % 4],
         },
         most: 262_144,
-        steps: 40,
+        steps: 55,
         starts: 3,
     });
     assert!(counts.others > 40 && counts.failed > 50 && counts.crashes > 5);
@@ -599,7 +710,7 @@ fn a_power_cut_on_a_full_disk_never_leaves_half_of_a_request() {
             ends: 0,
         },
         most: 262_144,
-        steps: 60,
+        steps: 80,
         starts: 3,
     });
     assert!(counts.others > 40 && counts.full > 50 && counts.partial > 10);

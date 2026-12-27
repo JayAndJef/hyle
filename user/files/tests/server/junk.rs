@@ -15,7 +15,9 @@ const PROGRAMS: [u64; 3] = [1, 20, 21];
 fn label() -> impl Strategy<Value = u64> {
     prop_oneof![
         20 => OPEN..=SPACE,
+        20 => SEEK..=SPACE_AT,
         12 => READ..=KIND,
+        8 => READ_NOW..=LISTEN,
         1 => select(vec![0x5_0000, 0x5_0001, 0x6_0000, 0x6_0001]),
         1 => any::<u64>(),
     ]
@@ -30,6 +32,7 @@ fn word() -> impl Strategy<Value = u64> {
         65_536,
         262_144,
         1 << 20,
+        1_000_000_000,
         1 << 32,
         1 << 48,
         1 << 63,
@@ -89,7 +92,9 @@ proptest! {
             program.put(&bytes);
             // `ask` checks that there is an answer, and that a failure has the right form.
             if let Ok(words) = program.ask(label, &words) {
-                prop_assert!(label != LIST || words[0] <= BUFFER_SIZE as u64);
+                prop_assert!(![LIST, ENTRIES].contains(&label) || words[0] <= BUFFER_SIZE as u64);
+                prop_assert!(label != LOOK_AT || words[0] == 48);
+                prop_assert!(label != READ_LINK || (1..=1_024).contains(&words[0]));
             }
             // This compares both numbers.
             init.free(limit);

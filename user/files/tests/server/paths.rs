@@ -27,11 +27,14 @@ fn all_fail_with(
     assert_eq!(program.ask(RENAME, &[1, length]), Err(error(2)));
     let words = [500, 1, length, READ_ONLY];
     assert_eq!(program.ask(ADMIT_TO, &words), Err(error(3)));
+    // The target of the new link comes first.
+    program.put_both(b"/", path);
+    assert_eq!(program.ask(MAKE_LINK, &[1, length]), Err(error(2)));
 }
 
 /// Does the same without the second paths of `rename` and `admit_to`.
 fn first_fails(program: &Program<'_, '_>, path: &[u8], length: u64, error: impl Fn(u64) -> Error) {
-    let single: [(u64, &[u64]); 8] = [
+    let single: [(u64, &[u64]); 17] = [
         (OPEN, &[FOR_READING]),
         (OPEN, &[FOR_WRITING | MAKE]),
         (LIST, &[0]),
@@ -40,11 +43,23 @@ fn first_fails(program: &Program<'_, '_>, path: &[u8], length: u64, error: impl 
         (REMOVE, &[FOLDER_KIND]),
         (LOOK_UP, &[]),
         (SET_FOLDER, &[]),
+        (OPEN, &[FOR_READING | DO_NOT_FOLLOW]),
+        (OPEN, &[FOR_WRITING | MAKE | MUST_BE_NEW | DO_NOT_FOLLOW]),
+        (LOOK_AT, &[0, 0]),
+        (LOOK_AT, &[0, 1]),
+        (SET_TIME, &[0, 5, 6]),
+        (SET_TIME, &[0, 5, THE_LINK_ITSELF]),
+        (READ_LINK, &[]),
+        (ENTRIES, &[0]),
+        (SPACE_AT, &[]),
     ];
     for (label, others) in single {
         program.put(path);
         let words = [&[length], others].concat();
-        assert_eq!(program.ask(label, &words), Err(error(1)), "{label:#x}");
+        // For these two, 0 means that there is no path, and that counts first.
+        let no_path = length == 0 && [LOOK_AT, SET_TIME].contains(&label);
+        let expected = if no_path { wrong(2) } else { error(1) };
+        assert_eq!(program.ask(label, &words), Err(expected), "{label:#x}");
     }
     program.put_both(path, b"/");
     assert_eq!(program.ask(RENAME, &[length, 1]), Err(error(1)));
