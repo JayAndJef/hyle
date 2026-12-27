@@ -22,7 +22,7 @@ const QUIT: u8 = 131;
 ///
 /// # Examples
 /// ```
-/// use protocol::programs::{Crash, Ending};
+/// use protocol::programs::{Crash, Ending, Signal};
 /// use protocol::terminal::Stop;
 /// use shell::meaning;
 ///
@@ -31,6 +31,7 @@ const QUIT: u8 = 131;
 /// // It has divided by zero.
 /// let crash = Crash::new(0, 0, 0x40_0000).unwrap();
 /// assert_eq!(meaning(Ending::Crashed(crash), None), 136);
+/// assert_eq!(meaning(Ending::Signalled(Signal::KILL), None), 137);
 /// ```
 #[must_use]
 pub fn meaning(ending: Ending, stop: Option<Stop>) -> u8 {
@@ -44,6 +45,10 @@ pub fn meaning(ending: Ending, stop: Option<Stop>) -> u8 {
             0 | 16 | 19 => 128 + 8,
             _ => 128 + 11,
         },
+        (Ending::Signalled(signal), _) => {
+            let [number, ..] = signal.get().to_le_bytes();
+            number.saturating_add(128)
+        }
         (Ending::Stopped, Some(Stop::CtrlC)) => INTERRUPTED,
         (Ending::Stopped, Some(Stop::CtrlBackslash)) => QUIT,
         // The shell has stopped it because it could not wait for it.

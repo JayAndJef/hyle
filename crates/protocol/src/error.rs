@@ -49,7 +49,7 @@ impl Argument {
 }
 
 /// The number of an error that [`Error`] has no name for: any number but 0, which means
-/// success, and 1 to 8.
+/// success, and 1 to 9.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ErrorNumber(u64);
 
@@ -57,11 +57,11 @@ impl ErrorNumber {
     /// The first number for errors that only one protocol has.
     pub const FIRST_OWN: u64 = 100;
 
-    /// Returns `None` for 0 to 8.
+    /// Returns `None` for 0 to 9.
     #[must_use]
     pub const fn new(number: u64) -> Option<Self> {
         match number {
-            0..=8 => None,
+            0..=9 => None,
             _ => Some(Self(number)),
         }
     }
@@ -107,6 +107,8 @@ pub enum Error {
     OutOfMemory,
     /// The server has ended, or has given up this request.
     Gone,
+    /// The server would have to let the client wait, and the request never waits.
+    NotYet,
     /// An error that only one protocol has, or one that this program does not know.
     Other(ErrorNumber),
 }
@@ -124,6 +126,7 @@ impl Error {
             Self::LimitReached => 6,
             Self::OutOfMemory => 7,
             Self::Gone => 8,
+            Self::NotYet => 9,
             Self::Other(number) => number.get(),
         }
     }
@@ -158,6 +161,7 @@ impl Error {
             6 => Self::LimitReached,
             7 => Self::OutOfMemory,
             8 => Self::Gone,
+            9 => Self::NotYet,
             number => Self::Other(ErrorNumber::new(number)?),
         };
         (word == 0).then_some(error)

@@ -7,7 +7,7 @@ use abi::{BootInfo, COMBINE, SlotName, object, rights};
 use protocol::memory::{Access, DeviceAccess};
 use protocol::programs::{
     Amount, INTERRUPT_SLOTS, Interrupt, MORE_PORTS_SLOTS, MessageInterrupt, ObjectKind, PORTS_SLOT,
-    PortRange, ROOT_SLOT, ROOT_TIME, StartAddress,
+    PortRange, Priority, ROOT_SLOT, ROOT_TIME, StartAddress,
 };
 use protocol::{Badge, ProgramNumber, ThreadNumber, pci};
 use root::frames::{Run, address_of};
@@ -193,6 +193,14 @@ impl Machine for Real {
         make(block, object::CAP_TABLE, 13, slots::kept_table(place));
     }
 
+    fn move_kept_table(&mut self, from: Place, to: Place) {
+        // Everything that the root program keeps for a program lies in this table.
+        must(kernel::move_cap(
+            slots::kept_table(from),
+            slots::kept_table(to),
+        ));
+    }
+
     fn make_cap_table(&mut self, chunk: Chunk, place: Place) {
         let target = slots::part(place, Part::Table);
         must(kernel::retype(
@@ -360,8 +368,13 @@ impl ProgramMachine for Real {
         );
         must(kernel::attach(slot, 1, slots::part(place, Part::Table)));
         must(kernel::attach(slot, 2, slots::part(place, Part::Space)));
+        self.rename_thread(place, thread.number, thread.priority);
+    }
+
+    fn rename_thread(&mut self, place: Place, number: ProgramNumber, priority: Priority) {
+        let slot = slots::part(place, Part::Thread);
         let badge = Badge::Fault {
-            program: thread.number,
+            program: number,
             thread: ThreadNumber::default(),
         };
         must(kernel::copy(
@@ -370,10 +383,11 @@ impl ProgramMachine for Real {
             rights::WRITE,
             badge.raw(),
         ));
+        // What the slot has held before is deleted.
         must(kernel::attach(slot, 3, TEMPORARY));
         // The Thread keeps its copy.
         must(kernel::delete(TEMPORARY));
-        must(kernel::set_priority(slot, thread.priority.get()));
+        must(kernel::set_priority(slot, priority.get()));
     }
 
     fn distrust(&mut self, place: Place) {

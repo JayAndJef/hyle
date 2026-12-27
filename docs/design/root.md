@@ -27,7 +27,7 @@ The library has no `unsafe` and makes no system call. It decides, and `Machine` 
 
 There can be up to 4,096 programs, and [one for every 80 Pages](../spec/process-server.md#the-life-of-a-program). So their number is known only at the start.
 
-- **Lists by place** are slices, made with the other notes when the root program starts. What is known about one program takes 14.7 KiB, which is 4.6 % of the RAM. `memory` needs 10.3 KiB of that, `programs` 4.4 KiB, and the loop the rest.
+- **Lists by place** are slices, made with the other notes when the root program starts. What is known about one program takes 17.8 KiB, which is 5.6 % of the RAM. `memory` needs 10.4 KiB of that, `programs` 7.4 KiB, and the loop the rest.
 - **Each program has a kept table:** a CapTable of 8 KiB, whose 2 Pages count for the program. It holds what the root program keeps for this one: its Thread, AddressSpace, CapTable, Endpoints, Notification, ports, interrupts, objects and connections. These are 79 of its 127 slots. The own table of the root program needs one slot for each place.
 - **Rooms for borrowed Pages** are CapTables of 8 KiB with 127 places. Each needs a slot in the own table, which follows from the number of its block. The table from the kernel has [one slot for each Page of RAM](#slots), rounded down to a power of two, so there is room for one for every 2 Pages. If there are too few slots, the root program leaves some of the RAM unused.
 - **No request looks at everything known about all programs.** The numbers of all programs lie in one short list, which can be searched. The services lie in a list that is sorted by their names, and so do the programs that wait for one. Whoever has created, watched or connected to a program is found through links between the programs, and not by looking at all of them.
@@ -317,7 +317,7 @@ If `init` ends, `is_over` is true at once, and `init_ending` says what the root 
 
 ## What `programs` knows
 
-One list has an entry of 4,440 bytes for each place, and never grows.
+One list has an entry of 7,600 bytes for each place, and never grows. More than half of that is for the programs that it watches.
 
 | For each program | What follows from it |
 |---|---|
@@ -332,8 +332,11 @@ One list has an entry of 4,440 bytes for each place, and never grows.
 | Up to 4 interrupts in the order of their slots | `give_interrupt` puts the next one at the first index that is free, and refuses one that is there already |
 | Up to 8 ranges of device memory that it may use | All programs with such ranges are linked in one list, so that `give_memory` finds out whether a Page belongs to somebody already. Only `init` can make this list longer |
 | Up to 32 places of servers | Each is linked with the other connections to the same server, so its clients are found too |
-| Up to 128 programs that it watches, or that have ended without its asking | An end moves an entry from one use to the other, so the sum never grows by itself. Each is linked with the others who watch the same program. `unwatch` frees either kind |
+| Up to 256 programs that it watches, or that have ended without its asking | An end moves an entry from one use to the other, so the sum never grows by itself. Each is linked with the others who watch the same program. `unwatch` frees either kind |
 | Whether it listens | If a signal fails, it does not any more |
+| Which signals it handles, and which of them wait | Two numbers with one bit for each signal. See [below](#pots-copies-and-signals) |
+| The first program of its pot, and the next one in it | All programs of a pot are linked in one list, which starts at the first one |
+| How far its copy is, or what is to take its place | Only for a program that is being copied or replaced |
 | What its kept request waits for | It has only one |
 
 An ended program keeps its place until `wait` has returned its result, but only its number, its creator, its name, and how it has ended. The links of the others lead only to programs that are not gone yet.
@@ -398,6 +401,32 @@ Example: the shell (8) starts `/home/game`, and that starts `ls`.
 | 20 creates program 21, for `ls` | `distrust(thread of 21)` | 20 and 21 |
 | 20 lets it begin | `use_share`, `start` | 20 and 21 |
 
+## Pots, copies and signals
+
+[Copies and signals](../spec/copies.md) are for Unix programs. The module `programs/copies` has `create_here`, `copy` and `become`, and `programs/signals` has the rest.
+
+**The pot** is the common limit of some programs. Every program has one, and most are alone in theirs, so there is only one rule. The first program of the pot has the limit and the sum. Each program also has its own count, which is taken off the sum when it ends. The first one cannot end before the others, because it has created them, or their creators.
+
+**`copy` does one part for each request,** and the caller asks for the next one. So a large copy never holds up others for longer than 256 Pages take. The first request only makes the program. Each part takes the next Pages in the order of their addresses, makes them in the new program, and copies those that were used already. The address of the next part lies in the notes of the copy, and a request with another one is refused.
+
+**`become` keeps the place, and exchanges what is in it.** The place stands for the program in every list and link. So its creator, its own programs and those that watch it need no change:
+
+| Step | What happens |
+|---|---|
+| In the request | The Thread of the caller is destroyed. The new program loses its number, and is hidden from all requests |
+| 1 | The caller loses its connections, its Endpoint and its objects, as in the steps 2 and 3 of [an end](#a-program) |
+| 2, several times | Its ranges go, 256 Pages in each step |
+| 3, several times | Those that watched the new program hear that its number is gone |
+| 4 | Its stack, tables and AddressSpace go. The notes on the memory of the new program move to the place of the caller, and so does its kept table. The Thread gets the number and the priority of the caller, and starts |
+
+`Machine::move_kept_table` moves one capability, from the slot of one place to that of the other, and with it all that lies in the table. `ProgramMachine::rename_thread` then makes faults arrive with the right number.
+
+**These steps are in the same list as those of an end,** so `cleaning` does both. If the caller ends in between, its replacement ends too, as an ordinary new program that it has created.
+
+**Signals never interrupt a program.** If one arrives that the program does not handle, the root program ends it. Otherwise it sets a bit and signals the Notification, and the program asks with `next_signal`. The kernel knows nothing about this.
+
+**Groups** are only numbers. A list has the group at each place, next to the one of the numbers, so a signal to a group needs one search of 32 KiB. All members are in one pot, so the rest of them are found through its list.
+
 ## Between `programs` and the loop
 
 `programs` never names a slot. The loop passes in a badge and a message. If a capability has arrived, `ProgramMachine` finds it where the loop has put it, and it is gone when `handle` returns. What must happen goes out through the trait `Answers`:
@@ -424,4 +453,5 @@ The root program uses [the loop of the runtime](runtime.md#many-replies) for man
 - **The process server** has a model and random sequences of its own. The real memory server does the work on `Fake`. The model takes over what it says about RAM, and checks everything else. After each step, all amounts together are at most 920, and as much as the living programs with a share have. No two of them have the same number, and each program that runs uses the share of the next one above it that has one, or that of `init`.
 - **Families** of random shape end in random order, while requests come between the steps. After each step, all links must fit together. At the end, nothing may be left.
 - **The specification,** sentence by sentence, in single tests. One tries every order in which the owner and the borrower of a Page use it, give it back, and end.
+- **Copies and signals** have random sequences of their own, for the memory and for the programs. After each step, the sum of a pot must be what its programs have together, and nobody but the copy may have changed.
 - **In QEMU,** `user/system-test` takes the place of `init`.

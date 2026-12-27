@@ -15,6 +15,7 @@
 //! |---|---|
 //! | `map` | 256 frames and 6 PageTables |
 //! | `fill` | 64 frames, 64 copies and 6 PageTables |
+//! | [`Memory::copy`] | 256 Pages, in which PageTables count, and as many copies |
 //! | `share`, `usage`, `describe` | Nothing |
 //! | `map_device` | 256 Pages of a device and 6 PageTables. Up to 2 new pieces, for which 53 Untypeds are split and 512 Pages made |
 //! | `map_shared` | 3 rooms and 6 PageTables |
@@ -23,6 +24,8 @@
 //! | `unmap` | The 256 Pages of the request. Up to 128 shares end, with 3 rooms each. Up to 32 borrowed ranges disappear, with 3 rooms, and 256 Pages if their shares have ended before. Up to 64 ranges of device memory disappear, with 766 Pages and 63 pieces, and up to 63 with RAM for a device, with 4 Pages each |
 //! | A page fault | 1 frame |
 //! | One step of [`Memory::end`] | 256 Pages, or as many shares. Up to 2 pieces of device memory. The first step also takes the device away, with 252 mappings and 12 Pages |
+//! | One step of [`Memory::strip`] | As for `end`, without a device |
+//! | [`Memory::adopt`] | 80 Pages |
 //! | [`Memory::device_is_off`] | 63 chunks |
 //!
 //! A **room** is a block of 8 KiB for the capabilities of borrowed Pages. It can hold up to
@@ -52,7 +55,7 @@ use protocol::memory::{
     SHARED_PAGES_PER_TABLE, STACK_END, STACK_PAGES, STACK_START, SharedAccess, TABLE_PAGES,
     VERSION,
 };
-use protocol::programs::{DEVICE_COST, FillRange, SourceAddress};
+use protocol::programs::{DEVICE_COST, FillRange, MAX_COPY_PAGES, SourceAddress};
 use protocol::{Argument, Error, ProgramNumber, pci};
 
 pub use self::index::FrameNote;
@@ -62,7 +65,7 @@ pub use self::program::Program;
 use self::devices::Devices;
 use self::index::{Index, Key, Progress, table_number};
 use self::lent::{DEVICE_START, DEVICE_TABLES, Lent, Limits, Released};
-use self::program::{Borrow, Core, SHARES, Share, ShareEntry, ShareNumber};
+use self::program::{Borrow, Core, Pot, SHARES, Share, ShareEntry, ShareNumber, share_of};
 use self::ranges::{PackedFrame, ProgramRange, Source, Span, allows};
 use crate::chain::{Linked, Links};
 use crate::frames::{ChunkNote, FRAMES_PER_CHUNK, Frames, Need, chunk_of, frames_in};
@@ -85,6 +88,13 @@ const CORE: Need = Need {
     halves: 2,
     // Its Thread and its objects.
     frames: 2,
+};
+
+/// The same with the stack.
+const NEW: Need = Need {
+    chunks: CORE.chunks,
+    halves: CORE.halves + STACK_TABLES,
+    frames: CORE.frames + STACK_PAGES,
 };
 
 const _: () = assert!(
@@ -326,9 +336,9 @@ impl<'a> Memory<'a> {
         device: pci::Place,
         is_ending: impl Fn(u64) -> bool,
     ) -> Result<bool, Error> {
-        let program = self.program(place).ok_or(Error::Gone)?;
+        self.program(place).ok_or(Error::Gone)?;
         self.lent.check_new(place, device, is_ending)?;
-        if program.used.saturating_add(DEVICE_COST) > program.limit {
+        if !self.pot(place).ok_or(Error::Gone)?.has_left(DEVICE_COST) {
             return Err(Error::LimitReached);
         }
         let limits = if machine.has_iommu() {
@@ -423,8 +433,8 @@ impl<'a> Memory<'a> {
         Ok(pages)
     }
 
-    /// Returns how many Pages count for the program at a place, as `usage` says. It is 0 if
-    /// there is none.
+    /// Returns how many Pages count for the program at a place, without others in its pot. It is
+    /// 0 if there is none.
     #[must_use]
     pub fn used_pages(&self, place: Place) -> u64 {
         self.program(place).map_or(0, |program| program.used)
@@ -458,24 +468,64 @@ impl<'a> Memory<'a> {
             return Err(Error::AlreadyExists);
         }
         self.programs.get(place.index()).ok_or(Error::Gone)?;
-        if let Some(creator) = creator {
-            let creator = self.program(creator).ok_or(Error::Gone)?;
-            if creator.used.saturating_add(limit.get()) > creator.limit {
-                return Err(Error::LimitReached);
-            }
+        if let Some(creator) = creator
+            && !self.pot(creator).ok_or(Error::Gone)?.has_left(limit.get())
+        {
+            return Err(Error::LimitReached);
         }
-        let need = Need {
-            chunks: CORE.chunks,
-            halves: CORE.halves + STACK_TABLES,
-            frames: CORE.frames + STACK_PAGES,
-        };
-        if !self.frames.fits(need) {
+        if !self.frames.fits(NEW) {
             return Err(Error::OutOfMemory);
         }
-        if let Some(creator) = creator.and_then(|creator| self.program_mut(creator)) {
-            creator.used = creator.used.saturating_add(limit.get());
-            creator.given = creator.given.saturating_add(limit.get());
+        if let Some(creator) = creator {
+            self.count_given(creator, |given| given.saturating_add(limit.get()));
         }
+        let pot = Pot {
+            limit: limit.get(),
+            used: PROGRAM_PAGES,
+            ..Pot::EMPTY
+        };
+        self.make_program(machine, place, place, pot)
+    }
+
+    /// Makes the memory of a new program, as [`create`](Self::create), but in the pot of the
+    /// program at `member`.
+    ///
+    /// # Errors
+    /// - [`Error::AlreadyExists`] if there is a program at this place.
+    /// - [`Error::Gone`] if there is none at `member`, or no such place.
+    /// - [`Error::OutOfMemory`] if the pot has less than 80 Pages left, or if there is not enough
+    ///   free RAM.
+    pub fn create_here(
+        &mut self,
+        machine: &mut impl Machine,
+        place: Place,
+        member: Place,
+    ) -> Result<(), Error> {
+        if self.program(place).is_some() {
+            return Err(Error::AlreadyExists);
+        }
+        self.programs.get(place.index()).ok_or(Error::Gone)?;
+        let first = self.program(member).ok_or(Error::Gone)?.first;
+        let has_left = self.pot(member).ok_or(Error::Gone)?.has_left(PROGRAM_PAGES);
+        if !has_left || !self.frames.fits(NEW) {
+            return Err(Error::OutOfMemory);
+        }
+        if let Some(first) = self.program_mut(first) {
+            first.pot.used = first.pot.used.saturating_add(PROGRAM_PAGES);
+        }
+        self.make_program(machine, place, first, Pot::EMPTY)
+    }
+
+    /// Makes what every new program has. The caller has checked that there is enough RAM, and
+    /// has counted it for the pot. If the program begins a pot, `pot` is that one, and otherwise
+    /// empty.
+    fn make_program(
+        &mut self,
+        machine: &mut impl Machine,
+        place: Place,
+        first: Place,
+        pot: Pot,
+    ) -> Result<(), Error> {
         let core = Core {
             kept_table: self.take(machine, Parts::Halves)?,
             address_space: self.take(machine, Parts::Halves)?,
@@ -491,7 +541,8 @@ impl<'a> Memory<'a> {
         let program = self.programs.get_mut(place.index()).ok_or(Error::Gone)?;
         program.reset();
         program.core = Some(core);
-        program.limit = limit.get();
+        program.first = first;
+        program.pot = pot;
         program.used = CORE_PAGES;
         self.enter_tables(machine, place, STACK)?;
         self.promise(machine, place, STACK)
@@ -507,10 +558,21 @@ impl<'a> Memory<'a> {
     /// for programs calls this when a program is gone with its family, and when its result
     /// has been asked for.
     pub fn count_less(&mut self, creator: Place, pages: u64) {
-        if let Some(program) = self.program_mut(creator) {
-            debug_assert!(program.given >= pages, "{creator:?} has not given so much");
-            program.given = program.given.saturating_sub(pages);
-            program.used = program.used.saturating_sub(pages);
+        debug_assert!(
+            self.program(creator).is_none_or(|own| own.given >= pages),
+            "{creator:?} has not given so much"
+        );
+        self.count_given(creator, |given| given.saturating_sub(pages));
+    }
+
+    /// Says that a program of a pot does not count any more. Its memory is gone already, and now
+    /// its result is too. The program at `first` is the first one of the pot, and not the one that
+    /// is gone.
+    pub fn leave_pot(&mut self, first: Place) {
+        if let Some(first) = self.program_mut(first) {
+            debug_assert!(first.pot.gone > 0, "nobody has gone");
+            first.pot.gone = first.pot.gone.saturating_sub(1);
+            first.pot.used = first.pot.used.saturating_sub(PROGRAM_PAGES);
         }
     }
 
@@ -585,6 +647,134 @@ impl<'a> Memory<'a> {
         Ok(())
     }
 
+    /// Copies the next Pages of `source` into `target`: its own ranges and its stack, from the
+    /// Page with the number `start` on. Returns the number of the Page from which to go on, or
+    /// `None` if nothing is left. The caller has checked that `target` is a new program in the same
+    /// pot that has got nothing but copies of what comes before.
+    ///
+    /// One call copies at most [`MAX_COPY_PAGES`], in which the PageTables count. If there is no
+    /// room for the next part, it stops there.
+    ///
+    /// # Errors
+    /// Only if it has copied nothing:
+    /// - [`Error::Gone`] if there is no program at one of the places.
+    /// - [`Error::LimitReached`] if `target` would have too many ranges.
+    /// - [`Error::OutOfMemory`] if the pot or the free RAM has no room for the next part.
+    pub fn copy(
+        &mut self,
+        machine: &mut impl Machine,
+        target: Place,
+        source: Place,
+        start: u64,
+    ) -> Result<Option<u64>, Error> {
+        self.program(target).ok_or(Error::Gone)?;
+        self.program(source).ok_or(Error::Gone)?;
+        let (mut next, mut left) = (start, MAX_COPY_PAGES);
+        while let Some((span, access)) = self.next_part(source, next) {
+            let part = Span {
+                first: span.first,
+                count: span.count.min(left.saturating_sub(TABLES_OF_A_PART)),
+            };
+            if part.count == 0 {
+                return Ok(Some(next));
+            }
+            let used = self.used_pages(target);
+            if let Some(access) = access {
+                let new = ProgramRange {
+                    span: part,
+                    access,
+                    source: Source::Own,
+                };
+                match self.add_own(machine, target, new) {
+                    Ok(()) => {}
+                    Err(_) if next > start => return Ok(Some(next)),
+                    // The two are the same for the pot, as the page says.
+                    Err(Error::LimitReached) if self.has_range_for(target, &new) => {
+                        return Err(Error::OutOfMemory);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            for page in part.first..part.end() {
+                // An empty Page stays a promise until its first use.
+                if let Ok(contents) = self.contents(source, page)
+                    && contents != Contents::Empty
+                {
+                    self.make(machine, target, page, contents);
+                }
+            }
+            let new = self.used_pages(target).saturating_sub(used);
+            left = left.saturating_sub(new.max(part.count));
+            next = part.end();
+        }
+        Ok(None)
+    }
+
+    /// Returns the number of the first Page that [`copy`](Self::copy) copies. Every program has at
+    /// least a stack.
+    #[must_use]
+    pub fn first_to_copy(&self, place: Place) -> Option<u64> {
+        self.next_part(place, 0).map(|(span, _)| span.first)
+    }
+
+    /// Returns the first Pages from this one on that a copy of a program gets, all with the same
+    /// access. For the stack, there is none, because every program has one.
+    fn next_part(&self, place: Place, start: u64) -> Option<(Span, Option<Access>)> {
+        let rest = Span::from_page(start);
+        let ranges = self.program(place)?.ranges.as_slice().iter();
+        let own = ranges.filter(|range| range.is_own());
+        let own = own.filter_map(|range| Some((range.span.common(rest)?, Some(range.access))));
+        let stack = STACK.common(rest).map(|span| (span, None));
+        own.chain(stack).min_by_key(|(span, _)| span.first)
+    }
+
+    /// Returns whether a program can have this range besides its others.
+    fn has_range_for(&self, place: Place, new: &ProgramRange) -> bool {
+        self.program(place)
+            .is_some_and(|own| own.ranges.has_room(new))
+    }
+
+    /// Does the next step of emptying a program whose Thread has been destroyed: ends some of its
+    /// shares, or frees some of its ranges. Returns whether nothing is left but what every program
+    /// has, and what others share with it. Until then, the caller has to call it again.
+    ///
+    /// The program has no device and not the archive. One step is as large as one of
+    /// [`end`](Self::end).
+    pub fn strip(&mut self, machine: &mut impl Machine, place: Place) -> bool {
+        !matches!(self.end_contents(machine, place), Err(Some(())))
+    }
+
+    /// Puts the memory and the objects of the new program at `from` in the place of those of the
+    /// program at `place`. Nothing is left at `from`, and it does not count any more.
+    ///
+    /// Both are in the same pot. [`strip`](Self::strip) has returned `true` for `place`, and its
+    /// Thread and its objects have been destroyed. What it has given to others still counts for it,
+    /// and what others share with it stays.
+    pub fn adopt(&mut self, machine: &mut impl Machine, place: Place, from: Place) -> Option<()> {
+        self.free_pages_in(machine, place, STACK);
+        self.leave_tables(machine, place, STACK);
+        let first = self.program(place)?.first;
+        let theirs = self.program(from)?;
+        debug_assert_eq!(theirs.first, first, "{from:?} is in another pot");
+        debug_assert!(theirs.offered.is_empty() && theirs.given == 0, "{from:?}");
+        let core = self.program_mut(place)?.core.take()?;
+        self.free_core(machine, core);
+        machine.move_kept_table(from, place);
+
+        let indices = [place.index(), from.index()];
+        let [own, theirs] = self.programs.get_disjoint_mut(indices).ok()?;
+        let before = share_of(own.used).saturating_add(share_of(theirs.used));
+        own.core = theirs.core.take();
+        own.tree = theirs.tree;
+        core::mem::swap(&mut own.ranges, &mut theirs.ranges);
+        own.used = theirs.used.saturating_add(own.given);
+        let after = share_of(own.used);
+        theirs.reset();
+        let pot = &mut self.program_mut(first)?.pot;
+        pot.used = pot.used.saturating_sub(before).saturating_add(after);
+        Some(())
+    }
+
     /// Carries out a request of protocol 1 from the program at `place`.
     ///
     /// # Errors
@@ -597,7 +787,7 @@ impl<'a> Memory<'a> {
         request: Request,
         others: &impl Others,
     ) -> Result<Answer, Error> {
-        let program = self.program(place).ok_or(Error::Gone)?;
+        let pot = *self.pot(place).ok_or(Error::Gone)?;
         match request {
             Request::Describe => Ok(Answer::Describe { version: VERSION }),
             Request::Map {
@@ -620,9 +810,9 @@ impl<'a> Memory<'a> {
                 self.map_shared(machine, place, ShareNumber(share), address)
             }
             Request::Usage => Ok(Answer::Usage {
-                used: program.used,
-                limit: Limit::new(program.limit).ok_or(Error::Gone)?,
-                given: program.given,
+                used: pot.used,
+                limit: Limit::new(pot.limit).ok_or(Error::Gone)?,
+                given: pot.given,
             }),
             Request::MapDevice {
                 device,
@@ -668,77 +858,10 @@ impl<'a> Memory<'a> {
     /// Whatever is freed can go only if everything before it in this order is gone: nobody
     /// has mapped a Page that disappears, and no share leads to nothing.
     fn end_some(&mut self, machine: &mut impl Machine, place: Place) -> Option<()> {
-        let mut left = PAGES_PER_STEP;
-        // 1. Its device.
-        if let Some(work) = self.end_device(machine, place) {
-            left = left.saturating_sub(work);
-        }
-        // 2. What it shares with others.
-        for index in 0..SHARES {
-            let entry = ShareEntry {
-                owner: place,
-                index,
-            };
-            let Some(share) = self.share_at(entry) else {
-                continue;
-            };
-            let mappings = share.mapped.map_or(1, |_| share.span.count);
-            // The rooms of the other program disappear with the mappings.
-            let cost = mappings.max(room_pages(share.span.count));
-            let Some(rest) = left.checked_sub(cost) else {
-                return Some(());
-            };
-            left = rest;
-            self.end_share(machine, entry);
-        }
-        // 3. Its ranges, from the last Page to the first.
-        while let Some(range) = self.program(place)?.ranges.as_slice().last().copied() {
-            let Some(room) = left.checked_sub(TABLES_OF_A_PART) else {
-                return Some(());
-            };
-            let before = self.free_pages();
-            let count = match range.source {
-                Source::Own | Source::Device { .. } => range.span.count.min(room),
-                // The whole chunk can become free.
-                Source::Lent { .. } if room < u64::from(FRAMES_PER_CHUNK) => return Some(()),
-                Source::Lent { .. } => range.span.count,
-                // A borrowed range disappears as a whole. So its new Pages, which can be as
-                // many as one step may free, go before the PageTables.
-                Source::Borrowed(_) if range.span.count > left => return Some(()),
-                Source::Borrowed(number) => {
-                    let is_mapped = self.program(place)?.borrow(number)?.share.is_some();
-                    self.free_pages_in(machine, place, range.span);
-                    let pages = self.free_pages().saturating_sub(before);
-                    let more = pages.saturating_add(room_pages(range.span.count));
-                    if more > room {
-                        return Some(());
-                    }
-                    // All mappings disappear with the rooms, which is work too.
-                    left = left.saturating_sub(if is_mapped { range.span.count } else { 0 });
-                    range.span.count
-                }
-            };
-            if count == 0 {
-                return Some(());
-            }
-            let part = Span {
-                first: range.span.end().saturating_sub(count),
-                count,
-            };
-            let Some(pieces) = self.remove(machine, place, range, part) else {
-                debug_assert!(false, "{range:?} could not be removed");
-                return None;
-            };
-            if range.is_device() {
-                // None of these Pages becomes free RAM, but all of them are work.
-                let work = pieces.saturating_mul(PIECE_PAGES).saturating_add(count);
-                left = left.saturating_sub(work);
-            }
-            if range.is_lent() {
-                left = left.saturating_sub(count);
-            }
-            left = left.saturating_sub(self.free_pages().saturating_sub(before));
-        }
+        let mut left = match self.end_contents(machine, place) {
+            Ok(left) => left,
+            Err(result) => return result,
+        };
         // 4. What others share with it. It has mapped none of that any more.
         while let Some(entry) = self.program(place)?.offered.first() {
             let Some(rest) = left.checked_sub(1) else {
@@ -777,10 +900,20 @@ impl<'a> Memory<'a> {
         let program = self.program_mut(place)?;
         let rest = (program.used, program.given);
         debug_assert_eq!(rest, (CORE_PAGES, 0), "{place:?} still has something");
-        let core = program.core.take();
+        let (core, first) = (program.core.take(), program.first);
         program.reset();
         self.lent.end(place);
-        let core = core?;
+        // Its result still counts for the pot. If it was the first one, the pot is gone too.
+        if let Some(first) = self.program_mut(first) {
+            first.pot.gone = first.pot.gone.saturating_add(1);
+        }
+        self.free_core(machine, core?);
+        None
+    }
+
+    /// Frees the blocks that every program has. Nothing is mapped in the AddressSpace, and the
+    /// Thread and the objects have been destroyed.
+    fn free_core(&mut self, machine: &mut impl Machine, core: Core) {
         machine.clear(core.address_space);
         self.frames.give_back(machine, core.address_space);
         self.frames.give_back_chunk(machine, core.cap_table);
@@ -789,7 +922,96 @@ impl<'a> Memory<'a> {
         self.frames.give_back(machine, core.kept_table);
         self.frames.give_back(machine, core.objects.thread);
         self.frames.give_back(machine, core.objects.objects);
-        None
+    }
+
+    /// Does the first three parts of [`end_some`](Self::end_some): the device, what the program
+    /// shares with others, and its ranges.
+    ///
+    /// Returns how many Pages the same step may still free.
+    ///
+    /// # Errors
+    /// What `end_some` returns if the step ends here.
+    fn end_contents(
+        &mut self,
+        machine: &mut impl Machine,
+        place: Place,
+    ) -> Result<u64, Option<()>> {
+        let mut left = PAGES_PER_STEP;
+        // 1. Its device.
+        if let Some(work) = self.end_device(machine, place) {
+            left = left.saturating_sub(work);
+        }
+        // 2. What it shares with others.
+        for index in 0..SHARES {
+            let entry = ShareEntry {
+                owner: place,
+                index,
+            };
+            let Some(share) = self.share_at(entry) else {
+                continue;
+            };
+            let mappings = share.mapped.map_or(1, |_| share.span.count);
+            // The rooms of the other program disappear with the mappings.
+            let cost = mappings.max(room_pages(share.span.count));
+            let Some(rest) = left.checked_sub(cost) else {
+                return Err(Some(()));
+            };
+            left = rest;
+            self.end_share(machine, entry);
+        }
+        // 3. Its ranges, from the last Page to the first.
+        while let Some(range) = self
+            .program(place)
+            .and_then(|p| p.ranges.as_slice().last().copied())
+        {
+            let Some(room) = left.checked_sub(TABLES_OF_A_PART) else {
+                return Err(Some(()));
+            };
+            let before = self.free_pages();
+            let count = match range.source {
+                Source::Own | Source::Device { .. } => range.span.count.min(room),
+                // The whole chunk can become free.
+                Source::Lent { .. } if room < u64::from(FRAMES_PER_CHUNK) => return Err(Some(())),
+                Source::Lent { .. } => range.span.count,
+                // A borrowed range disappears as a whole. So its new Pages, which can be as
+                // many as one step may free, go before the PageTables.
+                Source::Borrowed(_) if range.span.count > left => return Err(Some(())),
+                Source::Borrowed(number) => {
+                    let borrow = self.program(place).and_then(|own| own.borrow(number));
+                    let is_mapped = borrow.is_some_and(|borrow| borrow.share.is_some());
+                    self.free_pages_in(machine, place, range.span);
+                    let pages = self.free_pages().saturating_sub(before);
+                    let more = pages.saturating_add(room_pages(range.span.count));
+                    if more > room {
+                        return Err(Some(()));
+                    }
+                    // All mappings disappear with the rooms, which is work too.
+                    left = left.saturating_sub(if is_mapped { range.span.count } else { 0 });
+                    range.span.count
+                }
+            };
+            if count == 0 {
+                return Err(Some(()));
+            }
+            let part = Span {
+                first: range.span.end().saturating_sub(count),
+                count,
+            };
+            let Some(pieces) = self.remove(machine, place, range, part) else {
+                debug_assert!(false, "{range:?} could not be removed");
+                return Err(None);
+            };
+            if range.is_device() {
+                // None of these Pages becomes free RAM, but all of them are work.
+                let work = pieces.saturating_mul(PIECE_PAGES).saturating_add(count);
+                left = left.saturating_sub(work);
+            }
+            if range.is_lent() {
+                left = left.saturating_sub(count);
+            }
+            left = left.saturating_sub(self.free_pages().saturating_sub(before));
+        }
+        Ok(left)
     }
 
     /// Returns what is known about the program at this place, if there is one.
@@ -826,10 +1048,38 @@ impl<'a> Memory<'a> {
         *self.program(entry.owner)?.shares.get(entry.index)?
     }
 
-    /// Changes how many Pages count for a program.
+    /// Returns what the pot of a program has.
+    fn pot(&self, place: Place) -> Option<&Pot> {
+        Some(&self.program(self.program(place)?.first)?.pot)
+    }
+
+    /// Changes how many Pages count for a program, and with it for its pot.
     fn count(&mut self, place: Place, change: impl FnOnce(u64) -> u64) {
-        if let Some(program) = self.program_mut(place) {
-            program.used = change(program.used);
+        let Some(program) = self.program_mut(place) else {
+            return;
+        };
+        let before = share_of(program.used);
+        program.used = change(program.used);
+        let (after, first) = (share_of(program.used), program.first);
+        if let Some(first) = self.program_mut(first) {
+            first.pot.used = first.pot.used.saturating_sub(before).saturating_add(after);
+        }
+    }
+
+    /// Changes how many of the Pages that count for a program do so for others that it has
+    /// created, with pots of their own.
+    fn count_given(&mut self, place: Place, change: impl FnOnce(u64) -> u64) {
+        let Some(program) = self.program_mut(place) else {
+            return;
+        };
+        let before = program.given;
+        let after = change(before);
+        program.given = after;
+        let first = program.first;
+        let new = |old: u64| old.saturating_sub(before).saturating_add(after);
+        self.count(place, new);
+        if let Some(first) = self.program_mut(first) {
+            first.pot.given = new(first.pot.given);
         }
     }
 
@@ -890,11 +1140,11 @@ impl<'a> Memory<'a> {
     /// for `frames` frames, `rooms` blocks for the capabilities of borrowed Pages, and the
     /// PageTables that are still missing.
     fn check_room(&self, place: Place, span: Span, frames: u64, rooms: u64) -> Result<(), Error> {
-        let program = self.program(place).ok_or(Error::Gone)?;
+        let pot = self.pot(place).ok_or(Error::Gone)?;
         let halves = self.missing_tables(place, span).saturating_add(rooms);
         // A room has the size of a PageTable, and counts like one.
         let more = halves.saturating_mul(TABLE_PAGES).saturating_add(frames);
-        if program.used.saturating_add(more) > program.limit {
+        if !pot.has_left(more) {
             return Err(Error::LimitReached);
         }
         let need = Need {
@@ -1078,8 +1328,8 @@ impl<'a> Memory<'a> {
         let more = tables
             .saturating_mul(TABLE_PAGES)
             .saturating_add(span.count);
-        if has_most || program.ranges.is_full() || program.used.saturating_add(more) > program.limit
-        {
+        let has_left = self.pot(place).is_some_and(|pot| pot.has_left(more));
+        if has_most || program.ranges.is_full() || !has_left {
             return Err(Error::LimitReached);
         }
         let need = Need {
@@ -1446,8 +1696,7 @@ impl<'a> Memory<'a> {
         page: u64,
         wanted: Access,
     ) -> Option<()> {
-        let program = self.program(place)?;
-        if wanted != Access::ReadWrite || program.used >= program.limit {
+        if wanted != Access::ReadWrite || !self.pot(place)?.has_left(1) {
             return None;
         }
         let span = Span {

@@ -1,5 +1,6 @@
 //! Tests of protocol 2 against `docs/spec/process-server.md`. The numbers here are those
-//! of the page, and not the constants of the crate.
+//! of the page, and not the constants of the crate. The operations from 57 on are on
+//! `docs/spec/copies.md`.
 #![expect(clippy::unwrap_used, reason = "a helper that fails must stop the test")]
 
 use std::num::NonZeroU64;
@@ -12,7 +13,7 @@ use protocol::pci::Place;
 use protocol::programs::{
     self, Amount, Answer, ClockRate, Colour, Crash, Ending, FillRange, Interrupt, MessageInterrupt,
     ObjectKind, Overview, Permission, PortRange, PowerOff, Priority, ProgramNote, ProgramState,
-    Request, Screen, SourceAddress, StartAddress, TimeNote, VERSION,
+    Recipients, Request, Screen, Signal, SignalSet, SourceAddress, StartAddress, TimeNote, VERSION,
 };
 use protocol::{Argument, Error, Failure, Message, Name, ProgramNumber, TypedAnswer, TypedRequest};
 
@@ -56,8 +57,18 @@ const KERNEL_TEXT: u64 = 0x2_0035;
 const GIVE_MORE_PORTS: u64 = 0x2_0036;
 const BOOT_DISK: u64 = 0x2_0037;
 const MAY_CONNECT: u64 = 0x2_0038;
+const ALLOW_COPIES: u64 = 0x2_0039;
+const CREATE_HERE: u64 = 0x2_003a;
+const COPY: u64 = 0x2_003b;
+const BECOME: u64 = 0x2_003c;
+const WAIT_NOW: u64 = 0x2_003d;
+const HANDLE: u64 = 0x2_003e;
+const SEND_SIGNAL: u64 = 0x2_003f;
+const NEXT_SIGNAL: u64 = 0x2_0040;
+const SET_GROUP: u64 = 0x2_0041;
+const GROUP_OF: u64 = 0x2_0042;
 
-const LABELS: [u64; 40] = [
+const LABELS: [u64; 50] = [
     DESCRIBE,
     CREATE,
     FILL,
@@ -98,6 +109,16 @@ const LABELS: [u64; 40] = [
     GIVE_MORE_PORTS,
     BOOT_DISK,
     MAY_CONNECT,
+    ALLOW_COPIES,
+    CREATE_HERE,
+    COPY,
+    BECOME,
+    WAIT_NOW,
+    HANDLE,
+    SEND_SIGNAL,
+    NEXT_SIGNAL,
+    SET_GROUP,
+    GROUP_OF,
 ];
 
 /// The part that is free for `map`.
@@ -123,6 +144,9 @@ const DEVICE_END: u64 = 1 << 47;
 const READ_WRITE: u64 = 3 << 32;
 
 const SLOT: SlotName = SlotName::own(9);
+
+/// Signal 9 in a set: "bit `n` − 1 stands for signal `n`".
+const KILL: u64 = 1 << 8;
 
 fn message(label: u64, words: [u64; 4]) -> Message {
     Message {
@@ -243,7 +267,10 @@ fn expected_error(message: &Message) -> Option<Error> {
         GIVE_MORE_PORTS => 3,
         CREATE | BEGIN | OFFER | CONNECT | CONNECT_LATER | GIVE_PORTS | GIVE_MEMORY => 3,
         GIVE_INTERRUPT | GIVE_SHARE | GIVE_DEVICE => 2,
-        FILL | ALLOW | SET_NAME | MAY_CONNECT => 4,
+        FILL | ALLOW | SET_NAME | MAY_CONNECT | BECOME => 4,
+        SEND_SIGNAL => 3,
+        CREATE_HERE | COPY | WAIT_NOW | HANDLE | SET_GROUP => 2,
+        ALLOW_COPIES | NEXT_SIGNAL | GROUP_OF => 1,
         _ => return Some(Error::UnknownOperation),
     };
     if words[used..].iter().any(|word| *word != 0) {
@@ -288,6 +315,16 @@ fn expected_error(message: &Message) -> Option<Error> {
             ),
         ]),
         SET_NAME | MAY_CONNECT => first_wrong(&[(2, is_name(&words[1..]))]),
+        CREATE_HERE => first_wrong(&[(1, first <= 62), (2, second <= 1)]),
+        COPY => first_wrong(&[(2, first != 0 || second == 0)]),
+        BECOME => first_wrong(&[(2, second < END)]),
+        WAIT_NOW => first_wrong(&[(2, second <= 1)]),
+        // In the order of the list of `send_signal`, which names word 1 last.
+        SEND_SIGNAL => first_wrong(&[
+            (2, second <= 64),
+            (3, third <= 2),
+            (1, third != 2 || first == 0),
+        ]),
         _ => None,
     };
     argument.map(wrong)
@@ -303,7 +340,16 @@ fn check(label: u64, words: [u64; 4]) {
         if let Ok(request) = request {
             // Only `listen` asks for a capability. For all others, it is ignored.
             let again = if label == LISTEN { sent } else { without };
-            assert_eq!(request.encode(), again);
+            // "Bit 8, for signal 9, is ignored" in `handle` and `become`, so it need not
+            // come back.
+            let mut ignored = again;
+            match label {
+                HANDLE => ignored.words[0] &= !KILL,
+                BECOME => ignored.words[3] &= !KILL,
+                _ => {}
+            }
+            let found = request.encode();
+            assert!(found == again || found == ignored, "{found:x?}");
         }
     }
 }
@@ -327,14 +373,42 @@ fn is_answer(request: &Message, answer: &Message) -> bool {
     let is_other = (2..=HIGHEST).contains(&first);
     let (used, right) = match request.label {
         DESCRIBE => (2, first == 2 && second != 0),
-        CREATE => (1, is_other),
-        EXIT => (0, false),
-        WAIT => {
+        CREATE | CREATE_HERE => (1, is_other),
+        // "On success, there is no answer."
+        EXIT | BECOME => (0, false),
+        COPY => {
+            let wanted = request.words[0];
+            (2, is_other && (wanted == 0 || wanted == first))
+        }
+        HANDLE => (1, first & KILL == 0),
+        SEND_SIGNAL => (1, true),
+        NEXT_SIGNAL => {
+            // "The lowest signal of this set that waits, or 0", and "all others".
+            let asked = request.words[0];
+            let right = match first {
+                0 => second & asked == 0,
+                1..=64 => {
+                    let bit = 1 << (first - 1);
+                    asked & bit != 0 && second & bit == 0 && second & asked & (bit - 1) == 0
+                }
+                _ => false,
+            };
+            (2, right)
+        }
+        GROUP_OF => (
+            2,
+            (1..=HIGHEST).contains(&first) && (1..=HIGHEST).contains(&second),
+        ),
+        WAIT | WAIT_NOW => {
             let wanted = request.words[0];
             let fault = second / 256;
             let ending = match second {
                 0 => fourth == 0,
                 1 => third == 0 && fourth == 0,
+                // The number of a signal is where the fault of a crash is.
+                _ if second % 256 == 3 => {
+                    (1..=64).contains(&fault) && fault != 17 && third == 0 && fourth == 0
+                }
                 _ => second % 256 == 2 && fault < 256 && (fault == 14 || third == 0),
             };
             (4, is_other && (wanted == 0 || wanted == first) && ending)
@@ -512,6 +586,68 @@ fn give_memory(program: u64, address: u64, pages: u64) -> Request {
     Request::GiveMemory {
         program,
         range: DeviceRange::new(address, pages).unwrap(),
+    }
+}
+
+fn create_here(priority: u64, avx512: bool) -> Request {
+    Request::CreateHere {
+        priority: Priority::new(priority).unwrap(),
+        avx512,
+    }
+}
+
+/// `copy` with these two words, where 0 as the program begins a copy.
+fn copy(program: u64, address: u64) -> Request {
+    Request::Copy {
+        begun: NonZeroU64::new(program).map(|program| (program, address)),
+    }
+}
+
+fn become_it(program: u64, start: u64, argument: u64, signals: u64) -> Request {
+    Request::Become {
+        program,
+        start: StartAddress::new(start).unwrap(),
+        argument,
+        signals: SignalSet(signals),
+    }
+}
+
+fn wait_now(program: u64, keep: bool) -> Request {
+    Request::WaitNow {
+        program: NonZeroU64::new(program),
+        keep,
+    }
+}
+
+fn handle(signals: u64, program: u64) -> Request {
+    Request::Handle {
+        signals: SignalSet(signals),
+        program: NonZeroU64::new(program),
+    }
+}
+
+/// `send_signal`, where 0 as the signal sends none.
+fn send_signal(to: Recipients, signal: u64) -> Request {
+    Request::SendSignal {
+        to,
+        signal: Signal::new(signal),
+    }
+}
+
+fn next_signal(of: u64) -> Request {
+    Request::NextSignal { of: SignalSet(of) }
+}
+
+fn set_group(program: u64, group: u64) -> Request {
+    Request::SetGroup {
+        program: NonZeroU64::new(program),
+        group: NonZeroU64::new(group),
+    }
+}
+
+fn group_of(program: u64) -> Request {
+    Request::GroupOf {
+        program: NonZeroU64::new(program),
     }
 }
 
@@ -773,6 +909,79 @@ fn requests() -> Vec<(Request, Message)> {
             [u64::MAX, first, second, third],
         ),
         (Request::BootDisk, BOOT_DISK, [0; 4]),
+        (Request::AllowCopies { program: 0 }, ALLOW_COPIES, [0; 4]),
+        (
+            Request::AllowCopies { program: u64::MAX },
+            ALLOW_COPIES,
+            [u64::MAX, 0, 0, 0],
+        ),
+        // Step 6 of the example of `copies.md`.
+        (create_here(20, false), CREATE_HERE, [20, 0, 0, 0]),
+        (create_here(0, false), CREATE_HERE, [0; 4]),
+        (create_here(62, true), CREATE_HERE, [62, 1, 0, 0]),
+        // Steps 2 and 3.
+        (copy(0, 0), COPY, [0; 4]),
+        (copy(32, START), COPY, [32, START, 0, 0]),
+        (copy(u64::MAX, u64::MAX), COPY, [u64::MAX, u64::MAX, 0, 0]),
+        (copy(1, 0), COPY, [1, 0, 0, 0]),
+        // Step 7.
+        (
+            become_it(33, START, 7, 1 << 16),
+            BECOME,
+            [33, START, 7, 1 << 16],
+        ),
+        (become_it(0, 0, 0, 0), BECOME, [0; 4]),
+        (
+            become_it(u64::MAX, END - 1, u64::MAX, !KILL),
+            BECOME,
+            [u64::MAX, END - 1, u64::MAX, !KILL],
+        ),
+        // Step 12.
+        (wait_now(0, false), WAIT_NOW, [0; 4]),
+        (wait_now(32, true), WAIT_NOW, [32, 1, 0, 0]),
+        (wait_now(u64::MAX, false), WAIT_NOW, [u64::MAX, 0, 0, 0]),
+        // Step 1.
+        (handle(0x1_0002, 0), HANDLE, [0x1_0002, 0, 0, 0]),
+        (handle(0, 0), HANDLE, [0; 4]),
+        (handle(!KILL, u64::MAX), HANDLE, [!KILL, u64::MAX, 0, 0]),
+        // Step 8.
+        (
+            send_signal(Recipients::Group(31), 2),
+            SEND_SIGNAL,
+            [31, 2, 1, 0],
+        ),
+        (
+            send_signal(Recipients::Program(31), 2),
+            SEND_SIGNAL,
+            [31, 2, 0, 0],
+        ),
+        (send_signal(Recipients::Program(0), 0), SEND_SIGNAL, [0; 4]),
+        (
+            send_signal(Recipients::Program(u64::MAX), 64),
+            SEND_SIGNAL,
+            [u64::MAX, 64, 0, 0],
+        ),
+        (
+            send_signal(Recipients::Group(u64::MAX), 1),
+            SEND_SIGNAL,
+            [u64::MAX, 1, 1, 0],
+        ),
+        (send_signal(Recipients::Pot, 9), SEND_SIGNAL, [0, 9, 2, 0]),
+        (send_signal(Recipients::Pot, 0), SEND_SIGNAL, [0, 0, 2, 0]),
+        // Step 10.
+        (next_signal(0x1_0002), NEXT_SIGNAL, [0x1_0002, 0, 0, 0]),
+        (next_signal(0), NEXT_SIGNAL, [0; 4]),
+        (next_signal(u64::MAX), NEXT_SIGNAL, [u64::MAX, 0, 0, 0]),
+        (set_group(0, 0), SET_GROUP, [0; 4]),
+        (set_group(32, 31), SET_GROUP, [32, 31, 0, 0]),
+        (
+            set_group(u64::MAX, u64::MAX),
+            SET_GROUP,
+            [u64::MAX, u64::MAX, 0, 0],
+        ),
+        (group_of(0), GROUP_OF, [0; 4]),
+        (group_of(31), GROUP_OF, [31, 0, 0, 0]),
+        (group_of(u64::MAX), GROUP_OF, [u64::MAX, 0, 0, 0]),
     ]
     .into_iter()
     .map(|(request, label, words)| (request, message(label, words)))
@@ -805,7 +1014,7 @@ fn every_request_of_the_page_has_its_numbers() {
 
 #[test]
 fn the_constants_are_those_of_the_page() {
-    assert_eq!((programs::NUMBER.get(), VERSION.get()), (2, 9));
+    assert_eq!((programs::NUMBER.get(), VERSION.get()), (2, 10));
     let operations = [
         programs::CREATE,
         programs::FILL,
@@ -846,9 +1055,19 @@ fn the_constants_are_those_of_the_page() {
         programs::GIVE_MORE_PORTS,
         programs::BOOT_DISK,
         programs::MAY_CONNECT,
+        programs::ALLOW_COPIES,
+        programs::CREATE_HERE,
+        programs::COPY,
+        programs::BECOME,
+        programs::WAIT_NOW,
+        programs::HANDLE,
+        programs::SEND_SIGNAL,
+        programs::NEXT_SIGNAL,
+        programs::SET_GROUP,
+        programs::GROUP_OF,
     ];
     // There are no operations 30 and 44.
-    let numbers = (16..=29).chain(31..=43).chain(45..=56);
+    let numbers = (16..=29).chain(31..=43).chain(45..=66);
     assert!(operations.into_iter().eq(numbers));
     assert_eq!(programs::ROOT_SLOT.raw(), 1);
     assert_eq!(programs::PORTS_SLOT.raw(), 2);
@@ -868,7 +1087,7 @@ fn the_constants_are_those_of_the_page() {
     assert_eq!(programs::MAX_SERVICES, 4);
     assert_eq!(programs::MAX_OBJECTS, 32);
     assert_eq!(programs::MAX_CONNECTIONS, 32);
-    assert_eq!(programs::MAX_WATCHED, 128);
+    assert_eq!(programs::MAX_WATCHED, 256);
     assert_eq!(programs::MAX_DEVICE_GRANTS, 8);
     assert_eq!(programs::MAX_DEVICE_PROGRAMS, 32);
     assert_eq!(programs::DEVICE_COST, 12);
@@ -997,6 +1216,21 @@ fn every_wrong_value_gives_its_number() {
         check_word(label, valid_set_name, 3, &[0x61, u64::MAX], 2);
     }
 
+    let valid_here = [20, 0, 0, 0];
+    check_word(CREATE_HERE, valid_here, 0, &[63, 64, 1 << 32, u64::MAX], 1);
+    check_word(CREATE_HERE, valid_here, 1, &[2, 3, 1 << 32, u64::MAX], 2);
+    check_word(COPY, [0; 4], 1, &[1, START, u64::MAX], 2);
+    let valid_become = [33, START, 7, 1 << 16];
+    check_word(BECOME, valid_become, 1, &[END, END + 1, u64::MAX], 2);
+    check_word(WAIT_NOW, [32, 0, 0, 0], 1, &[2, 3, 1 << 32, u64::MAX], 2);
+    let valid_send = [31, 2, 1, 0];
+    let no_signals = [65, 66, 256 + 2, (1 << 32) + 2, u64::MAX];
+    check_word(SEND_SIGNAL, valid_send, 1, &no_signals, 2);
+    let no_kinds = [3, 4, 256, (1 << 32) + 1, u64::MAX];
+    check_word(SEND_SIGNAL, valid_send, 2, &no_kinds, 3);
+    // For the whole pot, no program is named.
+    check_word(SEND_SIGNAL, [0, 2, 2, 0], 0, &[1, 31, u64::MAX], 1);
+
     for (label, valid, unused) in [
         (DESCRIBE, [0; 4], 0..4),
         (CREATE, valid_create, 3..4),
@@ -1033,6 +1267,15 @@ fn every_wrong_value_gives_its_number() {
         (MEMORY, [0; 4], 0..4),
         (CLOCK_RATE, [0; 4], 0..4),
         (CREATOR, [2, 0, 0, 0], 1..4),
+        (ALLOW_COPIES, [2, 0, 0, 0], 1..4),
+        (CREATE_HERE, valid_here, 2..4),
+        (COPY, [0; 4], 2..4),
+        (WAIT_NOW, [0; 4], 2..4),
+        (HANDLE, [0; 4], 2..4),
+        (SEND_SIGNAL, valid_send, 3..4),
+        (NEXT_SIGNAL, [0; 4], 1..4),
+        (SET_GROUP, [0; 4], 2..4),
+        (GROUP_OF, [0; 4], 1..4),
     ] {
         for position in unused {
             check_word(label, valid, position, &[1, 1 << 63, u64::MAX], 0);
@@ -1124,6 +1367,14 @@ fn the_first_of_two_errors_counts() {
         (GIVE_MEMORY, [2, 1, 0, 1], 0),
         (GIVE_MEMORY, [2, DEVICE_END, 1, 0], 2),
         (GIVE_MEMORY, [2, DEVICE_END - 0x1000, 2, 0], 3),
+        (CREATE_HERE, [63, 2, 0, 0], 1),
+        (CREATE_HERE, [63, 2, 1, 0], 0),
+        (COPY, [0, 1, 1, 0], 0),
+        (BECOME, [0, END, 0, u64::MAX], 2),
+        (WAIT_NOW, [0, 2, 0, 1], 0),
+        (SEND_SIGNAL, [0, 65, 3, 0], 2),
+        (SEND_SIGNAL, [5, 65, 2, 0], 2),
+        (SEND_SIGNAL, [5, 65, 2, 1], 0),
         // Without the capability as well.
         (LISTEN, [0, 0, 0, 1], 0),
     ] {
@@ -1217,7 +1468,7 @@ fn every_answer_of_the_page_has_its_numbers() {
         (
             Request::Describe,
             Answer::Describe { version: VERSION },
-            without([2, 9, 0, 0]),
+            without([2, 10, 0, 0]),
         ),
         // Steps 1 and 4 of the example.
         (create(1000, 10, false), created(2), without([2, 0, 0, 0])),
@@ -1530,6 +1781,124 @@ fn every_answer_of_the_page_has_its_numbers() {
             Answer::BootDisk { id: [0; 2] },
             without([0; 4]),
         ),
+        // The example of `copies.md`, step by step.
+        (
+            handle(0x1_0002, 0),
+            Answer::Handle {
+                before: SignalSet::EMPTY,
+            },
+            without([0; 4]),
+        ),
+        (
+            copy(0, 0),
+            Answer::Copy {
+                program: number(32),
+                next: NonZeroU64::new(START),
+            },
+            without([32, START, 0, 0]),
+        ),
+        (
+            copy(32, START),
+            Answer::Copy {
+                program: number(32),
+                next: None,
+            },
+            without([32, 0, 0, 0]),
+        ),
+        (
+            create_here(20, false),
+            Answer::CreateHere {
+                program: number(33),
+            },
+            without([33, 0, 0, 0]),
+        ),
+        (
+            send_signal(Recipients::Group(31), 2),
+            Answer::SendSignal { programs: 2 },
+            without([2, 0, 0, 0]),
+        ),
+        (
+            next_signal(0x1_0002),
+            Answer::NextSignal {
+                signal: Signal::new(2),
+                others: SignalSet(1 << 16),
+            },
+            without([2, 1 << 16, 0, 0]),
+        ),
+        (
+            next_signal(0x1_0002),
+            Answer::NextSignal {
+                signal: Signal::new(17),
+                others: SignalSet::EMPTY,
+            },
+            without([17, 0, 0, 0]),
+        ),
+        (
+            wait_now(0, false),
+            Answer::WaitNow {
+                program: number(32),
+                ending: Ending::Signalled(Signal::new(2).unwrap()),
+            },
+            without([32, 515, 0, 0]),
+        ),
+        // The other operations of the page.
+        (
+            Request::AllowCopies { program: 2 },
+            Answer::AllowCopies,
+            without([0; 4]),
+        ),
+        (
+            wait_now(2, true),
+            Answer::WaitNow {
+                program: number(2),
+                ending: crash(14, 8),
+            },
+            without([2, 0xe02, 8, 0x1_2345]),
+        ),
+        (
+            wait(2),
+            ended(2, Ending::Signalled(Signal::new(64).unwrap())),
+            without([2, 0x4003, 0, 0]),
+        ),
+        (
+            handle(0, 33),
+            Answer::Handle {
+                before: SignalSet(!KILL),
+            },
+            without([!KILL, 0, 0, 0]),
+        ),
+        // "If it is alone there, the answer is 0 programs."
+        (
+            send_signal(Recipients::Pot, 2),
+            Answer::SendSignal { programs: 0 },
+            without([0; 4]),
+        ),
+        // Nothing of the set waits, and all others stay.
+        (
+            next_signal(0),
+            Answer::NextSignal {
+                signal: None,
+                others: SignalSet(0x1_0002),
+            },
+            without([0, 0x1_0002, 0, 0]),
+        ),
+        (set_group(32, 31), Answer::SetGroup, without([0; 4])),
+        (
+            group_of(32),
+            Answer::GroupOf {
+                group: number(31),
+                first: number(31),
+            },
+            without([31, 31, 0, 0]),
+        ),
+        (
+            group_of(0),
+            Answer::GroupOf {
+                group: number(1),
+                first: number(HIGHEST),
+            },
+            without([1, HIGHEST, 0, 0]),
+        ),
     ] {
         assert_eq!(answer.encode(), sent);
         assert_eq!(Answer::decode(&request, &sent), Ok(answer));
@@ -1539,7 +1908,13 @@ fn every_answer_of_the_page_has_its_numbers() {
 #[test]
 fn every_request_can_get_an_error() {
     for (request, _) in requests() {
-        for error in [Error::Gone, Error::NotFound, wrong(0), wrong(5)] {
+        for error in [
+            Error::Gone,
+            Error::NotFound,
+            Error::NotYet,
+            wrong(0),
+            wrong(5),
+        ] {
             let refused = Answer::decode(&request, &error.encode());
             assert_eq!(refused, Err(Failure::Error(error)));
         }
@@ -1676,6 +2051,31 @@ fn a_number_that_does_not_fit_means_that_nobody_knows_how_to_switch_off() {
     assert_eq!(PowerOff::from_boot(&zero).unwrap().words()[2], 0xb2);
 }
 
+/// "The lowest signal of this set that waits, or 0", and "the set of all others".
+#[test]
+fn next_signal_answers_with_the_lowest_and_all_others() {
+    let request = next_signal(0x1_0002);
+    for words in [
+        // The signal that is returned is among the others.
+        [2, 2, 0, 0],
+        // A lower one of the set waits.
+        [17, 2, 0, 0],
+        // None is returned, but one of the set waits.
+        [0, 2, 0, 0],
+    ] {
+        let decoded = Answer::decode(&request, &message(0, words));
+        assert_eq!(decoded, Err(Failure::Malformed), "{words:?}");
+    }
+}
+
+#[test]
+fn nothing_reports_that_become_has_succeeded() {
+    let request = become_it(33, START, 0, 0);
+    let decode = |words| Answer::decode(&request, &message(0, words));
+    assert_eq!(decode([0; 4]), Err(Failure::Malformed));
+    assert_eq!(decode([33, 0, 0, 0]), Err(Failure::Malformed));
+}
+
 #[test]
 fn nothing_reports_that_exit_has_succeeded() {
     let exit = Request::Exit { code: 0 };
@@ -1687,7 +2087,22 @@ fn nothing_reports_that_exit_has_succeeded() {
 #[test]
 fn an_answer_that_breaks_the_protocol_is_malformed() {
     // More values for `how` than the other words need.
-    let hows = [0, 1, 2, 3, 0x102, 0xe02, 0xff02, 0x1_0002, u64::MAX];
+    let hows = [
+        0,
+        1,
+        2,
+        3,
+        0x102,
+        0xe02,
+        0xff02,
+        0x1_0002,
+        0x103,
+        0x903,
+        0x1103,
+        0x4003,
+        0x4103,
+        u64::MAX,
+    ];
     let requests = requests();
     // These use the words 3 and 4 too. Their answers depend little on the request.
     let long = [
@@ -1711,7 +2126,7 @@ fn an_answer_that_breaks_the_protocol_is_malformed() {
         }
         for (typed, request) in &requests {
             check_answer(typed, request, words);
-            if request.label == WAIT {
+            if request.label == WAIT || request.label == WAIT_NOW {
                 for how in hows {
                     check_answer(typed, request, [words[0], how, words[2], words[3]]);
                 }
@@ -1729,7 +2144,7 @@ proptest! {
 
     #[test]
     fn random_messages_are_checked_like_the_page(
-        label in prop_oneof![9 => 0x2_0000..0x2_0039_u64, 1 => any::<u64>()],
+        label in prop_oneof![9 => 0x2_0000..0x2_0044_u64, 1 => any::<u64>()],
         first in any_word(),
         second in any_word(),
         third in any_word(),
@@ -1743,13 +2158,20 @@ proptest! {
         check(SET_NAME, [first, second, third, fourth]);
         check(MAY_CONNECT, [first, second, third, fourth]);
         check(GIVE_MEMORY, [first, second, third, 0]);
+        check(BECOME, [first, second, third, fourth]);
+        check(SEND_SIGNAL, [first, second % 70, third % 4, 0]);
     }
 
     #[test]
     fn random_answers_are_checked_like_the_page(
         which in any::<proptest::sample::Index>(),
         first in prop_oneof![0..5_u64, any::<u64>()],
-        second in prop_oneof![0..3_u64, (0..300_u64).prop_map(|fault| 2 + 256 * fault)],
+        second in prop_oneof![
+            0..3_u64,
+            (0..300_u64).prop_map(|fault| 2 + 256 * fault),
+            (0..70_u64).prop_map(|signal| 3 + 256 * signal),
+            any::<u64>(),
+        ],
         third in prop_oneof![Just(0_u64), 0..100_u64, any::<u64>()],
         fourth in prop_oneof![Just(0_u64), 1..100_u64, any::<u64>()],
         label in prop_oneof![1..12_u64, any::<u64>()],

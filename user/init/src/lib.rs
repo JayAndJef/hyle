@@ -1322,6 +1322,7 @@ fn describe(ending: Ending) -> String {
     match ending {
         Ending::Exited { code } => format!("ended with {code}"),
         Ending::Stopped => String::from("been stopped"),
+        Ending::Signalled(signal) => format!("been ended by the signal {}", signal.get()),
         Ending::Crashed(crash) => {
             let place = crash.instruction();
             let fault = crash.fault();

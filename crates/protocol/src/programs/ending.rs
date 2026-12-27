@@ -1,5 +1,7 @@
 //! How a program has ended.
 
+use super::Signal;
+
 /// The value of `how` for a program that has called `exit`.
 const EXITED: u64 = 0;
 
@@ -9,7 +11,10 @@ const STOPPED: u64 = 1;
 /// The lowest 8 bits of `how` for a program that has crashed.
 const CRASHED: u64 = 2;
 
-/// Where the number of the fault starts in `how`.
+/// The lowest 8 bits of `how` for a program that a signal has ended.
+const SIGNALLED: u64 = 3;
+
+/// Where the number of the fault or the signal starts in `how`.
 const FAULT_SHIFT: u32 = 8;
 
 /// How a program has ended, as the last three words of the answer to
@@ -17,7 +22,7 @@ const FAULT_SHIFT: u32 = 8;
 ///
 /// # Examples
 /// ```
-/// use protocol::programs::{Crash, Ending};
+/// use protocol::programs::{Crash, Ending, Signal};
 ///
 /// assert_eq!(Ending::Exited { code: 42 }.words(), [0, 42, 0]);
 ///
@@ -26,6 +31,8 @@ const FAULT_SHIFT: u32 = 8;
 /// let words = Ending::Crashed(crash).words();
 /// assert_eq!(words, [2 + 256 * 14, 8, 0x1_2345]);
 /// assert_eq!(Ending::from_words(words), Some(Ending::Crashed(crash)));
+///
+/// assert_eq!(Ending::Signalled(Signal::KILL).words(), [3 + 256 * 9, 0, 0]);
 ///
 /// // Only `exit` has a code.
 /// assert_eq!(Ending::from_words([1, 42, 0]), None);
@@ -41,6 +48,8 @@ pub enum Ending {
     Stopped,
     /// It has caused a fault.
     Crashed(Crash),
+    /// It has got a signal that it does not handle.
+    Signalled(Signal),
 }
 
 impl Ending {
@@ -54,6 +63,7 @@ impl Ending {
                 let how = CRASHED | (u64::from(crash.fault) << FAULT_SHIFT);
                 [how, crash.address, crash.instruction]
             }
+            Self::Signalled(signal) => [SIGNALLED | (signal.get() << FAULT_SHIFT), 0, 0],
         }
     }
 
@@ -67,6 +77,12 @@ impl Ending {
             [how, address, instruction] if how & 0xff == CRASHED => {
                 let fault = u8::try_from(how >> FAULT_SHIFT).ok()?;
                 Crash::new(fault, address, instruction).map(Self::Crashed)
+            }
+            [how, 0, 0] if how & 0xff == SIGNALLED => {
+                // This one never ends a program.
+                let signal =
+                    Signal::new(how >> FAULT_SHIFT).filter(|signal| *signal != Signal::CHILD);
+                signal.map(Self::Signalled)
             }
             _ => None,
         }

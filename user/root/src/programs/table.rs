@@ -8,17 +8,19 @@
 //! | A creator | Its programs: those that are not gone yet, and those that have a result |
 //! | A server | The connections of its clients |
 //! | A program | Everybody who watches it |
+//! | The first program of a pot | All programs of the pot |
 //!
 //! One more list leads to all programs that may use device memory. Only `init` can add one.
 //!
-//! Three short lists hold one number for each place or service: the numbers of all programs,
-//! the services, and the programs that wait for a service. The last two are in the order of
-//! the names, so a name is found in at most 14 steps.
+//! Four short lists hold one number for each place or service: the numbers of all programs, their
+//! groups, the services, and the programs that wait for a service. The last two are in the order
+//! of the names, so a name is found in at most 14 steps.
 
 use protocol::memory::{DeviceRange, Limit};
 use protocol::programs::{
     Ending, Interrupt, MAX_CONNECTIONS, MAX_DEVICE_GRANTS, MAX_INTERRUPTS, MAX_NAMES, MAX_OBJECTS,
-    MAX_SERVICES, MAX_WATCHED, MORE_PORTS_SLOTS, Permission, Priority,
+    MAX_POT, MAX_SERVICES, MAX_WATCHED, MORE_PORTS_SLOTS, Permission, Priority, SignalSet,
+    StartAddress,
 };
 use protocol::{Error, Name, ProgramNumber};
 
@@ -46,6 +48,9 @@ const CONNECTIONS: usize = length(MAX_CONNECTIONS);
 
 /// How many programs a program can watch.
 const WATCHED: usize = length(MAX_WATCHED);
+
+/// How many programs a pot can have.
+const POT: usize = length(MAX_POT);
 
 /// How far a program has come in its life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +84,20 @@ pub(super) enum Phase {
     Memory,
     /// Those who watch it have to hear of its end.
     Watchers,
+}
+
+/// What takes the place of a program after `become`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Replacement {
+    /// Where the new program is. It is hidden.
+    pub(super) new: Place,
+    /// Where its first instruction is.
+    pub(super) start: StartAddress,
+    /// What `rdi` holds at the start.
+    pub(super) argument: u64,
+    /// What comes next: [`Phase::Capabilities`], [`Phase::Memory`] or [`Phase::Watchers`], which
+    /// is about those who watch the new one.
+    pub(super) phase: Phase,
 }
 
 /// What a program waits for, whose request is kept.
@@ -140,14 +159,14 @@ impl Watched {
     };
 }
 
-/// What the process server knows about one program. It takes about 4 KiB.
+/// What the process server knows about one program. It takes about 8 KiB.
 #[derive(Clone, Copy, Debug)]
 pub struct Program {
     /// Its number.
     pub(super) number: ProgramNumber,
     /// The program that has created it, which is always there. `init` has none.
     pub(super) creator: Option<Place>,
-    /// How many Pages it may have.
+    /// How many Pages its pot may have. This only means something for the first program there.
     pub(super) limit: Limit,
     /// The priority of its Thread.
     pub(super) priority: Priority,
@@ -169,8 +188,30 @@ pub struct Program {
     pub(super) begun: usize,
     /// While its programs are being stopped: the next one to look at.
     pub(super) next_child: Option<Place>,
-    /// Its neighbours in one of the two lists of programs that are ending.
+    /// Its neighbours in one of the two lists of programs that are ending. One that is being
+    /// replaced is in the second list too.
     queue: Links,
+
+    /// The first program of its pot, which is often itself.
+    pub(super) first: Place,
+    /// If it is the first one: all programs of the pot, also itself.
+    members: Chain,
+    /// Its neighbours in that list.
+    potmates: Links,
+    /// Whether it may copy and replace itself.
+    pub(super) may_copy: bool,
+    /// Whether its Thread can use AVX-512.
+    pub(super) avx512: bool,
+    /// If it is a copy that is not complete: the next Page to copy.
+    pub(super) copying: Option<u64>,
+    /// What takes its place at the moment. It has no Thread then.
+    pub(super) replacement: Option<Replacement>,
+    /// Whether it is about to take the place of its creator, and has lost its number.
+    pub(super) is_hidden: bool,
+    /// Which signals it handles. Never the one that always ends a program.
+    pub(super) handled: SignalSet,
+    /// Which signals wait for it. If it runs, it handles all of them.
+    pub(super) pending: SignalSet,
 
     /// What it may connect to and offer.
     pub(super) names: [Option<Allowed>; length(MAX_NAMES)],
@@ -184,6 +225,8 @@ pub struct Program {
     pub(super) clients: Chain,
     /// Whether its Endpoint exists, and with it the capabilities of its clients.
     pub(super) has_endpoint: bool,
+    /// Whether it has its capability for the root program.
+    pub(super) has_root: bool,
     /// Whether it has got ports.
     pub(super) has_ports: bool,
     /// How many other ranges of ports it has got. They lie in a row from the first index on.
@@ -199,6 +242,10 @@ pub struct Program {
     pub(super) may_inspect: bool,
     /// Whether it is untrusted. Its Thread then has its mark in the kernel already.
     pub(super) is_untrusted: bool,
+    /// Whether its creator had no mark when it has begun. If that one gets it later, this program
+    /// can go on without.
+    #[cfg(test)]
+    pub(super) has_begun_in_trust: bool,
     /// The device memory that it may use, in the order in which `init` has permitted it.
     pub(super) grants: [Option<DeviceRange>; length(MAX_DEVICE_GRANTS)],
     /// Its neighbours in the list of all programs with such a permission.
@@ -237,6 +284,16 @@ impl Program {
         begun: 0,
         next_child: None,
         queue: Links::NONE,
+        first: Place::FIRST,
+        members: Chain::EMPTY,
+        potmates: Links::NONE,
+        may_copy: false,
+        avx512: false,
+        copying: None,
+        replacement: None,
+        is_hidden: false,
+        handled: SignalSet::EMPTY,
+        pending: SignalSet::EMPTY,
         names: [None; _],
         services: [None; _],
         announcing: Links::NONE,
@@ -246,6 +303,7 @@ impl Program {
         }; _],
         clients: Chain::EMPTY,
         has_endpoint: false,
+        has_root: false,
         has_ports: false,
         more_ports: 0,
         interrupts: [None; _],
@@ -253,6 +311,8 @@ impl Program {
         share: None,
         may_inspect: false,
         is_untrusted: false,
+        #[cfg(test)]
+        has_begun_in_trust: false,
         grants: [None; _],
         grantees: Links::NONE,
         objects: 0,
@@ -396,6 +456,16 @@ impl Program {
         servers.any(|entry| entry.server == Some(server))
     }
 
+    /// Returns whether it has something that only one program can have, so that it can neither be
+    /// copied nor replaced. Its device and its share are known elsewhere.
+    pub(super) fn is_fixed(&self) -> bool {
+        self.number == ProgramNumber::INIT
+            || self.has_ports
+            || self.interrupts.iter().any(Option::is_some)
+            || self.grants.iter().any(Option::is_some)
+            || self.services.iter().any(Option::is_some)
+    }
+
     /// Returns whether it is ending, and has reached this phase.
     pub(super) fn is_in(&self, phase: Phase) -> bool {
         self.state == State::Ending(phase)
@@ -403,7 +473,7 @@ impl Program {
 }
 
 /// The notes about all programs, as a list by [`Program::siblings`]. Its items are places,
-/// like those of the next three.
+/// like those of the next four.
 struct Siblings<'t>(&'t mut [Program]);
 
 /// The same by [`Program::queue`].
@@ -414,6 +484,9 @@ pub(super) struct Announcing<'t>(&'t mut [Program]);
 
 /// The same by [`Program::grantees`].
 struct Grantees<'t>(&'t mut [Program]);
+
+/// The same by [`Program::potmates`].
+struct Potmates<'t>(&'t mut [Program]);
 
 /// The same by [`Connected::links`]. Its items are the connections of all programs, counted
 /// in a row.
@@ -463,6 +536,12 @@ impl Linked for Announcing<'_> {
 impl Linked for Grantees<'_> {
     fn links(&mut self, item: u32) -> Option<&mut Links> {
         at(self.0, item).map(|program| &mut program.grantees)
+    }
+}
+
+impl Linked for Potmates<'_> {
+    fn links(&mut self, item: u32) -> Option<&mut Links> {
+        at(self.0, item).map(|program| &mut program.potmates)
     }
 }
 
@@ -537,6 +616,8 @@ pub struct Sizes {
     pub programs: usize,
     /// For [`Storage::numbers`].
     pub numbers: usize,
+    /// For [`Storage::groups`].
+    pub groups: usize,
     /// For [`Storage::services`].
     pub services: usize,
     /// For [`Storage::waiting`].
@@ -551,6 +632,7 @@ impl Sizes {
         (1..=PLACES).contains(&places).then_some(Self {
             programs: places,
             numbers: places,
+            groups: places,
             services: places.checked_mul(SERVICES)?,
             waiting: places,
         })
@@ -568,6 +650,7 @@ impl Sizes {
 /// let programs = Programs::new(Storage {
 ///     programs: &mut vec![Program::EMPTY; sizes.programs],
 ///     numbers: &mut vec![0; sizes.numbers],
+///     groups: &mut vec![0; sizes.groups],
 ///     services: &mut vec![0; sizes.services],
 ///     waiting: &mut vec![0; sizes.waiting],
 /// })
@@ -580,6 +663,8 @@ pub struct Storage<'a> {
     pub programs: &'a mut [Program],
     /// One for each place too.
     pub numbers: &'a mut [u64],
+    /// And one more for each place.
+    pub groups: &'a mut [u64],
     /// Four for each place.
     pub services: &'a mut [u16],
     /// One for each place.
@@ -591,8 +676,11 @@ pub struct Storage<'a> {
 pub(super) struct Table<'a> {
     /// One for each place.
     programs: &'a mut [Program],
-    /// The number of the program at each place, or 0. A search looks only at these.
+    /// The number of the program at each place, or 0. A search looks only at these. A hidden
+    /// program has none.
     numbers: &'a mut [u64],
+    /// The group of the program at each place, or 0 as for the numbers.
+    groups: &'a mut [u64],
     /// The places without a program.
     free: Chain,
     /// All services by their names: the place of the server × 4 + the index there.
@@ -629,12 +717,14 @@ impl<'a> Table<'a> {
         let Storage {
             programs,
             numbers,
+            groups,
             services,
             waiting,
         } = storage;
         let found = Sizes {
             programs: programs.len(),
             numbers: numbers.len(),
+            groups: groups.len(),
             services: services.len(),
             waiting: waiting.len(),
         };
@@ -642,6 +732,7 @@ impl<'a> Table<'a> {
             return None;
         }
         numbers.fill(0);
+        groups.fill(0);
         let mut free = Chain::EMPTY;
         for (index, number) in (0..programs.len()).zip(0..) {
             programs.get_mut(index)?.state = State::Free;
@@ -650,6 +741,7 @@ impl<'a> Table<'a> {
         Some(Self {
             programs,
             numbers,
+            groups,
             free,
             services: Sorted::new(services),
             waiting: Sorted::new(waiting),
@@ -693,6 +785,8 @@ impl<'a> Table<'a> {
     /// Notes a new program at the place from [`free`](Self::free). It uses the share of its
     /// creator, which cannot change any more, because only a new program gets one. For the same
     /// reason, it is untrusted if its creator is.
+    ///
+    /// It begins a new pot with this limit.
     pub(super) fn add(
         &mut self,
         number: ProgramNumber,
@@ -700,6 +794,39 @@ impl<'a> Table<'a> {
         limit: Limit,
         priority: Priority,
     ) -> Option<()> {
+        let place = self.enter(number, creator, limit, priority)?;
+        self.join_pot(place, place)
+    }
+
+    /// The same as [`add`](Self::add), but the new program joins the pot of its creator.
+    pub(super) fn add_here(
+        &mut self,
+        number: ProgramNumber,
+        creator: Place,
+        priority: Priority,
+    ) -> Option<()> {
+        let first = self.get(creator)?.first;
+        let place = self.enter(number, Some(creator), LEAST, priority)?;
+        self.join_pot(place, first)
+    }
+
+    /// Puts a program into the pot of the one at `first`.
+    fn join_pot(&mut self, place: Place, first: Place) -> Option<()> {
+        self.get_mut(place)?.first = first;
+        let mut members = self.get(first)?.members;
+        members.push(&mut Potmates(self.programs), place.number());
+        self.get_mut(first)?.members = members;
+        Some(())
+    }
+
+    /// Notes a new program that is in no pot yet, and returns its place.
+    fn enter(
+        &mut self,
+        number: ProgramNumber,
+        creator: Option<Place>,
+        limit: Limit,
+        priority: Priority,
+    ) -> Option<Place> {
         let item = self.free.pop(&mut Siblings(self.programs))?;
         let place = Place::from_number(item)?;
         let above = creator.and_then(|creator| self.get(creator));
@@ -715,13 +842,15 @@ impl<'a> Table<'a> {
         program.priority = priority;
         program.state = State::New;
         program.has_endpoint = true;
+        program.has_root = true;
         *self.numbers.get_mut(place.index())? = number.get();
+        self.set_group(place, number.get());
         if let Some(creator) = creator {
             let mut children = self.get(creator)?.children;
             children.push(&mut Siblings(self.programs), item);
             self.get_mut(creator)?.children = children;
         }
-        Some(())
+        Some(place)
     }
 
     /// Moves a program from the list of those that are not gone yet to the results.
@@ -745,7 +874,10 @@ impl<'a> Table<'a> {
     /// is free afterwards.
     pub(super) fn forget(&mut self, place: Place) -> Option<()> {
         let program = self.get(place)?;
-        let (creator, state) = (program.creator, program.state);
+        let (creator, state, first) = (program.creator, program.state, program.first);
+        let mut members = self.get(first)?.members;
+        members.remove(&mut Potmates(self.programs), place.number());
+        self.get_mut(first)?.members = members;
         if let Some(creator) = creator {
             let Program {
                 mut children,
@@ -764,8 +896,68 @@ impl<'a> Table<'a> {
         }
         self.get_mut(place)?.state = State::Free;
         *self.numbers.get_mut(place.index())? = 0;
+        self.set_group(place, 0);
         self.free.push(&mut Siblings(self.programs), place.number());
         Some(())
+    }
+
+    /// Takes the number of a new program away, because it is about to replace its creator. From
+    /// here on, nobody finds it.
+    pub(super) fn hide(&mut self, place: Place) {
+        if let Some(program) = self.get_mut(place) {
+            program.is_hidden = true;
+        }
+        if let Some(number) = self.numbers.get_mut(place.index()) {
+            *number = 0;
+        }
+        self.set_group(place, 0);
+    }
+
+    /// Returns the first program in the pot of this one.
+    pub(super) fn first_member(&self, place: Place) -> Option<Place> {
+        let first = self.get(self.get(place)?.first)?;
+        Place::from_number(first.members.first()?)
+    }
+
+    /// Returns the program after this one in the list of its pot.
+    pub(super) fn next_member(&self, place: Place) -> Option<Place> {
+        Place::from_number(self.get(place)?.potmates.next()?)
+    }
+
+    /// Returns all programs in the pot of this one, which are at most 64.
+    fn members(&self, place: Place) -> impl Iterator<Item = Place> + '_ {
+        core::iter::successors(self.first_member(place), |member| self.next_member(*member))
+    }
+
+    /// Returns whether no other program can join the pot of this one.
+    pub(super) fn pot_is_full(&self, place: Place) -> bool {
+        self.members(place).count() >= POT
+    }
+
+    /// Returns the group of the program at this place, or 0 if it has none.
+    pub(super) fn group_at(&self, place: Place) -> u64 {
+        self.groups.get(place.index()).copied().unwrap_or(0)
+    }
+
+    /// Puts a program into a group. The caller has checked that all others there are in the same
+    /// pot.
+    pub(super) fn set_group(&mut self, place: Place, group: u64) {
+        if let Some(entry) = self.groups.get_mut(place.index()) {
+            *entry = group;
+        }
+    }
+
+    /// Returns some program of this group. All others are in the same pot.
+    pub(super) fn find_group(&self, group: u64) -> Option<Place> {
+        // The group of a free place is 0.
+        let group = ProgramNumber::new(group)?.get();
+        Place::new(self.groups.iter().position(|found| *found == group)?)
+    }
+
+    /// Returns whether another program in the pot of this one is in this group.
+    pub(super) fn has_other_in_group(&self, place: Place, group: u64) -> bool {
+        let mut members = self.members(place);
+        members.any(|member| member != place && self.group_at(member) == group)
     }
 
     /// Returns the program after this one in the list of its creator.
@@ -831,11 +1023,11 @@ impl<'a> Table<'a> {
     ///
     /// # Errors
     /// - [`Error::NotFound`] if `caller` has not created it.
-    /// - [`Error::NotAllowed`] if it is not new any more.
+    /// - [`Error::NotAllowed`] if it is not new any more, or a copy that is not complete.
     pub(super) fn new_child(&self, caller: Place, number: u64) -> Result<Place, Error> {
         let place = self.child(caller, number)?;
         match self.get(place) {
-            Some(program) if program.state == State::New => Ok(place),
+            Some(program) if program.state == State::New && program.copying.is_none() => Ok(place),
             _ => Err(Error::NotAllowed),
         }
     }
@@ -1028,10 +1220,23 @@ impl<'a> Table<'a> {
         Some(Connection { client, index })
     }
 
+    /// Returns where a program is that the caller may watch: one that it [finds](Others::find), or
+    /// one that a client of the caller has created, also if that is still new.
+    pub(super) fn find_to_watch(&self, caller: Place, number: u64) -> Option<Place> {
+        let known = Others::find(self, caller, number);
+        known.or_else(|| {
+            let place = self.find(number)?;
+            let program = self.get(place)?;
+            let is_there = matches!(program.state, State::New | State::Running);
+            let creator = self.get(program.creator?)?;
+            (is_there && creator.is_connected_to(caller)).then_some(place)
+        })
+    }
+
     /// Notes that a program watches another one.
     ///
     /// # Errors
-    /// [`Error::LimitReached`] if it watches 128, with those that have ended.
+    /// [`Error::LimitReached`] if it watches 256, with those that have ended.
     pub(super) fn add_watch(&mut self, watcher: Place, place: Place) -> Result<(), Error> {
         let number = self.caller(place)?.number;
         let watched = &mut self.caller_mut(watcher)?.watched;
@@ -1124,6 +1329,30 @@ impl Table<'_> {
         Some(self.get(Place::from_number(item)?)?.announcing)
     }
 
+    /// Checks that each program is in the list of its pot, and that nobody is in a group with a
+    /// program of another pot.
+    fn check_pots(&self) {
+        use std::collections::BTreeMap;
+
+        let links = |item: u32| Some(self.programs.get(usize::try_from(item).ok()?)?.potmates);
+        let (mut count, mut groups) = (0, BTreeMap::new());
+        for (first, program) in self.iter() {
+            let members = program.members.items(links);
+            assert!(members.len() <= POT, "too many programs in the pot");
+            assert_eq!(program.first == first, !members.is_empty(), "{first:?}");
+            count += members.len();
+            for member in members.into_iter().filter_map(Place::from_number) {
+                assert_eq!(self.get(member).unwrap().first, first, "{member:?}");
+                let group = self.group_at(member);
+                if group != 0 {
+                    let pot = *groups.entry(group).or_insert(first);
+                    assert_eq!(pot, first, "group {group} is in two pots");
+                }
+            }
+        }
+        assert_eq!(count, self.iter().count(), "somebody is in no pot");
+    }
+
     /// Checks that all lists hold exactly what they should.
     pub(super) fn check(&self) {
         use std::collections::BTreeSet;
@@ -1143,8 +1372,12 @@ impl Table<'_> {
         assert_eq!(places(self.free).len() + used, self.programs.len());
         for (index, number) in self.numbers.iter().enumerate() {
             let program = self.get(Place::new(index).unwrap());
-            assert_eq!(*number, program.map_or(0, |program| program.number.get()));
+            let shown = program.filter(|program| !program.is_hidden);
+            assert_eq!(*number, shown.map_or(0, |program| program.number.get()));
+            let group = self.groups[index];
+            assert_eq!(group != 0, shown.is_some(), "the group at {index}");
         }
+        self.check_pots();
         let numbers: BTreeSet<u64> = self.iter().map(|(_, p)| p.number.get()).collect();
         assert_eq!(numbers.len(), used, "a number is used twice");
 
@@ -1251,7 +1484,6 @@ impl Table<'_> {
 }
 
 impl Others for Table<'_> {
-    /// Also answers for `watch`, which has the same rule.
     fn find(&self, caller: Place, program: u64) -> Option<Place> {
         let place = self.running(program)?;
         let (own, other) = (self.get(caller)?, self.get(place)?);

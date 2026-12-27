@@ -245,6 +245,7 @@ fn run(command: &Command, file: &[u8], word: &str, top: Option<&str>) -> Result<
         Ending::Exited { code } => code,
         Ending::Stopped => 1_000,
         Ending::Crashed(_) => 1_001,
+        Ending::Signalled(_) => 1_002,
     })
 }
 

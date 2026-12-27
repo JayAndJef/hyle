@@ -1,4 +1,5 @@
-//! Random sequences of requests, page faults, new programs and ends, compared with a model.
+//! Random sequences of requests, page faults, new programs, copies, `become` and ends, compared
+//! with a model.
 //!
 //! The model is a map from the addresses of each program to what lies there, and knows
 //! nothing of frames, chunks or PageTables. It counts everything again for each question,
@@ -12,7 +13,11 @@
 //!
 //! - The answer is the one of the model. `OutOfMemory` comes exactly if the RAM that is
 //!   left does not suffice.
-//! - `usage` is what the model counts, for every program.
+//! - `usage` is what the model counts for the pot of each program, and `used_pages` what it
+//!   counts for the program alone. No pot exceeds its limit.
+//! - A copy gets Pages only for those that the original has used, at most 256 for each request.
+//!   How far one request gets is taken from its answer. An error is one only if the rest of the
+//!   copy does not fit.
 //! - Every Page that a program can use is one that the model gives it, with the right access
 //!   and contents. Two addresses lead to the same Page only if the model says so.
 //! - Each program has as many PageTables as the model says.
@@ -43,6 +48,12 @@ use crate::world::*;
 
 /// The places that programs use. The first and the last one that exist are among them.
 const PLACES: [usize; 4] = [0, 1, 64, 127];
+
+/// The places for programs that others make. They use those above too, if they are free.
+const MORE_PLACES: [usize; 3] = [2, 3, 65];
+
+/// The limits of programs that another one creates.
+const CHILD_LIMITS: [u64; 4] = [80, 120, 300, 3000];
 
 /// How many Pages of the archive program 0 gets.
 const ARCHIVE_PAGES: u32 = 3;
@@ -172,11 +183,30 @@ struct Driver {
     ranges: Vec<(Frame, u64)>,
 }
 
+/// A program that has ended and still counts.
+#[derive(Clone, Copy, Debug)]
+struct Ended {
+    /// Its place, which no other program gets until then.
+    place: usize,
+    /// The first program of its pot.
+    pot: usize,
+    /// Who has made it, and can ask for its result.
+    creator: usize,
+}
+
 /// One program.
 #[derive(Clone, Debug, Default)]
 struct Program {
-    /// How many Pages it may have.
+    /// How many Pages its pot may have, if it is the first one of it.
     limit: u64,
+    /// The first program of its pot.
+    pot: usize,
+    /// Who has made it, and with whose family it ends.
+    creator: Option<usize>,
+    /// What counts for the programs that it has started with `create`.
+    given: u64,
+    /// The original, and the Page from which to go on, while it is an incomplete copy.
+    copying: Option<(usize, u64)>,
     /// The Pages of its own ranges, with their access.
     own: BTreeMap<u64, Access>,
     /// Its other ranges.
@@ -240,7 +270,13 @@ impl Program {
         let more_tables = tables(self.pages()).len() as u64 - 3;
         let lent: u64 = self.lent.iter().map(|range| range.count).sum();
         let own = self.own.len() as u64 + self.archive + lent;
-        80 + self.device + own + borrowed.sum::<u64>() + 2 * more_tables
+        80 + self.device + self.given + own + borrowed.sum::<u64>() + 2 * more_tables
+    }
+
+    /// Returns whether it can be copied or replaced, or join others to its pot. Program 0 is
+    /// `init`.
+    fn is_fixed(&self) -> bool {
+        self.device > 0 || !self.devices.is_empty() || !self.lent.is_empty()
     }
 
     /// Returns how many ranges it has.
@@ -328,6 +364,11 @@ struct Model {
     off: Vec<u64>,
     /// Whether the computer has an IOMMU.
     has_iommu: bool,
+    /// The programs of a pot that have ended, and are not out of it yet.
+    ended: Vec<Ended>,
+    /// The creators that can still ask for the result of a program from `create`. 80 Pages
+    /// count for each.
+    waiting: Vec<usize>,
 }
 
 /// How many blocks of each size are free.
@@ -426,7 +467,7 @@ impl Model {
         rooms: u64,
     ) -> Result<(), Error> {
         let borrowed = changed.borrowed.len() as u64;
-        if changed.used() > changed.limit
+        if !self.fits_pot(who, changed)
             || changed.ranges() > MAX_RANGES
             || borrowed > MAX_BORROWED
             || changed.devices.len() as u64 > MAX_DEVICE_RANGES
@@ -440,6 +481,64 @@ impl Model {
         } else {
             Err(Error::OutOfMemory)
         }
+    }
+
+    /// Returns what counts for a pot.
+    fn pot_used(&self, pot: usize) -> u64 {
+        let members = self.programs.values().filter(|p| p.pot == pot);
+        let ended = self.ended.iter().filter(|ended| ended.pot == pot);
+        members.map(Program::used).sum::<u64>() + 80 * ended.count() as u64
+    }
+
+    /// Returns how many Pages are left in a pot.
+    fn pot_left(&self, pot: usize) -> u64 {
+        self.programs[&pot].limit - self.pot_used(pot)
+    }
+
+    /// Returns whether the pot has room if a program becomes like this.
+    fn fits_pot(&self, who: usize, changed: &Program) -> bool {
+        let program = &self.programs[&who];
+        changed.used() <= program.used() + self.pot_left(program.pot)
+    }
+
+    /// Returns whether a program is the only one in its pot.
+    fn is_alone(&self, who: usize) -> bool {
+        let members = self.programs.values().filter(|p| p.pot == who);
+        self.programs[&who].pot == who
+            && members.count() == 1
+            && self.ended.iter().all(|ended| ended.pot != who)
+    }
+
+    /// Returns whether a program can be copied or replaced, or join others to its pot.
+    fn is_free_to_copy(&self, who: usize) -> bool {
+        let program = &self.programs[&who];
+        who != 0
+            && !program.is_fixed()
+            && program.copying.is_none()
+            && self.driver_at(who).is_none()
+    }
+
+    /// Returns whether the program at `from` can be what another one of its pot becomes: a new
+    /// program, which nobody shares with and which has made no programs.
+    fn is_new(&self, from: usize) -> bool {
+        let program = &self.programs[&from];
+        let has_made = self.programs.values().any(|p| p.creator == Some(from))
+            || self.ended.iter().any(|ended| ended.creator == from)
+            || self.waiting.contains(&from);
+        let mut shares = self.shares.iter();
+        let has_shares = shares.any(|s| s.owner == from || s.borrower == from);
+        program.pot != from && program.borrowed.is_empty() && !has_made && !has_shares
+    }
+
+    /// Returns a place for a new program, chosen by a number.
+    fn free_place(&self, choice: u16) -> Option<usize> {
+        let all = PLACES.into_iter().chain(MORE_PLACES);
+        let free: Vec<_> = all
+            .filter(|place| !self.programs.contains_key(place))
+            .filter(|place| self.ended.iter().all(|ended| ended.place != *place))
+            .filter(|place| self.driver_at(*place).is_none())
+            .collect();
+        Some(free[usize::from(choice).checked_rem(free.len())?])
     }
 
     /// Makes a range of a program's own. `first` is `None` if the server chooses.
@@ -545,7 +644,7 @@ impl Model {
         }
         let mut changed = self.programs[&who].clone();
         changed.device = DEVICE;
-        if self.drivers.len() == MAX_DEVICE_PROGRAMS || changed.used() > changed.limit {
+        if self.drivers.len() == MAX_DEVICE_PROGRAMS || !self.fits_pot(who, &changed) {
             return Err(Error::LimitReached);
         }
         if self.has_iommu && device == REFUSED {
@@ -793,7 +892,7 @@ impl Model {
         self.contents.get(&page).copied().unwrap_or(unused)
     }
 
-    /// Ends a program.
+    /// Ends a program, without its family and without its pot.
     fn end(&mut self, who: usize) {
         self.end_shares(|share| share.owner == who || share.borrower == who);
         self.programs.remove(&who);
@@ -813,7 +912,15 @@ impl Model {
         assert_eq!(mapped, ranges.map(|range| range.count).sum::<u64>());
         let mut pages: BTreeMap<Identity, Frame> = BTreeMap::new();
         for (&who, program) in &self.programs {
-            assert_eq!(world.used(who), program.used(), "usage of {who}");
+            assert_eq!(world.own(who), program.used(), "used_pages of {who}");
+            let members = self.programs.values().filter(|p| p.pot == program.pot);
+            let given = members.map(|p| p.given).sum();
+            let (used, limit) = (
+                self.pot_used(program.pot),
+                self.programs[&program.pot].limit,
+            );
+            assert!(used <= limit, "the pot of {who} has too much");
+            assert_eq!(world.usage(who), [used, limit, given], "usage of {who}");
             let count = tables(program.pages()).len();
             assert_eq!(
                 world.fake.table_count(at(who)),
@@ -939,6 +1046,18 @@ enum Kind {
     End,
     /// Ends a program that has RAM for a device.
     EndDriver,
+    /// Makes a program with a limit of its own, which counts for its creator.
+    Spawn,
+    /// Makes a program in the pot of another one.
+    CreateHere,
+    /// Begins a copy, or does the next request of one.
+    Copy,
+    /// Puts a new program in the place of another one of its pot.
+    Become,
+    /// Takes an ended program out of its pot.
+    Leave,
+    /// Asks for the result of a program from `create`.
+    Ask,
 }
 
 /// Chooses a number of Pages: mostly few, and sometimes one around a limit.
@@ -967,6 +1086,12 @@ fn op() -> impl Strategy<Value = Op> {
         4 => Just(Kind::Fill),
         1 => Just(Kind::End),
         2 => Just(Kind::EndDriver),
+        3 => Just(Kind::Spawn),
+        4 => Just(Kind::CreateHere),
+        9 => Just(Kind::Copy),
+        4 => Just(Kind::Become),
+        3 => Just(Kind::Leave),
+        2 => Just(Kind::Ask),
     ];
     let program = || (0..PLACES.len()).prop_map(|index| PLACES[index]);
     let access = prop_oneof![3 => Just(RW), 1 => Just(R), 1 => Just(RX)];
@@ -1092,6 +1217,22 @@ fn step(world: &mut World, model: &mut Model, op: &Op, limits: [u64; 4], marker:
     if let Kind::Create = kind {
         return create(world, model, who, limits);
     }
+    match kind {
+        Kind::Leave => return leave(world, model, address.1),
+        Kind::Ask => return ask(world, model, address.1),
+        Kind::Copy => return copy(world, model, who, second, address.1, marker),
+        Kind::Become => return replace(world, model, address.1),
+        Kind::Spawn => return spawn(world, model, who, address.1, second.1),
+        Kind::CreateHere => {
+            let existing: Vec<_> = model.programs.keys().copied().collect();
+            let Some(index) = usize::from(second.1).checked_rem(existing.len()) else {
+                return;
+            };
+            create_here(world, model, existing[index], address.1);
+            return;
+        }
+        _ => {}
+    }
     // Mostly a program that exists, and for a share the one that it is for.
     let mut who = who;
     if second.0 % 16 != 0 {
@@ -1108,7 +1249,9 @@ fn step(world: &mut World, model: &mut Model, op: &Op, limits: [u64; 4], marker:
             }
             _ => model.programs.keys().copied().collect(),
         };
-        if !existing.is_empty() && (chooses_itself(kind) || !model.programs.contains_key(&who)) {
+        // Sometimes also one of those that are not among the places above.
+        let is_elsewhere = second.0 & 64 != 0 || !model.programs.contains_key(&who);
+        if !existing.is_empty() && (chooses_itself(kind) || is_elsewhere) {
             who = existing[usize::from(second.1) % existing.len()];
         }
     }
@@ -1119,6 +1262,15 @@ fn step(world: &mut World, model: &mut Model, op: &Op, limits: [u64; 4], marker:
         assert_eq!(world.map(who, 0, 1, RW), Err(Error::Gone));
         return;
     }
+    // An incomplete copy gets nothing but more of the copy.
+    let is_copying = |model: &Model, who| {
+        let program = model.programs.get(&who);
+        program.is_some_and(|program| program.copying.is_some())
+    };
+    let is_end = matches!(kind, Kind::End | Kind::EndDriver);
+    if is_copying(model, who) && !is_end {
+        return;
+    }
     // Mostly another program that exists, too.
     let mut other = other;
     let others = model.programs.keys().filter(|&&place| place != who);
@@ -1126,17 +1278,31 @@ fn step(world: &mut World, model: &mut Model, op: &Op, limits: [u64; 4], marker:
     if !others.is_empty() && second.0 % 16 != 2 {
         other = others[usize::from(second.1 / 16) % others.len()];
     }
+    if is_copying(model, other) {
+        return;
+    }
     let first = page(model, who, address);
     // Half of the new ranges are where the server wants them.
     let wanted = (second.0 & 16 != 0).then_some(first);
     let at_address = wanted.map_or(0, |first| first * PAGE_SIZE);
     match kind {
-        Kind::Create | Kind::Off => {}
+        Kind::Create
+        | Kind::Off
+        | Kind::Spawn
+        | Kind::CreateHere
+        | Kind::Copy
+        | Kind::Become
+        | Kind::Leave
+        | Kind::Ask => {}
         Kind::Map if wanted.is_none() || is_valid(first, count) => {
             let expected = model.map(&world.fake, who, wanted, count, access);
             let answer = world.map(who, at_address, count, access);
             assert_eq!(answer, expected.map(|page| page * PAGE_SIZE));
         }
+        // Only a program that is alone in its pot can have something of a device.
+        Kind::MapDevice | Kind::Permit if !model.is_alone(who) => {}
+        // Nothing is permitted to those at the other places.
+        Kind::MapDevice if MORE_PLACES.contains(&who) => {}
         Kind::MapDevice if wanted.is_none() || is_valid(first, count) => {
             let (physical, count) = device(who, (second.0, address.1), count);
             let kind = if access == RW { COMBINE } else { REGISTERS };
@@ -1253,10 +1419,7 @@ fn step(world: &mut World, model: &mut Model, op: &Op, limits: [u64; 4], marker:
             }
         }
         Kind::EndDriver if model.programs[&who].lent.is_empty() => {}
-        Kind::End | Kind::EndDriver => {
-            model.end(who);
-            world.end(who);
-        }
+        Kind::End | Kind::EndDriver => end_family(world, model, who),
         // An address that no request can name.
         _ if !is_valid(first, count) => {
             let answer = world.map(who, first * PAGE_SIZE, count, access);
@@ -1324,6 +1487,9 @@ fn turn_off(world: &mut World, model: &mut Model, (kind, choice): (u8, u16)) {
 fn create(world: &mut World, model: &mut Model, who: usize, limits: [u64; 4]) {
     let index = PLACES.iter().position(|&place| place == who).unwrap();
     let limit = limits[index];
+    if model.ended.iter().any(|ended| ended.place == who) {
+        return;
+    }
     let expected = if model.programs.contains_key(&who) {
         Err(Error::AlreadyExists)
     } else if model.room(&world.fake).fits(1, 5, 66) {
@@ -1337,6 +1503,7 @@ fn create(world: &mut World, model: &mut Model, who: usize, limits: [u64; 4]) {
     }
     let program = Program {
         limit,
+        pot: who,
         ..Program::default()
     };
     model.programs.insert(who, program.clone());
@@ -1357,6 +1524,334 @@ fn create(world: &mut World, model: &mut Model, who: usize, limits: [u64; 4]) {
     }
 }
 
+/// Ends a program with its family, and takes out of the pots and limits what nobody can ask
+/// for any more.
+fn end_family(world: &mut World, model: &mut Model, root: usize) {
+    let mut family = vec![root];
+    let mut next = 0;
+    while let Some(&creator) = family.get(next) {
+        let made = model.programs.iter();
+        let made = made.filter(|(_, program)| program.creator == Some(creator));
+        family.extend(made.map(|(who, _)| *who));
+        next += 1;
+    }
+    // Those that a program has made go first.
+    for who in family.into_iter().rev() {
+        while let Some(index) = model.ended.iter().position(|e| e.creator == who) {
+            let ended = model.ended.remove(index);
+            leave_pot(world, ended.pot);
+        }
+        while let Some(index) = model.waiting.iter().position(|&w| w == who) {
+            model.waiting.remove(index);
+            count_less(world, model, who, 80);
+        }
+        let program = model.programs[&who].clone();
+        assert_eq!(program.given, 0);
+        model.end(who);
+        world.end(who);
+        match program.creator {
+            Some(creator) if program.pot != who => {
+                if who == root {
+                    model.ended.push(Ended {
+                        place: who,
+                        pot: program.pot,
+                        creator,
+                    });
+                } else {
+                    leave_pot(world, program.pot);
+                }
+            }
+            Some(creator) => {
+                if who == root {
+                    count_less(world, model, creator, program.limit - 80);
+                    model.waiting.push(creator);
+                } else {
+                    count_less(world, model, creator, program.limit);
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+/// Takes an ended program out of the pot whose first program is at `pot`.
+fn leave_pot(world: &mut World, pot: usize) {
+    world.memory.leave_pot(at(pot));
+    world.check();
+}
+
+/// Counts less for the programs that `creator` has created.
+fn count_less(world: &mut World, model: &mut Model, creator: usize, pages: u64) {
+    model.programs.get_mut(&creator).unwrap().given -= pages;
+    world.memory.count_less(at(creator), pages);
+    world.check();
+}
+
+/// Takes one of the ended programs out of its pot.
+fn leave(world: &mut World, model: &mut Model, choice: u16) {
+    if let Some(index) = usize::from(choice).checked_rem(model.ended.len()) {
+        let ended = model.ended.remove(index);
+        leave_pot(world, ended.pot);
+    }
+}
+
+/// Asks for one of the results that wait.
+fn ask(world: &mut World, model: &mut Model, choice: u16) {
+    if let Some(index) = usize::from(choice).checked_rem(model.waiting.len()) {
+        let creator = model.waiting.remove(index);
+        count_less(world, model, creator, 80);
+    }
+}
+
+/// Makes a program that another one creates, with a limit of its own.
+fn spawn(world: &mut World, model: &mut Model, who: usize, place: u16, choice: u16) {
+    let is_copy = |program: &Program| program.copying.is_some();
+    if model.programs.get(&who).is_none_or(is_copy) {
+        return;
+    }
+    let Some(child) = model.free_place(place) else {
+        return;
+    };
+    let limit = CHILD_LIMITS[usize::from(choice) % CHILD_LIMITS.len()];
+    let expected = if limit > model.pot_left(model.programs[&who].pot) {
+        Err(Error::LimitReached)
+    } else if model.room(&world.fake).fits(1, 5, 66) {
+        Ok(())
+    } else {
+        Err(Error::OutOfMemory)
+    };
+    assert_eq!(world.create_for(Some(who), child, limit), expected);
+    if expected.is_ok() {
+        let program = Program {
+            limit,
+            pot: child,
+            creator: Some(who),
+            ..Program::default()
+        };
+        model.programs.insert(child, program);
+        model.programs.get_mut(&who).unwrap().given += limit;
+    }
+}
+
+/// Makes a program in the pot of `who`, and returns its place.
+fn create_here(world: &mut World, model: &mut Model, who: usize, place: u16) -> Option<usize> {
+    if !model.is_free_to_copy(who) {
+        return None;
+    }
+    let member = model.free_place(place)?;
+    let pot = model.programs[&who].pot;
+    let expected = if model.pot_left(pot) >= 80 && model.room(&world.fake).fits(1, 5, 66) {
+        Ok(())
+    } else {
+        Err(Error::OutOfMemory)
+    };
+    assert_eq!(world.create_here(member, who), expected);
+    expected.ok()?;
+    let program = Program {
+        pot,
+        creator: Some(who),
+        ..Program::default()
+    };
+    model.programs.insert(member, program);
+    Some(member)
+}
+
+/// Does one `copy` request: mostly the next one of a copy that is not complete, and otherwise
+/// the first one of a new copy.
+fn copy(
+    world: &mut World,
+    model: &mut Model,
+    who: usize,
+    (kind, choice): (u8, u16),
+    place: u16,
+    marker: u64,
+) {
+    let programs = model.programs.iter();
+    let copies: Vec<_> = programs
+        .filter(|(_, program)| program.copying.is_some())
+        .map(|(who, _)| *who)
+        .collect();
+    let target = if !copies.is_empty() && kind % 4 != 0 {
+        copies[usize::from(choice) % copies.len()]
+    } else {
+        let originals: Vec<_> = model
+            .programs
+            .keys()
+            .copied()
+            .filter(|&who| model.is_free_to_copy(who))
+            .collect();
+        if originals.is_empty() {
+            return;
+        }
+        let who = if originals.contains(&who) && kind & 16 != 0 {
+            who
+        } else {
+            originals[usize::from(choice) % originals.len()]
+        };
+        // Sometimes a range that one request cannot copy, and one that the copy lacks.
+        if kind % 8 == 1 || kind % 8 == 6 {
+            for _ in 0..1 + kind / 128 {
+                let expected = model.map(&world.fake, who, None, 256, RW);
+                let answer = world.map(who, 0, 256, RW);
+                assert_eq!(answer, expected.map(|page| page * PAGE_SIZE));
+            }
+        }
+        if kind & 64 != 0 {
+            borrow(world, model, who, choice);
+        }
+        // Something to copy that has contents.
+        for number in 0..usize::from(kind % 3) {
+            let own = model.programs[&who].own.iter();
+            let writable: Vec<_> = own.filter(|(_, access)| **access == RW).collect();
+            if let Some(index) = usize::from(choice).checked_rem(writable.len()) {
+                let page = *writable[(index + 7 * number) % writable.len()].0;
+                assert!(world.write(who, page * PAGE_SIZE, marker + page));
+                model.contents.insert((who, page), marker + page);
+            }
+        }
+        let Some(target) = create_here(world, model, who, place) else {
+            return;
+        };
+        let first = model.programs[&who].own.keys().next().copied();
+        let first = first.map_or(STACK, |first| first.min(STACK));
+        assert_eq!(world.memory.first_to_copy(at(who)), Some(first));
+        model.programs.get_mut(&target).unwrap().copying = Some((who, first));
+        target
+    };
+    copy_step(world, model, target);
+}
+
+/// Has one of the other programs share a Page with `who`, and maps it, if that works.
+fn borrow(world: &mut World, model: &mut Model, who: usize, choice: u16) {
+    let lenders = model.programs.iter();
+    let lenders: Vec<_> = lenders
+        .filter(|(other, program)| **other != who && !program.own.is_empty())
+        .filter(|(_, program)| program.copying.is_none())
+        .map(|(other, program)| (*other, program.own.keys().next().copied().unwrap()))
+        .collect();
+    let Some(index) = usize::from(choice).checked_rem(lenders.len()) else {
+        return;
+    };
+    let (owner, first) = lenders[index];
+    let expected = model.share(world, (owner, who), (first, 1), R);
+    let answer = world.share(owner, first * PAGE_SIZE, 1, R, who);
+    assert_eq!(answer.map(|_| ()), expected);
+    let Ok(number) = answer else {
+        return;
+    };
+    assert!(model.seen.insert(number), "a number is used twice");
+    model.shares.push(Share {
+        number,
+        owner,
+        borrower: who,
+        first,
+        count: 1,
+        access: R,
+    });
+    let expected = model.map_shared(&world.fake, who, number, None);
+    assert_eq!(world.map_shared(who, number, 0), expected);
+}
+
+/// Does the next `copy` request for an incomplete copy.
+fn copy_step(world: &mut World, model: &mut Model, target: usize) {
+    let program = model.programs[&target].clone();
+    let (source, start) = program.copying.unwrap();
+    let original = &model.programs[&source];
+    // What would be there if the request got to the end.
+    let mut full = program.clone();
+    full.own.extend(original.own.range(start..));
+    let pages = full.own.len() - program.own.len();
+    let tables_more = tables(full.pages()).len() - tables(program.pages()).len();
+    let has_ranges = full.ranges() <= MAX_RANGES;
+    let has_limit = model.fits_pot(target, &full);
+    let room = model.room(&world.fake);
+    let has_ram = room.fits(0, tables_more as u64, pages as u64);
+    let stack = (STACK..STACK + 64).filter(|&page| page >= start).count() as u64;
+    let cost = full.used() - program.used() + stack;
+
+    let answer = world.copy(target, source, start);
+    let next = match answer {
+        Ok(next) => next,
+        Err(Error::LimitReached) => return assert!(!has_ranges, "there are ranges left"),
+        Err(Error::OutOfMemory) => return assert!(!has_limit || !has_ram, "there is room"),
+        Err(error) => return assert_eq!(Err::<(), _>(error), Ok(()), "copy fails"),
+    };
+    if has_ranges && has_limit && has_ram && cost <= 256 {
+        assert_eq!(next, None, "all that is left fits into one request");
+    }
+    let end = next.unwrap_or(u64::MAX);
+    let copied: Vec<_> = model.programs[&source]
+        .own
+        .range(start..end)
+        .map(|(&page, &access)| (page, access))
+        .collect();
+    let changed = model.programs.get_mut(&target).unwrap();
+    changed.own.extend(copied.iter().copied());
+    changed.copying = next.map(|next| (source, next));
+    assert!(changed.ranges() <= MAX_RANGES);
+    let stack = (STACK..STACK + 64).filter(|&page| (start..end).contains(&page));
+    for page in copied.iter().map(|&(page, _)| page).chain(stack) {
+        let address = page * PAGE_SIZE;
+        let value = model.value((source, page));
+        model.contents.insert((target, page), value);
+        let is_used = world.memory.page(at(source), address).is_some();
+        if page < STACK && !is_used {
+            let is_there = world.memory.page(at(target), address).is_some();
+            assert!(!is_there, "a Page that was never used, {page:#x}");
+        } else {
+            assert_eq!(world.read(target, address), Some(value), "{page:#x}");
+        }
+    }
+}
+
+/// Puts a new program in the place of another one of its pot.
+fn replace(world: &mut World, model: &mut Model, choice: u16) {
+    let mut pairs = Vec::new();
+    for (&who, program) in &model.programs {
+        for (&from, other) in &model.programs {
+            let is_pair = who != from && program.pot == other.pot;
+            let are_free = || model.is_free_to_copy(who) && model.is_free_to_copy(from);
+            if is_pair && are_free() && model.is_new(from) {
+                pairs.push((who, from));
+            }
+        }
+    }
+    let Some(index) = usize::from(choice).checked_rem(pairs.len()) else {
+        return;
+    };
+    let (who, from) = pairs[index];
+    // What it has not finished to copy ends before.
+    let is_unfinished = |program: &Program| program.copying.is_some_and(|(of, _)| of == who);
+    let unfinished: Vec<_> = model
+        .programs
+        .iter()
+        .filter(|(_, program)| is_unfinished(program))
+        .map(|(copy, _)| *copy)
+        .collect();
+    for copy in unfinished {
+        end_family(world, model, copy);
+    }
+    world.strip(who);
+    world.adopt(who, from);
+    model.end_shares(|share| share.owner == who);
+    let new = model.programs.remove(&from).unwrap();
+    let old = model.programs.get_mut(&who).unwrap();
+    old.own = new.own;
+    old.borrowed.clear();
+    for (owner, page) in model.contents.keys().copied().collect::<Vec<_>>() {
+        if owner == who {
+            model.contents.remove(&(owner, page));
+        }
+    }
+    for (owner, page) in model.contents.keys().copied().collect::<Vec<_>>() {
+        if owner == from {
+            let value = model.contents.remove(&(from, page)).unwrap();
+            model.contents.insert((who, page), value);
+        }
+    }
+    model.forget_contents();
+}
+
 /// Runs a sequence. Two of the programs may not share with each other. At first, the last
 /// one uses `held` pieces of device memory, and `ended` programs with a device have come and gone.
 fn run((chunks, has_iommu): (usize, bool), limits: [u64; 4], held: u64, ended: usize, ops: &[Op]) {
@@ -1369,8 +1864,9 @@ fn run((chunks, has_iommu): (usize, bool), limits: [u64; 4], held: u64, ended: u
         for (place, start, pages) in GRANTS {
             world.permit(place, start * PAGE_SIZE, pages);
         }
-        for a in PLACES {
-            for b in PLACES {
+        let all = || PLACES.into_iter().chain(MORE_PLACES);
+        for a in all() {
+            for b in all() {
                 if a < b && (a, b) != (1, 64) {
                     world.befriend(a, b);
                 }
@@ -1422,10 +1918,16 @@ fn run((chunks, has_iommu): (usize, bool), limits: [u64; 4], held: u64, ended: u
             step(world, &mut model, op, limits, number << 40);
             model.compare(world);
         }
-        for who in PLACES {
-            model.end(who);
-            world.end(who);
+        while let Some(&who) = model.programs.keys().next() {
+            // Also sometimes a program before those that have made it.
+            end_family(world, &mut model, who);
             model.compare(world);
+        }
+        while !model.ended.is_empty() {
+            leave(world, &mut model, 0);
+        }
+        while !model.waiting.is_empty() {
+            ask(world, &mut model, 0);
         }
         for number in model.drivers.keys().copied().collect::<Vec<_>>() {
             let expected = model.device_is_off(number);
@@ -1437,7 +1939,7 @@ fn run((chunks, has_iommu): (usize, bool), limits: [u64; 4], held: u64, ended: u
 }
 
 /// How many sequences a test run tries, unless the variable `ROOT_CASES` says otherwise.
-const CASES: u32 = 150;
+const CASES: u32 = 130;
 
 /// Reads the variable `ROOT_CASES`.
 fn cases() -> u32 {
@@ -1455,16 +1957,16 @@ proptest! {
     #[test]
     fn random_sequences_follow_the_model(
         // An empty program takes 20 chunks.
-        chunks in prop_oneof![50..100_usize, 90..250_usize],
+        chunks in prop_oneof![50..100_usize, 90..250_usize, 250..500_usize],
         has_iommu in any::<bool>(),
         limits in prop::array::uniform4(prop_oneof![
             1 => 80..120_u64,
             2 => 120..500_u64,
-            2 => Just(PLENTY),
+            3 => Just(PLENTY),
         ]),
         held in prop_oneof![3 => Just(0), 2 => 55..=63_u64],
         ended in prop_oneof![3 => Just(0), 1 => 13..=16_usize],
-        ops in prop::collection::vec(op(), 1..90),
+        ops in prop::collection::vec(op(), 1..120),
     ) {
         run((chunks, has_iommu), limits, held, ended, &ops);
     }

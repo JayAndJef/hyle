@@ -16,8 +16,8 @@ pub trait MemoryServer {
     /// Returns how many Pages of RAM belong to nobody.
     fn free_pages(&self) -> u64;
 
-    /// Returns how many Pages count for the program at a place, as `usage` says. It is 0 if
-    /// nothing is left of its memory.
+    /// Returns how many Pages count for the program at a place, without others in its pot. It is
+    /// 0 if nothing is left of its memory.
     fn used_pages(&self, place: Place) -> u64;
 
     /// Returns whether all of this is device memory that the kernel has given to the root
@@ -68,6 +68,52 @@ pub trait MemoryServer {
         limit: Limit,
         creator: Option<Place>,
     ) -> Result<(), Error>;
+
+    /// Makes the memory of a new program like [`create`](Self::create), but in the pot of the
+    /// program at `member`.
+    ///
+    /// # Errors
+    /// [`Error::OutOfMemory`] if the pot or the free RAM has no room for it. Nothing has changed
+    /// then.
+    fn create_here(
+        &mut self,
+        machine: &mut impl Machine,
+        place: Place,
+        member: Place,
+    ) -> Result<(), Error>;
+
+    /// Says that a program in the pot of the one at `first` does not count any more, not even with
+    /// its result. Its memory [has ended](Self::end) before.
+    fn leave_pot(&mut self, first: Place);
+
+    /// Returns the number of the first Page that [`copy`](Self::copy) copies, or `None` if there is
+    /// no program at this place.
+    fn first_to_copy(&self, place: Place) -> Option<u64>;
+
+    /// Copies the next Pages of `source` into `target`, a copy in the same pot, from the Page with
+    /// this number on. Returns the number from which to go on, or `None` if nothing is left. This
+    /// takes about as long as one step of [`end`](Self::end).
+    ///
+    /// # Errors
+    /// Those that `docs/spec/copies.md` lists for memory. Nothing has been copied then.
+    fn copy(
+        &mut self,
+        machine: &mut impl Machine,
+        target: Place,
+        source: Place,
+        start: u64,
+    ) -> Result<Option<u64>, Error>;
+
+    /// Does the next step of emptying a program that is replaced. Returns whether nothing is left
+    /// but what every program has, and what others share with it. Its Thread and its objects have
+    /// been destroyed.
+    #[must_use = "the program is only empty if this returns `true`"]
+    fn strip(&mut self, machine: &mut impl Machine, place: Place) -> bool;
+
+    /// Moves the memory and the objects of the new program at `from` to `place`, after
+    /// [`strip`](Self::strip) has returned `true` for that. Nothing is left at `from`. Returns
+    /// `None` if there is no program at one of the places.
+    fn adopt(&mut self, machine: &mut impl Machine, place: Place, from: Place) -> Option<()>;
 
     /// Counts this many Pages less for the programs that `creator` has created.
     fn count_less(&mut self, creator: Place, pages: u64);
@@ -181,6 +227,41 @@ impl MemoryServer for Memory<'_> {
         creator: Option<Place>,
     ) -> Result<(), Error> {
         self.create(machine, place, limit, creator)
+    }
+
+    fn create_here(
+        &mut self,
+        machine: &mut impl Machine,
+        place: Place,
+        member: Place,
+    ) -> Result<(), Error> {
+        self.create_here(machine, place, member)
+    }
+
+    fn leave_pot(&mut self, first: Place) {
+        self.leave_pot(first);
+    }
+
+    fn first_to_copy(&self, place: Place) -> Option<u64> {
+        self.first_to_copy(place)
+    }
+
+    fn copy(
+        &mut self,
+        machine: &mut impl Machine,
+        target: Place,
+        source: Place,
+        start: u64,
+    ) -> Result<Option<u64>, Error> {
+        self.copy(machine, target, source, start)
+    }
+
+    fn strip(&mut self, machine: &mut impl Machine, place: Place) -> bool {
+        self.strip(machine, place)
+    }
+
+    fn adopt(&mut self, machine: &mut impl Machine, place: Place, from: Place) -> Option<()> {
+        self.adopt(machine, place, from)
     }
 
     fn count_less(&mut self, creator: Place, pages: u64) {

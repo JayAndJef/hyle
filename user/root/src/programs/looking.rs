@@ -97,7 +97,14 @@ impl Programs<'_> {
             let (state, pages) = match program.state {
                 State::Free => return None,
                 State::New => (ProgramState::New, memory.used_pages(place)),
-                State::Running => (ProgramState::Running, memory.used_pages(place)),
+                State::Running => {
+                    // The program that is to replace this one has no number any more, but it
+                    // still counts for the pot.
+                    let new = program.replacement.map(|replacement| replacement.new);
+                    let new = new.map_or(0, |new| memory.used_pages(new));
+                    let own = memory.used_pages(place);
+                    (ProgramState::Running, own.saturating_add(new))
+                }
                 // After the last step of its memory, this is 0. Its creator gets the limit back
                 // only after everybody who watches the program has heard of the end.
                 State::Ending(_) => (ProgramState::Ending, memory.used_pages(place)),
@@ -222,10 +229,12 @@ mod tests {
         let sizes = Sizes::new(4).unwrap();
         let mut entries = vec![Program::EMPTY; sizes.programs];
         let mut numbers_of = vec![0; sizes.numbers];
+        let mut groups = vec![0; sizes.groups];
         let (mut services, mut waiting) = (vec![0; sizes.services], vec![0; sizes.waiting]);
         let mut programs = Programs::new(Storage {
             programs: &mut entries,
             numbers: &mut numbers_of,
+            groups: &mut groups,
             services: &mut services,
             waiting: &mut waiting,
         })

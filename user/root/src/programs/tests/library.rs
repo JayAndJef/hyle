@@ -18,7 +18,7 @@ use abi::UntypedBlock;
 use protocol::memory::{Access, DeviceAccess, Limit, PAGE_SIZE};
 use protocol::programs::{
     Amount, Ending, Interrupt, MAX_DEVICE_PROGRAMS, MessageInterrupt, ObjectKind, Permission,
-    PortRange, StartAddress,
+    PortRange, Priority, StartAddress,
 };
 use protocol::{Badge, Error, Message, ProgramNumber, pci};
 
@@ -45,6 +45,7 @@ struct Notes {
     drivers: Vec<DriverNote>,
     programs: Vec<Program>,
     numbers: Vec<u64>,
+    groups: Vec<u64>,
     services: Vec<u16>,
     waiting: Vec<u16>,
 }
@@ -62,6 +63,7 @@ impl Notes {
             programs: vec![Program::EMPTY; sizes.programs],
             // What the space holds at first does not matter.
             numbers: vec![7; sizes.numbers],
+            groups: vec![7; sizes.groups],
             services: vec![7; sizes.services],
             waiting: vec![7; sizes.waiting],
         }
@@ -77,6 +79,7 @@ impl Notes {
         let of_programs = Storage {
             programs: &mut self.programs,
             numbers: &mut self.numbers,
+            groups: &mut self.groups,
             services: &mut self.services,
             waiting: &mut self.waiting,
         };
@@ -225,6 +228,11 @@ impl Subject for Real<'_> {
             }
         }
         self.call(|programs, outside| programs.handle(outside, badge, message));
+        for (_, program) in self.programs.table.iter() {
+            if program.replacement.is_some() {
+                self.machine.replaced.insert(program.number.get());
+            }
+        }
         assert_eq!(self.machine.arrived, None, "its slot has to be empty");
     }
 
@@ -410,6 +418,8 @@ struct Fake {
     owners: BTreeMap<u64, u64>,
     /// The Notifications that nobody can signal any more.
     revoked: BTreeSet<u64>,
+    /// The programs that have begun to replace their contents, and have not got the new ones yet.
+    replaced: BTreeSet<u64>,
     /// What is in the slot for a capability that arrives.
     arrived: Option<Arrived>,
     events: Vec<Event>,
@@ -436,6 +446,7 @@ impl Fake {
             shares: BTreeMap::new(),
             owners: BTreeMap::new(),
             revoked: BTreeSet::new(),
+            replaced: BTreeSet::new(),
             arrived: None,
             events: Vec::new(),
         }
@@ -596,6 +607,18 @@ impl ProgramMachine for Fake {
             is_untrusted: false,
         };
         assert_eq!(self.threads.insert(place, thread), None);
+    }
+
+    fn rename_thread(&mut self, place: Place, number: ProgramNumber, priority: Priority) {
+        let old = self.numbers.insert(place.index(), number.get());
+        assert!(old.is_some(), "nobody is at {place:?}");
+        let thread = self.threads.get_mut(&place.index()).unwrap();
+        assert_eq!(thread.started, None, "it runs already");
+        assert!(self.used_numbers.contains(&number.get()), "a new number");
+        let was_replaced = self.replaced.remove(&number.get());
+        assert!(was_replaced, "{number:?} has not asked for that");
+        thread.new.number = number;
+        thread.new.priority = priority;
     }
 
     fn distrust(&mut self, place: Place) {
@@ -802,6 +825,35 @@ impl Machine for Fake {
         self.ram.make_kept_table(block, place);
     }
 
+    fn move_kept_table(&mut self, from: Place, to: Place) {
+        self.ram.move_kept_table(from, to);
+        let (from, to) = (from.index(), to.index());
+        // Everything that the root program keeps is in this table.
+        let is_left = |place: usize| {
+            self.roots.contains_key(&place)
+                || self.kept.contains_key(&place)
+                || self.ports.contains_key(&place)
+                || self.more_ports.keys().any(|(owner, _)| *owner == place)
+                || self.interrupts.keys().any(|(owner, _)| *owner == place)
+                || self.connections.keys().any(|(client, _)| *client == place)
+                || self.objects.keys().any(|(owner, _)| *owner == place)
+        };
+        assert!(!is_left(from) && !is_left(to), "a capability is left");
+        assert!(!self.threads.contains_key(&to) && !self.endpoints.contains(&to));
+        let number = self.numbers.remove(&from).unwrap();
+        self.numbers.insert(to, number);
+        let thread = self.threads.remove(&from).unwrap();
+        self.threads.insert(to, thread);
+        assert!(self.endpoints.remove(&from));
+        self.endpoints.insert(to);
+        for block in self.blocks.values_mut() {
+            match block {
+                Block::Thread(place) | Block::Objects(place) if *place == from => *place = to,
+                _ => {}
+            }
+        }
+    }
+
     fn make_cap_table(&mut self, chunk: Chunk, place: Place) {
         self.ram.make_cap_table(chunk, place);
     }
@@ -932,6 +984,16 @@ fn check_notes(real: &Real) {
         let (index, number) = (place.index(), program.number.get());
         // How far the end of the program has come: how many phases are still to come.
         let (lives, comes) = match program.state {
+            // Its Thread is gone, and the rest goes in the same order as at an end.
+            State::Running if program.replacement.is_some() => {
+                assert!(program.clients.is_empty() && !program.is_fixed());
+                let comes = match (program.has_root, program.has_endpoint) {
+                    (true, _) => 4,
+                    (false, true) => 3,
+                    (false, false) => 2,
+                };
+                (false, comes)
+            }
             State::New | State::Running => (true, 7),
             State::Ending(phase) => {
                 let phases = [
@@ -943,7 +1005,15 @@ fn check_notes(real: &Real) {
                     Phase::Waiting,
                     Phase::Children,
                 ];
-                (false, phases.iter().position(|p| *p == phase).unwrap())
+                let comes = phases.iter().position(|p| *p == phase).unwrap();
+                // If it has ended in the middle of `become`, a part of it was gone before.
+                let most = match (program.has_root, program.has_endpoint) {
+                    _ if !machine.replaced.contains(&number) => 7,
+                    (true, _) => 7,
+                    (false, true) => 3,
+                    (false, false) => 2,
+                };
+                (false, comes.min(most))
             }
             State::Free | State::Ended => {
                 assert!(program.watchers.is_empty() && program.children.is_empty());
@@ -976,6 +1046,7 @@ fn check_notes(real: &Real) {
             assert_eq!(program.share, at(creator).share, "{number}");
         }
         assert_eq!(program.has_endpoint, comes >= 3);
+        assert_eq!(program.has_root, comes >= 4);
         if comes >= 3 {
             endpoints.insert(index);
             objects.extend((0..program.objects).map(|object| (index, object)));
@@ -1026,6 +1097,7 @@ fn check_notes(real: &Real) {
         if program.state == State::New {
             assert!(!program.listens && program.objects == 0);
             assert!(servers.is_empty() && program.services == [None; 4]);
+            assert!(program.children.is_empty() && program.results.is_empty());
         }
     }
     // Nobody else has a share.
@@ -1062,8 +1134,9 @@ fn check_notes(real: &Real) {
     assert_eq!(found, with_memory);
 
     let mut given = BTreeMap::new();
-    for (_, program) in table.iter() {
-        if let Some(creator) = program.creator {
+    for (place, program) in table.iter() {
+        // Whoever shares the limit of its creator is no part of what that one has given.
+        if let Some(creator) = program.creator.filter(|_| program.first == place) {
             // Of a program that has ended, only the result is left.
             let has_ended = program.state == State::Ended;
             let pages = if has_ended { 80 } else { program.limit.get() };
@@ -1080,7 +1153,8 @@ fn check_notes(real: &Real) {
     for (place, program) in table.iter() {
         // No program can do more than the one that has created it.
         if let Some(creator) = program.creator.map(at) {
-            assert!(program.limit <= creator.limit && program.priority <= creator.priority);
+            let [own, above] = [program.first, creator.first].map(|first| at(first).limit);
+            assert!(own <= above && program.priority <= creator.priority);
             for allowed in program.names.iter().flatten() {
                 if allowed.connect {
                     assert!(creator.may_pass_on(Permission::Connect, &allowed.name));

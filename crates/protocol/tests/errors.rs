@@ -5,7 +5,7 @@ use proptest::test_runner::Config;
 use protocol::{Argument, Error, ErrorNumber, Failure, Message};
 
 /// The errors without an argument, with their numbers from the specification.
-const PLAIN: [(u64, Error); 7] = [
+const PLAIN: [(u64, Error); 8] = [
     (1, Error::UnknownOperation),
     (3, Error::NotFound),
     (4, Error::NotAllowed),
@@ -13,6 +13,7 @@ const PLAIN: [(u64, Error); 7] = [
     (6, Error::LimitReached),
     (7, Error::OutOfMemory),
     (8, Error::Gone),
+    (9, Error::NotYet),
 ];
 
 /// The arguments, with their numbers from the specification.
@@ -59,10 +60,10 @@ fn common_errors_have_the_numbers_of_the_specification() {
 
 #[test]
 fn only_errors_without_a_name_have_an_error_number() {
-    for number in 0..=8 {
+    for number in 0..=9 {
         assert_eq!(ErrorNumber::new(number), None);
     }
-    for number in [9, 99, ErrorNumber::FIRST_OWN, 0xfa17, u64::MAX] {
+    for number in [10, 99, ErrorNumber::FIRST_OWN, 0xfa17, u64::MAX] {
         let other = ErrorNumber::new(number).expect("it has no name");
         assert_eq!(other.get(), number);
         check(Error::Other(other), &answer(number, [0; 4]));

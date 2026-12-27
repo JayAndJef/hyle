@@ -10,6 +10,7 @@ mod devices;
 mod fake;
 mod frames;
 mod limited_devices;
+mod pots;
 mod sequences;
 mod specification;
 mod world;

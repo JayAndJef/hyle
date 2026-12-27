@@ -123,6 +123,11 @@ pub trait ProgramMachine: Machine {
     /// program, with [`Badge::Fault`](protocol::Badge::Fault). It does not run yet.
     fn make_thread(&mut self, frame: Frame, place: Place, thread: NewThread);
 
+    /// Makes the Thread that [`Machine::move_kept_table`] has moved to this place the one of
+    /// the program with this number: its faults come with that number, and it gets this priority.
+    /// It does not run yet.
+    fn rename_thread(&mut self, place: Place, number: ProgramNumber, priority: Priority);
+
     /// Marks the Thread of a new program as untrusted. This comes at most once, before
     /// [`start`](Self::start), and only if the kernel [can protect](Self::can_protect) others.
     fn distrust(&mut self, place: Place);

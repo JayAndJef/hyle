@@ -161,9 +161,9 @@ fn a_waiting_client_hears_that_it_has_too_many_servers() {
 }
 
 #[test]
-fn a_program_watches_128_with_those_that_have_ended() {
+fn a_program_watches_256_with_those_that_have_ended() {
     let mut world = World::new();
-    let ended: Vec<u64> = (0..127)
+    let ended: Vec<u64> = (0..255)
         .map(|_| {
             let child = world.spawn(1, &[]);
             world.ok(1, watch(child));
@@ -197,16 +197,17 @@ fn storage_of_a_wrong_size_is_refused() {
         assert_eq!(Sizes::new(places), None);
     }
     let sizes = Sizes::new(2).unwrap();
-    for wrong in 0..5 {
+    for wrong in 0..6 {
         let less = |part: usize, size: usize| if part == wrong { size - 1 } else { size };
         let is_right = Programs::new(Storage {
             programs: &mut std::vec![Program::EMPTY; less(0, sizes.programs)],
             numbers: &mut std::vec![0; less(1, sizes.numbers)],
             services: &mut std::vec![0; less(2, sizes.services)],
             waiting: &mut std::vec![0; less(3, sizes.waiting)],
+            groups: &mut std::vec![0; less(4, sizes.groups)],
         })
         .is_some();
-        assert_eq!(is_right, wrong == 4);
+        assert_eq!(is_right, wrong == 5);
     }
 }
 
@@ -214,5 +215,5 @@ fn storage_of_a_wrong_size_is_refused() {
 #[test]
 fn notes_are_small() {
     let size = size_of::<Program>();
-    assert!((3 * 1024..=5 * 1024).contains(&size), "{size}");
+    assert!((7 * 1024..=9 * 1024).contains(&size), "{size}");
 }

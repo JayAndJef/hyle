@@ -294,7 +294,10 @@ fn a_program_lives_and_ends() {
     assert_eq!(root.wait_for_any(), Ok((first, Ending::Exited { code: 9 })));
     assert_eq!(root.wait(second), Ok(Ending::Stopped));
     assert_eq!(root.wait(second), Err(failure(Error::NotFound)));
-    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((3, 9)));
+    assert_eq!(
+        root.versions().map(|(a, b)| (a.get(), b.get())),
+        Ok((3, 10))
+    );
 }
 
 #[test]
@@ -717,29 +720,29 @@ fn nobody_connects_to_a_service_of_its_own() {
 }
 
 #[test]
-fn a_program_watches_128_others_at_most() {
+fn a_program_watches_256_others_at_most() {
     let stand_in = StandIn::root();
     let root = Root::with_calls(stand_in.client(7));
     let full = Err(failure(Error::LimitReached));
-    for program in 101..=228 {
+    for program in 101..=356 {
         assert_eq!(root.watch(number(program)), Ok(()), "{program}");
     }
-    assert_eq!(root.watch(number(300)), full);
+    assert_eq!(root.watch(number(400)), full);
     // Asking twice changes nothing, also now.
     assert_eq!(root.watch(number(101)), Ok(()));
     // Those that have ended count until somebody has asked for them.
     stand_in.end(101);
-    assert_eq!(root.watch(number(300)), full);
+    assert_eq!(root.watch(number(400)), full);
     // This error comes first.
     assert_eq!(root.watch(number(101)), Err(failure(Error::NotFound)));
     assert_eq!(root.next_gone(), Ok(Some(number(101))));
-    assert_eq!(root.watch(number(300)), Ok(()));
-    assert_eq!(root.watch(number(301)), full);
+    assert_eq!(root.watch(number(400)), Ok(()));
+    assert_eq!(root.watch(number(401)), full);
     root.unwatch(number(102)).unwrap();
-    assert_eq!(root.watch(number(301)), Ok(()));
+    assert_eq!(root.watch(number(401)), Ok(()));
     // Everybody has a limit of its own.
     let other = Root::with_calls(stand_in.client(8));
-    assert_eq!(other.watch(number(302)), Ok(()));
+    assert_eq!(other.watch(number(402)), Ok(()));
 }
 
 /// Starts a program without a file.

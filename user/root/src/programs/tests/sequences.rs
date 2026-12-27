@@ -725,6 +725,20 @@ impl<'a> Run<'a> {
                 };
                 let program = program.unwrap_or_else(|| self.any_program(second));
                 self.ask(who, &watch(program));
+                // A program of a client, also a new one. By chance, this is rare.
+                let below = self.model.programs.keys().filter_map(|below| {
+                    let creator = self
+                        .model
+                        .programs
+                        .get(&self.model.programs[below].creator)?;
+                    let server = creator.servers.first()?;
+                    Some((*server, *below))
+                });
+                let below: Vec<_> = below.collect();
+                if let Some(index) = usize::from(third).checked_rem(below.len()) {
+                    let (server, program) = below[index];
+                    self.ask(server, &watch(program));
+                }
             }
             What::Unwatch => {
                 let own = self.model.programs.get(&who);

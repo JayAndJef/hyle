@@ -170,6 +170,11 @@ pub trait Machine {
     /// everything else that is made for the program.
     fn make_kept_table(&mut self, block: Frame, place: Place);
 
+    /// Moves everything that the root program keeps for the program at `from` to the empty place
+    /// `to`: the table from [`make_kept_table`](Self::make_kept_table) with all that is in it. So
+    /// `from` is empty afterwards.
+    fn move_kept_table(&mut self, from: Place, to: Place);
+
     /// Makes a chunk that is not split the CapTable of a program.
     fn make_cap_table(&mut self, chunk: Chunk, place: Place);
 

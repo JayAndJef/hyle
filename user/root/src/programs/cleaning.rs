@@ -12,6 +12,9 @@
 //!   gone takes the place of that one, at the front. Otherwise it would have to wait
 //!   behind all others again at each level of a family.
 //!
+//! A program that [replaces itself](super::copies) is in the second list too, although it counts as
+//! running.
+//!
 //! A program between the two lists waits for its last own program. So a program is always gone
 //! before its creator, and every program has a creator as long as it is there.
 //!
@@ -87,6 +90,8 @@ impl Programs<'_> {
     /// - It does one step of [`MemoryServer::end`], which is at most 256 Pages. With the last one, it
     ///   also ends the share of the processor's time.
     /// - It signals 64 programs that have watched one, and gives its creator the result.
+    /// - It does one of the last four for a program that replaces itself. At the end, it moves the new
+    ///   contents to the place of the old, which frees at most 80 Pages.
     pub fn step(
         &mut self,
         outside: &mut Outside<impl MemoryServer, impl ProgramMachine, impl Answers>,
@@ -122,8 +127,8 @@ impl Programs<'_> {
     }
 
     /// Returns which priority the work for [`step`](Self::step) has, or `None` if there is
-    /// none. It is that of the creator that waits for the memory, or of the server whose
-    /// clients wait. If there are several, it is the highest one.
+    /// none. It is that of the creator that waits for the memory, of the server whose clients
+    /// wait, or of the program that replaces itself. If there are several, it is the highest one.
     #[must_use]
     pub fn work_priority(&self) -> Option<Priority> {
         self.priorities.highest()
@@ -169,6 +174,15 @@ impl Programs<'_> {
         outside: &mut Outside<impl MemoryServer, impl ProgramMachine, impl Answers>,
         place: Place,
     ) {
+        if let Some(program) = self.table.get_mut(place)
+            && program.replacement.take().is_some()
+        {
+            // What should have replaced it is one of its own programs, and ends like all others.
+            let priority = program.priority;
+            self.priorities.remove(priority);
+            self.cleaning
+                .remove(&mut self.table.queue(), place.number());
+        }
         if let Some(frames) = outside.memory.object_frames(place) {
             outside.machine.clear(frames.thread);
         }
@@ -211,8 +225,7 @@ impl Programs<'_> {
                 // It has ended earlier, and is in one of the lists.
             } else if let Some(child) = program.results.first().and_then(Place::from_number) {
                 // Nobody will ask for this result any more.
-                self.table.forget(child);
-                outside.memory.count_less(place, PROGRAM_PAGES);
+                self.forget(outside.memory, child, place, PROGRAM_PAGES);
             } else {
                 self.stopping
                     .remove(&mut self.table.queue(), place.number());
@@ -247,7 +260,14 @@ impl Programs<'_> {
         outside: &mut Outside<impl MemoryServer, impl ProgramMachine, impl Answers>,
         place: Place,
     ) {
-        let Some(State::Ending(phase)) = self.table.get(place).map(|program| program.state) else {
+        let Some(program) = self.table.get(place) else {
+            return;
+        };
+        if let Some(replacement) = program.replacement {
+            self.go_on_replacing(outside, place, replacement);
+            return;
+        }
+        let State::Ending(phase) = program.state else {
             debug_assert!(false, "{place:?} is not ending");
             return;
         };
@@ -306,16 +326,26 @@ impl Programs<'_> {
 
     /// Notes the end of a program for one of those that have watched it, and signals that
     /// one. Does nothing if everybody knows.
-    fn tell_watcher(&mut self, machine: &mut impl ProgramMachine, place: Place) {
-        let Some(watcher) = self.table.tell_first(place) else {
-            return;
-        };
-        if let Some(program) = self.table.get_mut(watcher)
-            && program.state == State::Running
-            && program.listens
-        {
-            // If the program has taken its Notification back, it hears nothing more.
-            program.listens = machine.signal(watcher).is_ok();
+    pub(super) fn tell_watcher(&mut self, machine: &mut impl ProgramMachine, place: Place) {
+        if let Some(watcher) = self.table.tell_first(place) {
+            self.notify(machine, watcher);
+        }
+    }
+
+    /// Forgets a program of which nothing is left but its result, or not even that. For `creator`,
+    /// so many Pages count less then. If it has shared the pot of `creator`, only the pot changes.
+    pub(super) fn forget(
+        &mut self,
+        memory: &mut impl MemoryServer,
+        place: Place,
+        creator: Place,
+        pages: u64,
+    ) {
+        let first = self.table.get(place).map(|program| program.first);
+        self.table.forget(place);
+        match first {
+            Some(first) if first != place => memory.leave_pot(first),
+            _ => memory.count_less(creator, pages),
         }
     }
 
@@ -332,6 +362,7 @@ impl Programs<'_> {
             return;
         };
         let (creator, limit, is_first) = (program.creator, program.limit.get(), program.is_first);
+        let has_pot = program.first == place;
         let above = creator.and_then(|creator| self.table.get(creator));
         let creator_runs = above.is_some_and(|above| above.state == State::Running);
         let priority = above.map_or(Priority::INIT, |above| above.priority);
@@ -344,12 +375,14 @@ impl Programs<'_> {
         };
         if creator_runs {
             self.table.add_result(place);
-            let rest = limit.saturating_sub(PROGRAM_PAGES);
-            outside.memory.count_less(creator, rest);
+            if has_pot {
+                let rest = limit.saturating_sub(PROGRAM_PAGES);
+                outside.memory.count_less(creator, rest);
+            }
+            self.tell_creator(outside.machine, creator);
             self.answer_wait(outside, creator);
         } else {
-            self.table.forget(place);
-            outside.memory.count_less(creator, limit);
+            self.forget(outside.memory, place, creator, limit);
             if self.can_be_cleaned(creator) {
                 // At the front, where `place` was.
                 self.cleaning

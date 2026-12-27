@@ -3,8 +3,10 @@
 //! [`Root`] has one function for each request of `docs/spec/memory-server.md` and
 //! `docs/spec/process-server.md`, and two that need several requests: [`Root::load`] and
 //! [`Root::start`] read the file of a program. A range that is too large for one request
-//! takes several. What happens if a later one fails is written at each function.
+//! takes several. What happens if a later one fails is written at each function. The requests
+//! of `docs/spec/copies.md`, which copy programs and send signals, are among them.
 
+mod copies;
 mod load;
 mod memory;
 mod programs;

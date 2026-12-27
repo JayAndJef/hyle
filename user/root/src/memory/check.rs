@@ -165,7 +165,7 @@ impl Memory<'_> {
             .filter_map(|index| self.program(Place::new(index)?))
             .map(|program| {
                 let borrowed: Vec<_> = program.borrowed.iter().flatten().collect();
-                let numbers = (program.limit, program.used, program.given);
+                let numbers = (program.first, program.pot, program.used, program.given);
                 let numbers = (numbers, program.archive_pages, program.offered);
                 let ranges = program.ranges.as_slice();
                 let shares: Vec<_> = program.shares.iter().flatten().collect();
@@ -260,9 +260,40 @@ impl Memory<'_> {
             };
         }
         assert_eq!(program.used, used, "what counts for {place:?}");
-        assert!(used <= program.limit, "{place:?} exceeds its limit");
+        self.check_pot(place, program);
         self.check_shares(place, program);
         self.check_mapped(place, program, entries, fake);
+    }
+
+    /// Checks that what counts for a pot is the sum of what counts for its programs, if this is
+    /// the first one.
+    fn check_pot(&self, place: Place, program: &Program) {
+        if program.first != place {
+            let first = self.program(program.first);
+            let is_first = first.is_some_and(|first| first.first == program.first);
+            assert!(is_first, "the pot of {place:?} has no first program");
+            assert_eq!(program.pot, Pot::EMPTY, "{place:?} is not the first one");
+            return;
+        }
+        let places = (0..self.programs.len()).filter_map(Place::new);
+        let all = places.filter_map(|other| self.program(other));
+        let mut expected = Pot {
+            used: program.pot.gone * PROGRAM_PAGES,
+            given: 0,
+            ..program.pot
+        };
+        for member in all.filter(|member| member.first == place) {
+            expected.used += share_of(member.used);
+            expected.given += member.given;
+        }
+        assert_eq!(
+            program.pot, expected,
+            "what counts for the pot of {place:?}"
+        );
+        assert!(
+            expected.used <= expected.limit,
+            "{place:?} exceeds its limit"
+        );
     }
 
     /// Checks that each of these Pages has a frame.

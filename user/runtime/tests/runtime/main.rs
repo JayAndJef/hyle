@@ -6,6 +6,7 @@ mod calls;
 mod client;
 mod clients;
 mod common;
+mod copies;
 mod either;
 mod example;
 mod heap;
