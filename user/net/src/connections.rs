@@ -1264,13 +1264,20 @@ impl Connections {
         }
     }
 
+    /// Returns whether a connection has ended: in both directions, or because something has gone
+    /// wrong.
+    pub(crate) fn is_over(&self, number: u64) -> bool {
+        let connection = self.all.get(&number);
+        connection.is_none_or(|connection| !connection.counts())
+    }
+
     /// Returns whether a `read` has something to answer.
-    pub(crate) fn can_read(&self, number: u64, stack: &mut Stack) -> bool {
+    pub(crate) fn can_read(&self, number: u64, stack: &Stack) -> bool {
         let Some(connection) = self.all.get(&number) else {
             return true;
         };
         let handle = connection.socket;
-        let socket = handle.and_then(|handle| stack.get::<tcp::Socket<'_>>(handle));
+        let socket = handle.and_then(|handle| stack.peek::<tcp::Socket<'_>>(handle));
         connection.others_end
             || !connection.counts()
             || socket.is_none_or(|socket| socket.recv_queue() > 0)
@@ -1368,7 +1375,7 @@ impl Connections {
     /// # Errors
     /// - [`Error::NotAllowed`] after [`finish`](Self::finish).
     /// - Why the connection has ended.
-    pub(crate) fn room(&self, number: u64, stack: &mut Stack) -> Option<Result<usize, Error>> {
+    pub(crate) fn room(&self, number: u64, stack: &Stack) -> Option<Result<usize, Error>> {
         let Some(connection) = self.all.get(&number) else {
             return Some(Err(Error::NotFound));
         };
@@ -1379,7 +1386,7 @@ impl Connections {
             return Some(Err(error.unwrap_or(RESET)));
         }
         let handle = connection.socket;
-        let socket = handle.and_then(|handle| stack.get::<tcp::Socket<'_>>(handle))?;
+        let socket = handle.and_then(|handle| stack.peek::<tcp::Socket<'_>>(handle))?;
         let room = socket.send_capacity().saturating_sub(socket.send_queue());
         (socket.may_send() && room > 0).then_some(Ok(room))
     }

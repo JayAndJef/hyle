@@ -160,6 +160,11 @@ impl<N: FnMut() -> u64, C: RootCalls> Clock<N, C> {
         });
     }
 
+    /// Returns whether this program is the clock to which there is a connection.
+    pub(crate) fn is_server(&self, program: ProgramNumber) -> bool {
+        self.server == Some(program)
+    }
+
     /// Takes signals that have come.
     pub(crate) fn hear(&mut self, bits: u64) {
         // The answer says at once whether the clock is the one that has ended.

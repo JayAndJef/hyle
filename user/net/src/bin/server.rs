@@ -46,7 +46,7 @@ fn serve(command: &'static Command) -> Result<Infallible, Failure> {
         *slot = take()?;
     }
     let clock = Clock::new(root, kernel::read_counter, root.clock_rate()?, clock, alarm);
-    let mut server = NetServer::new(root, clock, gone, listeners)?;
+    let server = NetServer::new(root, clock, gone, listeners)?;
 
     // From here on, clients can send requests. So this comes last. All services share the one
     // Endpoint that a program has.
@@ -54,11 +54,13 @@ fn serve(command: &'static Command) -> Result<Infallible, Failure> {
     root.offer(name(network::SERVICE)?, &mut slots)?;
     root.offer(name(network::LISTEN_SERVICE)?, &mut slots)?;
     let endpoint = root.offer(name(network_cards::SERVICE)?, &mut slots)?;
+    // More than 180 are left, and at most 32 programs can be clients.
+    let mut server = server.with_slots(slots);
     let slots = Slots {
         endpoint,
         replies,
         notification: Some(notification),
-        // For the Notifications of the drivers.
+        // For the Notifications of the drivers and of the clients.
         target: Some(target),
     };
     let error = Loop::new(slots).run(&mut server, &mut SystemCalls);

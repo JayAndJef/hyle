@@ -14,7 +14,7 @@ const OPEN_ENDED: Manner = Manner {
 };
 
 /// Opens a connection whose other side is the test.
-fn by_hand(program: &Program<'_>) -> (u64, Flow) {
+pub fn by_hand(program: &Program<'_>) -> (u64, Flow) {
     program.buffer();
     let opened = program.open(FRIEND, 80, BY_HAND);
     program.world.take();
@@ -22,7 +22,7 @@ fn by_hand(program: &Program<'_>) -> (u64, Flow) {
 }
 
 /// Fills all the room for bytes to send, and returns how many there were.
-fn fill(program: &Program<'_>, stream: u64) -> usize {
+pub fn fill(program: &Program<'_>, stream: u64) -> usize {
     let bytes = text(9, 65_536);
     let mut all = 0;
     loop {
@@ -607,11 +607,11 @@ fn a_new_request_ends_the_old_one() {
 }
 
 #[test]
-fn thirty_two_streams() {
+fn sixty_four_streams() {
     let world = World::new();
     let program = world.program(20);
     // The connections have ended, so they do not count, but the program keeps the streams.
-    for round in 0..32 {
+    for round in 0..64 {
         let (stream, flow) = program.open(FRIEND, 100 + round, ALIVE);
         world.ends(flow);
         program.finish(stream).unwrap();

@@ -483,12 +483,12 @@ fn bytes_of_all_programs_that_nobody_reads() {
 }
 
 #[test]
-fn accept_with_thirty_two_streams() {
+fn accept_with_sixty_four_streams() {
     let world = World::new();
     let program = world.program(20);
     let listener = program.listen(80).unwrap();
     let mut streams = Vec::new();
-    for port in 0..32 {
+    for port in 0..64 {
         let (stream, flow) = program.open(FRIEND, 100 + port, ALIVE);
         world.peer_sends(flow, Peer::rst);
         streams.push(stream);

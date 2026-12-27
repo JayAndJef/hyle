@@ -7,9 +7,9 @@ use runtime::either::Either;
 
 use crate::lan::{ALIVE, FAR, FRIEND, OWN};
 use crate::world::{
-    ACCEPT, ADMIT, BUFFER, CARD_INFO, CLOSE, CONNECT, ENDS, EXISTS, FINISH, KIND, LIMIT, LISTEN,
-    LOOK_UP, NO_NETWORK, NOT_ALLOWED, NOT_FOUND, PING, Program, READ, STATE, STOP, TAKE_BACK,
-    UNKNOWN, WRITE, World, word, wrong,
+    ACCEPT, ADMIT, BUFFER, CARD_INFO, CLOSE, CONNECT, ENDS, EXISTS, FINISH, HEAR, KIND, LIMIT,
+    LISTEN, LOOK_UP, NO_NETWORK, NOT_ALLOWED, NOT_FOUND, PING, Program, READ, READ_NOW, READY,
+    STATE, STOP, TAKE_BACK, UNKNOWN, WRITE, WRITE_NOW, World, word, wrong,
 };
 
 #[test]
@@ -17,7 +17,7 @@ fn versions() {
     let world = World::without_card();
     let program = world.program(20);
     assert_eq!(program.ask(0x11_0000, [0; 4]), Ok([17, 1, 0, 0]));
-    assert_eq!(program.ask(0x5_0000, [0; 4]), Ok([5, 2, 0, 0]));
+    assert_eq!(program.ask(0x5_0000, [0; 4]), Ok([5, 3, 0, 0]));
     // There is one buffer for both protocols.
     let first = program.ask(0x11_0001, [0; 4]).unwrap();
     assert_eq!(first[1..], [16, 0, 0]);
@@ -31,7 +31,7 @@ fn operations_that_do_not_exist() {
     let world = World::new();
     let program = world.program(20);
     let network = (2..16).chain(26..60).map(|number| 0x11_0000 + number);
-    let streams = (2..16).chain(22..60).map(|number| 0x5_0000 + number);
+    let streams = (2..16).chain(26..60).map(|number| 0x5_0000 + number);
     let others = [
         0,
         16,
@@ -75,6 +75,10 @@ fn words_that_are_not_used() {
         (ADMIT, 2),
         (TAKE_BACK, 1),
         (KIND, 1),
+        (READ_NOW, 2),
+        (WRITE_NOW, 2),
+        (READY, 2),
+        (HEAR, 0),
     ];
     for (label, count) in used {
         for place in count..4 {
@@ -388,13 +392,16 @@ fn a_child_that_may_only_listen() {
 }
 
 #[test]
-fn sixty_four_admissions() {
+fn two_hundred_and_fifty_six_admissions() {
     let world = World::new();
     let program = world.program(20);
-    let (stream, _) = program.opened();
+    let streams = [(); 4].map(|()| program.opened().0);
     for number in 100..164 {
-        assert_eq!(program.ask(ADMIT, [stream, number, 0, 0]), Ok([0; 4]));
+        for stream in streams {
+            assert_eq!(program.ask(ADMIT, [stream, number, 0, 0]), Ok([0; 4]));
+        }
     }
+    let stream = streams[0];
     assert_eq!(program.ask(ADMIT, [stream, 164, 0, 0]), Err(LIMIT));
     assert_eq!(
         program.ask(ADMIT, [stream, 100, 0, 0]),
@@ -402,5 +409,78 @@ fn sixty_four_admissions() {
         "it is there"
     );
     program.ask(TAKE_BACK, [130, 0, 0, 0]).unwrap();
-    assert_eq!(program.ask(ADMIT, [stream, 164, 0, 0]), Ok([0; 4]));
+    for stream in streams {
+        assert_eq!(program.ask(ADMIT, [stream, 164, 0, 0]), Ok([0; 4]));
+    }
+    assert_eq!(program.ask(ADMIT, [stream, 165, 0, 0]), Err(LIMIT));
+    // One that ends without having asked anything makes room too.
+    world.end(110);
+    world.run();
+    assert_eq!(program.ask(ADMIT, [stream, 165, 0, 0]), Ok([0; 4]));
+}
+
+/// Those that are taken back take no place, although they go on running.
+#[test]
+fn a_thousand_programs_can_be_taken_back() {
+    let world = World::new();
+    let program = world.program(20);
+    let (stream, _) = program.opened();
+    for number in 1_000..2_000 {
+        assert_eq!(program.ask(ADMIT, [stream, number, 0, 0]), Ok([0; 4]));
+        assert_eq!(program.ask(TAKE_BACK, [number, 0, 0, 0]), Ok([0; 4]));
+    }
+}
+
+/// "It ends with that program, and with the one that is admitted."
+#[test]
+fn an_admission_ends_with_either_program() {
+    for ends_first in [20, 30] {
+        let world = World::new();
+        let program = world.program(20);
+        let (stream, flow) = program.opened();
+        world.set_creator(30, 20);
+        program.ask(ADMIT, [stream, 30, 0, 0]).unwrap();
+        assert_eq!(program.close(stream), Ok([0; 4]));
+        world.run();
+        assert!(!world.peer(flow).has_end, "the admission is a user");
+        world.end(ends_first);
+        world.run();
+        assert!(world.peer(flow).has_end, "{ends_first} was the last one");
+    }
+}
+
+/// "A server without room for another client answers the request in step 4 with `LimitReached`.
+/// The admissions stay." `net` has room for 32, so this can happen here.
+#[test]
+fn an_admission_waits_for_a_place() {
+    let world = World::new();
+    let program = world.program(20);
+    let (stream, _) = program.opened();
+    world.set_creator(30, 20);
+    program.ask(ADMIT, [stream, 30, 0, 0]).unwrap();
+    for number in 101..132 {
+        world.program(number).ask(STATE, [0; 4]).unwrap();
+        world.program(number).buffer();
+    }
+    let child = world.program(30);
+    for _ in 0..2 {
+        assert_eq!(child.ask(KIND, [stream, 0, 0, 0]), Err(LIMIT));
+    }
+    world.end(110);
+    world.run();
+    assert_eq!(child.ask(KIND, [stream, 0, 0, 0]), Ok([4, 3, 0, 0]));
+}
+
+/// "This also succeeds if there is no such program [...]. Then the server keeps nothing."
+#[test]
+fn a_program_that_has_ended_is_admitted_to_nothing() {
+    let world = World::new();
+    let program = world.program(20);
+    let (stream, flow) = program.opened();
+    world.set_creator(30, 20);
+    world.end(30);
+    assert_eq!(program.ask(ADMIT, [stream, 30, 0, 0]), Ok([0; 4]));
+    assert_eq!(program.close(stream), Ok([0; 4]));
+    world.run();
+    assert!(world.peer(flow).has_end, "nobody uses it any more");
 }

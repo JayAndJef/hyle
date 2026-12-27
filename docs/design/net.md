@@ -40,7 +40,7 @@ flowchart LR
 
 Everything apart from the small program in `src/bin/server.rs` makes no system call. So all of it is tested on Linux.
 
-**After each message, one function looks at everything:** time limits, answers for those who wait, packets to send, and the next alarm. A part never calls another one to say that something has changed. So nobody can be forgotten. What that costs is not measured yet.
+**After each message, one function looks at everything:** time limits, answers for those who wait, packets to send, [signals for those who do not wait](#programs-that-do-not-wait), and the next alarm. A part never calls another one to say that something has changed. So nobody can be forgotten. What that costs is not measured yet.
 
 ## Example: `connect`
 
@@ -55,6 +55,34 @@ Program 30 calls `connect(10.0.2.2, 80)`. `net` has the address 10.0.2.15, and h
 | 5 | The connection is open. Program 30 gets the number of its stream | |
 
 The answer to the driver in steps 3 and 4 already has the next packet. So each step costs one request, and no signal. A test compares this table with the real packets: `the_example_of_the_design_page_is_true`.
+
+## Programs that do not wait
+
+A program can ask with [`read_now`, `write_now` and `ready`](../spec/streams.md#requests-that-do-not-wait) instead. If a connection is not ready, `net` remembers the question, and signals the program later. For program 30 with stream 7:
+
+| Step | What happens | Remembered |
+|---|---|---|
+| 1 | Program 30 calls `listen` of the protocol for streams, with its Notification. `net` signals it at once, as a test | Nothing |
+| 2 | `read_now(7, 65536)`: nothing has arrived, so the answer is `NotYet` | Stream 7, reading |
+| 3 | The driver hands over a packet with 1,460 bytes for this connection. At the end of this request, `net` signals program 30 | Nothing |
+| 4 | `read_now(7, 65536)`: 1,460 | Nothing |
+
+- **`server` looks at all remembered questions last,** after each request and each signal. By then, those who wait in `read` have got their bytes, and packets to send have made room.
+- **It asks the same two functions as for `read` and `write`,** `Connections::can_read` and `Connections::room`. So "ready" always means that `read` or `write` would not wait.
+- **There are at most 2,048 questions:** 32 programs, 32 connections, and 2 directions. A connection that has ended is always ready, so no question about it stays.
+- **The other end is gone** only when the connection has ended in both directions, or with an error. If the other computer has only said that nothing more comes, it can still take bytes.
+
+`connect`, `accept`, `look_up` and `ping` always wait. A program that calls one of them hears nothing else meanwhile.
+
+**Slots:** a program can hold at most 255 capabilities, and `net` keeps one Notification for each program that listens.
+
+| Slots | For |
+|---|---|
+| 5 | The drivers. There can be 4, and one more slot is there to look at the Notification of a fifth one before refusing it |
+| About 40 | The Endpoint, 31 Replies, the own Notification, and the way to `clock` |
+| All others, more than 180 | The programs with connections. There can be 32 |
+
+So the slots cannot run out, and neither side can take those of the other. If they did, `listen` would fail with `LimitReached`, and all other requests would go on working.
 
 ## The way of a packet from outside
 
@@ -154,6 +182,8 @@ Measured on Linux with the heap of the runtime, and with the program built for r
 | The buffer of each driver, of which there can be 4 | 64 |
 
 PageTables add about 20 more, which is an estimate. **So `net` needs about 260 Pages at the start, 1,860 with everything in use and one driver, and 2,580 in the worst case,** with four drivers. So `net.memory = 2700` is enough for everything that was measured.
+
+**Not in this measurement:** the questions of [programs that do not wait](#programs-that-do-not-wait), and the larger limits of 64 streams and 256 admissions for each program. They need the same heap. If it is full, a request fails with `LimitReached`.
 
 With less, it keeps working. In 48 random sequences with a heap of at most 96, 200, 500 or 16,000 Pages, the server never ended and no bytes went to the wrong program. With 96 Pages no connection could be opened, but names and `ping` still worked. With 500, slightly fewer were opened than with 16,000. What lacked memory failed with `LimitReached`.
 
