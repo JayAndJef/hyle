@@ -215,6 +215,11 @@ static void too_long(int signal) {
     kill(running_case, SIGKILL);
 }
 
+// The most checks of one case that are counted. The codes above it, up to 127, mean that something
+// other than the end of the case has ended it: the layer below the library ends with 101 when it
+// panics and with 102 when a program cannot begin, and a shell with 126 and 127.
+#define MOST_CHECKS 99
+
 // Runs one case in a child. The exit code of the child is the number of its checks, or 128 and the
 // number of its failures. So for a case with failures, only these are counted.
 MAYBE_UNUSED static void run(const char *name, const char *file, int line, void (*function)(void),
@@ -227,7 +232,7 @@ MAYBE_UNUSED static void run(const char *name, const char *file, int line, void 
         alarm((unsigned)seconds);
         function();
         fflush(stdout);
-        _exit(bad ? 128 + (bad < 100 ? bad : 100) : checks < 127 ? checks : 127);
+        _exit(bad ? 128 + (bad < 100 ? bad : 100) : checks < MOST_CHECKS ? checks : MOST_CHECKS);
     }
     if (pid == -1) {
         checks++;
@@ -247,11 +252,16 @@ MAYBE_UNUSED static void run(const char *name, const char *file, int line, void 
     while ((got = waitpid(pid, &status, 0)) == -1 && errno == EINTR) {}
     alarm(0);
     sigaction(SIGALRM, &old, NULL);
-    if (got == pid && WIFEXITED(status) && WEXITSTATUS(status) < 128) {
+    if (got == pid && WIFEXITED(status) && WEXITSTATUS(status) <= MOST_CHECKS) {
         checks += WEXITSTATUS(status);
-    } else if (got == pid && WIFEXITED(status)) {
+    } else if (got == pid && WIFEXITED(status) && WEXITSTATUS(status) >= 128) {
         checks += WEXITSTATUS(status) - 128;
         bad += WEXITSTATUS(status) - 128;
+    } else if (got == pid && WIFEXITED(status)) {
+        checks++;
+        snprintf(text, sizeof text, "case %s ends with code %d", name, WEXITSTATUS(status));
+        errno = 0;
+        report(file, line, text);
     } else {
         int signal = got == pid && WIFSIGNALED(status) ? WTERMSIG(status) : 0;
         checks++;
