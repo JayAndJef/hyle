@@ -20,6 +20,7 @@ mod wire;
 mod world;
 
 mod cards;
+mod chaos;
 mod connect;
 mod dhcp;
 mod names;

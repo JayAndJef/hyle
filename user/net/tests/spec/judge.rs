@@ -62,6 +62,8 @@ pub struct Track {
     pub is_dead: bool,
     /// Up to where the other side has confirmed.
     confirmed: i64,
+    /// The same before the last exchange. `net` may have prepared a packet before the answer came.
+    settled: i64,
     /// Up to where `net` may send.
     edge: i64,
     /// The most bytes in one packet to the other side.
@@ -96,6 +98,7 @@ impl Track {
             has_ended: false,
             is_dead: false,
             confirmed: 0,
+            settled: 0,
             edge: 0,
             most: 536,
             scales: None,
@@ -144,7 +147,12 @@ impl Track {
         if segment.has(ACK) && end >= self.ack && start <= self.promised.max(self.given) {
             let ack = distance(self.first, segment.ack);
             if (0..=self.next()).contains(&ack) {
-                self.confirmed = self.confirmed.max(ack);
+                // `net` may drop a segment that comes too late or has no room, with all that it
+                // says. It must not drop this one.
+                let is_next = start == self.ack && self.given == self.ack;
+                if is_next && (segment.data.is_empty() || start < self.promised) {
+                    self.confirmed = self.confirmed.max(ack);
+                }
                 let shift = self.scales.map_or(0, |(_, other)| other);
                 let window = i64::from(segment.window) << shift;
                 self.edge = self.edge.max(ack + window);
@@ -175,7 +183,7 @@ impl Track {
         let length = long(segment.data.len());
         assert!(start >= 1, "before the first byte");
         assert!(start <= self.next(), "a hole");
-        assert!(start >= self.confirmed, "sent again after the answer");
+        assert!(start >= self.settled, "sent again long after the answer");
         // The pages say nothing about a side that takes less than 48 bytes at once. Many systems
         // send it 48 all the same, because it could make them send thousands of tiny packets.
         let most = self.most.max(48);
@@ -275,6 +283,13 @@ impl Judge {
             ports: Vec::new(),
             asked: Vec::new(),
             has_liar: false,
+        }
+    }
+
+    /// Notes that the driver hands over packets now.
+    pub fn exchanges(&mut self) {
+        for track in self.flows.values_mut() {
+            track.settled = track.confirmed;
         }
     }
 
