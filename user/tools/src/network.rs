@@ -19,6 +19,10 @@ use crate::tool::{self, Tool};
 /// How messages name the server.
 const SERVER: &str = "the network server";
 
+/// What a tool says if the server does not run. If it has crashed, `init` starts it again after a
+/// moment, but a tool that finds nobody cannot know that. The log says it in both cases.
+const NO_SERVER: &str = "there is no network here, and log says why";
+
 /// How many bytes `ping` sends, as on Linux.
 const PING_BYTES: u64 = 56;
 
@@ -36,7 +40,7 @@ const MAX_PINGS: u32 = 1_000;
 /// after a message.
 pub fn network<'a, C: RootCalls>(tool: &Tool<'a, C>) -> Option<Network<'a, C>> {
     Network::new(tool.command.links())
-        .inspect_err(|failure| tool.say(SERVER, reason(*failure)))
+        .inspect_err(|failure| report_server(tool, *failure))
         .ok()
 }
 
@@ -57,6 +61,14 @@ fn reason(failure: Failure) -> &'static str {
     }
 }
 
+/// Prints what is wrong with the server.
+fn report_server<C: RootCalls>(tool: &Tool<'_, C>, failure: Failure) {
+    match failure {
+        Failure::Error(Error::NotFound) => tool.complain(NO_SERVER),
+        failure => tool.say(SERVER, reason(failure)),
+    }
+}
+
 /// Prints why a request about another computer has failed.
 pub fn report<C: RootCalls>(
     tool: &Tool<'_, C>,
@@ -68,12 +80,12 @@ pub fn report<C: RootCalls>(
         // There is no server, or no such name. Only a server can answer a second request.
         Failure::Error(Error::NotFound) => match network.state() {
             Ok(_) => tool.say(computer, "there is no such name"),
-            Err(failure) => tool.say(SERVER, reason(failure)),
+            Err(failure) => report_server(tool, failure),
         },
         Failure::Error(
             NO_NETWORK | REFUSED | TIMED_OUT | RESET | NO_ANSWER | Error::InvalidArgument(_),
         ) => tool.say(computer, reason(failure)),
-        failure => tool.say(SERVER, reason(failure)),
+        failure => report_server(tool, failure),
     }
 }
 
@@ -126,7 +138,7 @@ pub fn net<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &
     let state = match network.state() {
         Ok(state) => state,
         Err(failure) => {
-            tool.say(SERVER, reason(failure));
+            report_server(&tool, failure);
             return tool.result(false);
         }
     };
@@ -163,7 +175,7 @@ pub fn net<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &
     }
     let is_printed = tool.print(&text);
     if let Some(failure) = failure {
-        tool.say(SERVER, reason(failure));
+        report_server(&tool, failure);
     }
     let is_ready = matches!(state, State::Ready(_));
     tool.result(is_printed && is_ready && failure.is_none())
