@@ -401,6 +401,8 @@ pub struct RootStandIn {
     /// How many requests are still carried out before one is refused, and with which error. If
     /// there is a program, only its requests count.
     refusal: Option<(Option<ProgramNumber>, usize, Error)>,
+    /// The name of a program that ends as soon as it begins, and its code.
+    ends_at_begin: Option<(Name, u64)>,
 }
 
 impl RootStandIn {
@@ -424,6 +426,12 @@ impl RootStandIn {
         error: Error,
     ) {
         self.refusal = Some((Some(program), count, error));
+    }
+
+    /// Lets the next program with this name end with `code` as soon as it begins, before its creator
+    /// can do anything else.
+    pub const fn end_at_begin(&mut self, name: Name, code: u64) {
+        self.ends_at_begin = Some((name, code));
     }
 
     /// Sets what `init` hears about the screen. At first, there is none.
@@ -1037,7 +1045,15 @@ impl RootStandIn {
                 programs::Answer::Allow
             }
             programs::Request::Begin { program, .. } => {
-                self.new_one(client, program)?.has_begun = true;
+                let new = self.new_one(client, program)?;
+                new.has_begun = true;
+                let name = new.name;
+                let end = self.ends_at_begin.take_if(|(one, _)| Some(*one) == name);
+                if let Some((_, code)) = end
+                    && let Some(number) = ProgramNumber::new(program)
+                {
+                    self.end(number, Ending::Exited { code }, call);
+                }
                 programs::Answer::Begin
             }
             programs::Request::Exit { code } => {

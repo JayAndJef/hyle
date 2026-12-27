@@ -820,10 +820,44 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
     /// Returns how many Pages a program gets.
     fn pages(&self, program: Program) -> u64 {
         let entry = self.resources(program);
-        let pages = entry.map_or(0, |entry| self.resources.pages(entry));
+        let pages = entry.map_or(0, |entry| {
+            self.resources
+                .pages(entry, |name| self.is_memory_set_aside(name))
+        });
         match program {
             Program::Usb(_) => self.part_of_usb(pages).min(MOST_USB_PAGES),
             _ => pages.max(LEAST_PAGES),
+        }
+    }
+
+    /// Returns whether the memory of the programs with this name in the settings stays free for them.
+    /// That is not so if they belong to a device that Hyle does not use.
+    ///
+    /// The answer does not change any more when `files` starts, the first one that gets a share. If
+    /// `pci` could not say by then which devices there are, they count as there.
+    fn is_memory_set_aside(&self, name: &str) -> bool {
+        let is_one = |program: &Program| program.file() == name;
+        let has_devices = self.screen.is_some() && self.pci_area.is_some();
+        let is_known = self.usb.is_known();
+        if [Program::Stick, Program::Usb(UsbNumber::FIRST)]
+            .iter()
+            .any(is_one)
+        {
+            let is_used = if is_known {
+                self.usb.count() > 0
+            } else {
+                self.can_use_usb()
+            };
+            has_devices && is_used
+        } else if network::PROGRAMS.iter().any(is_one) {
+            let is_used = if is_known {
+                self.network.has_card()
+            } else {
+                self.uses_network && self.missing_network_file().is_none()
+            };
+            has_devices && is_used
+        } else {
+            true
         }
     }
 

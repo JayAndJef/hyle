@@ -68,8 +68,8 @@ impl Mistakes {
 pub(crate) struct Resources {
     /// One entry for each name in the settings.
     pub(crate) programs: [settings::Program<'static>; KINDS],
-    /// How many Pages are left for the shares, after all numbers of Pages.
-    shared: u64,
+    /// How many Pages `init` can give away.
+    free: u64,
 }
 
 impl Resources {
@@ -81,7 +81,8 @@ impl Resources {
         let file = file.unwrap_or_default();
         let mut programs = settings::system(file, &built_in, |mistake| mistakes.add(mistake));
         let mut lines = mistakes.finish();
-        if pages(&programs) > free
+        // This counts all devices, because nobody knows yet which ones there are.
+        if pages(programs.iter()) > free
             && programs.map(|one| one.memory) != built_in.map(|one| one.memory)
         {
             for (program, built_in) in programs.iter_mut().zip(built_in) {
@@ -91,22 +92,29 @@ impl Resources {
                 "{SYSTEM_FILE}: there are only {free} Pages, so no setting of the memory counts"
             ));
         }
-        let shared = free.saturating_sub(pages(&programs));
-        (Self { programs, shared }, lines)
+        (Self { programs, free }, lines)
     }
 
-    /// Returns how many Pages each program of this entry gets.
-    pub(crate) fn pages(&self, program: &settings::Program<'_>) -> u64 {
+    /// Returns how many Pages each program of this entry gets. `is_set_aside` says for the name of
+    /// a program whether its number of Pages must stay free. The others leave it to the shares.
+    pub(crate) fn pages(
+        &self,
+        program: &settings::Program<'_>,
+        is_set_aside: impl Fn(&str) -> bool,
+    ) -> u64 {
         match program.memory {
             Memory::Pages(pages) => pages,
-            Memory::Share(share) => share.of(self.shared),
+            Memory::Share(share) => {
+                let programs = self.programs.iter().filter(|one| is_set_aside(one.name));
+                share.of(self.free.saturating_sub(pages(programs)))
+            }
         }
     }
 }
 
 /// Returns the sum of all numbers of Pages, without the shares.
-fn pages(programs: &[settings::Program<'_>]) -> u64 {
-    programs.iter().fold(0, |sum: u64, program| {
+fn pages<'a>(programs: impl Iterator<Item = &'a settings::Program<'static>>) -> u64 {
+    programs.fold(0, |sum: u64, program| {
         let pages = match program.memory {
             Memory::Pages(pages) => pages.saturating_mul(program.count.into()),
             Memory::Share(_) => 0,
