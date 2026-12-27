@@ -43,8 +43,8 @@ After the last word, everything up to the end of the Page is 0.
 | 152 to 159 | The number of its creator. Neither of the two is 0 or above 2^48 − 1 |
 | 160 to 167 | The set of [signals](copies.md#operations) that the program ignores |
 | 168 to 175 | The set of signals that it blocks |
-| 176 to 191 | When its alarm is due: whole seconds since 1970 and billionths, each with 8 bytes. Both are 0 if it has none |
-| 192 to 199 | After how many billionths of a second the alarm comes again, or 0 |
+| 176 to 191 | When its alarm is due: whole seconds since 1970 and billionths, each with 8 bytes. There are fewer than 1,000,000,000 billionths. Both are 0 if it has none |
+| 192 to 199 | After how many billionths of a second the alarm comes again, or 0. Without an alarm, it is 0 |
 | 200 to 203 | How many entries the environment has |
 | 204 to 207 | What `umask` was set to |
 | 208 to 211 | Which streams lead nowhere, as a sum: 1 for `stdin`, 2 for `stdout`, 4 for `stderr` |
@@ -62,9 +62,9 @@ After the last word, everything up to the end of the Page is 0.
 | 0 to 3 | Its number |
 | 4 to 7 | What it is: 1 for a stream, 2 for a folder, 3 for `/dev/null`, 4 for `/dev/zero`, 5 for `/dev/random` |
 | 8 to 11 | The sum of 1 for reading, 2 for writing, 4 if every write goes to the end, and 8 for `O_NONBLOCK` |
-| 12 to 15 | The number of the lowest descriptor that is the same as this one, because one of them came from `dup`. That one stands before it in the page. Otherwise its own number |
+| 12 to 15 | The number of the lowest descriptor that is the same as this one, because one of them came from `dup`. That one stands before it in the page, has its own number here, and the same bytes 4 to 11 and 16 to 47, and the same path. Otherwise its own number |
 | 16 to 47 | The stream, as in bytes 24 to 55 of the page. 0 if it is none |
-| 48 to 51 | The length of the path, or 0 |
+| 48 to 51 | The length of the path of a folder, which is not 0. Otherwise 0. The path can have any bytes but 0 |
 | 52 to 55 | 0 |
 
 **The descriptors count for a Unix program,** and the three streams at the start of the page for one of Hyle. Whoever starts a program fills in both. The two streams of the terminal in bytes 120 to 143 have the numbers [1 and 2](terminal.md#its-two-streams).
@@ -82,7 +82,9 @@ A creator can do whatever it wants with a new program anyway. So a mistake here 
 1. The bytes 0 to 11 are as above, and the number of used bytes is from 120, or 216 in version 2, to 262,144.
 2. Every word ends within the used bytes. In version 1, it is UTF-8, and after the last word, no used byte is left.
 3. The name of a stream is a valid name or empty, and its number is 0 exactly if the name is empty.
-4. In version 2, no word and no entry of the environment has the byte 0. Every entry and every descriptor with its path ends within the used bytes, and after the last descriptor, none is left. The numbers of the descriptors rise, and all that is 0 above is 0. A stream that leads nowhere has no name. A program for Hyle checks only what it uses, and that its words are UTF-8.
+4. In version 2, no word and no entry of the environment has the byte 0. Every entry and every descriptor with its path ends within the used bytes, and after the last descriptor, none is left. The numbers of the descriptors rise, and all that is 0 above is 0. A number for which there is no meaning above is wrong, and so is a sum with an unknown part. A stream that leads nowhere has no name.
+
+A program for Hyle checks only what it uses of version 2: the sizes, that its words are UTF-8, its three streams, and which of them lead nowhere. So it takes a word with the byte 0, as in version 1.
 
 If something is wrong, the program ends with the code 358, which is 256 + 102. After a panic, it is 357, or 256 + 101. A shell shows the lowest 8 bits. It cannot end with a code above 255 itself, so nobody can take its `exit` for such a failure.
 
