@@ -83,6 +83,8 @@ struct State {
     raw: VecDeque<Vec<u8>>,
     /// How many packets have arrived.
     packets: usize,
+    /// How many bytes the web server has received.
+    received: usize,
     /// How often Hyle has got an address.
     leases: usize,
     /// The names for which it has asked.
@@ -167,6 +169,11 @@ impl FarEnd {
     /// Returns how many packets of Hyle have arrived.
     pub fn packets(&self) -> usize {
         self.shared.state().packets
+    }
+
+    /// Returns how many bytes the web server has received.
+    pub fn received(&self) -> usize {
+        self.shared.state().received
     }
 
     /// Returns how often Hyle has got an address.
@@ -495,10 +502,14 @@ impl Computer {
                 continue;
             }
             if socket.can_recv() {
-                let _ = socket.recv(|bytes| {
-                    visitor.request.extend_from_slice(bytes);
-                    (bytes.len(), ())
+                let is_asking = visitor.answer.is_none();
+                let count = socket.recv(|bytes| {
+                    if is_asking {
+                        visitor.request.extend_from_slice(bytes);
+                    }
+                    (bytes.len(), bytes.len())
                 });
+                self.shared.state().received += count.unwrap_or(0);
             }
             let Some(answer) = &mut visitor.answer else {
                 if visitor.request.windows(4).any(|four| four == b"\r\n\r\n") {

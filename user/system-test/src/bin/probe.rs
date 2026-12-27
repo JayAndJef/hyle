@@ -9,6 +9,8 @@
 //! | `probe hang-terminal` | Lets the terminal compute without end, in the same way |
 //! | `probe sum /home/a` | Prints a number that depends on every byte of a file |
 //! | `probe network` | Tries to connect to 10.0.2.2, and to listen |
+//! | `probe flood` | Sends to 10.0.2.2 without end |
+//! | `probe compute 100` | Computes for a while: 100 million steps |
 //! | `probe serve 8080 3` | Listens at this port, and sends 3 visitors back what they have sent |
 //!
 //! It starts itself with three other words, which are of no use in the shell: `caged`, `inner`
@@ -83,6 +85,15 @@ fn main(command: &'static Command, words: Words<'static>) -> u64 {
             try_network(command);
             Ok(0)
         }
+        Some("flood") => flood(command).map(|()| 0),
+        Some("compute") => {
+            let millions: u32 = words.next().and_then(|word| word.parse().ok()).unwrap_or(1);
+            let mut sum = 0_u64;
+            for step in 0..u64::from(millions) * 1_000_000 {
+                sum = core::hint::black_box(sum.wrapping_mul(31).wrapping_add(step));
+            }
+            Ok(0)
+        }
         Some("serve") => {
             let port = words.next().and_then(|word| word.parse().ok());
             let count = words.next().and_then(|word| word.parse().ok());
@@ -100,7 +111,7 @@ fn main(command: &'static Command, words: Words<'static>) -> u64 {
         _ => {
             eprintln!(
                 "probe: one of these is missing: power, files, crash-terminal, hang-terminal, \
-                 sum, network, serve"
+                 sum, network, flood, compute, serve"
             );
             Ok(1)
         }
@@ -137,6 +148,17 @@ fn try_network(command: &Command) {
     let listen = Network::new(command.links())
         .and_then(|network| network.listen(HTTP).and_then(Listener::stop));
     say("listen", listen);
+}
+
+/// Asks for a page that never comes, and then sends without end, although nobody wants it.
+fn flood(command: &Command) -> Result<(), Failure> {
+    let network = Network::new(command.links())?;
+    let stream = network.connect(Ipv4Addr::new(10, 0, 2, 2), HTTP)?;
+    stream.write(b"GET /silent HTTP/1.0\r\n\r\n")?;
+    let bytes = [b'x'; 16_384];
+    loop {
+        stream.write(&bytes)?;
+    }
 }
 
 /// Sends so many visitors back what they have sent, one after the other.
