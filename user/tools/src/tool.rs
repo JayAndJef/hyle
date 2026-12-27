@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 use protocol::files::{
-    self, DISK_FAILED, FULL, IS_A_FOLDER, NOT_A_FOLDER, NOT_EMPTY, OTHER_PLACE, PATH_TOO_LONG,
-    TOO_FAR,
+    self, DISK_FAILED, FULL, IS_A_FOLDER, NOT_A_FOLDER, NOT_A_LINK, NOT_EMPTY, OTHER_PLACE,
+    PATH_TOO_LONG, TOO_FAR, TOO_MANY_LINKS,
 };
 use protocol::pipes::NO_READER_CODE;
 use protocol::{Error, Failure, Name};
@@ -260,6 +260,8 @@ pub fn reason(failure: Failure) -> &'static str {
         PATH_TOO_LONG => "the path is too long",
         DISK_FAILED => "the disk does not work",
         OTHER_PLACE => "it is at another place, and must be copied",
+        TOO_MANY_LINKS => "too many links lead to each other",
+        NOT_A_LINK => "it is no link",
         Error::Other(_) => "an unknown error",
     }
 }

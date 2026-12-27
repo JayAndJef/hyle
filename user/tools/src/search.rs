@@ -5,7 +5,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use protocol::Failure;
-use protocol::files::{EntryKind, IS_A_FOLDER};
+use protocol::files::{EntryKind, IS_A_FOLDER, Thing};
 use runtime::command::Command;
 use runtime::root::RootCalls;
 
@@ -138,8 +138,9 @@ impl<C: RootCalls> Grep<'_, '_, C> {
                 loop {
                     match walk.next() {
                         None => break Ok(()),
-                        Some(Ok(EntryKind::Folder)) => {}
-                        Some(Ok(EntryKind::File)) => {
+                        // On Linux, it also follows only links in the command.
+                        Some(Ok(Thing::Folder | Thing::Link)) => {}
+                        Some(Ok(Thing::File)) => {
                             let path = walk.path();
                             // Without a folder in the command, nobody expects `./`.
                             let short = path.strip_prefix("./").filter(|_| folder.is_none());

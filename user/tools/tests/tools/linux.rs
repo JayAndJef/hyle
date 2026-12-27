@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -31,6 +32,9 @@ const FILES: [&str; 12] = [
     "full/a/",
 ];
 
+/// Where our tools work. A link that leads here leads to a [`Folder`] for the tools of this computer.
+const HOME: &str = "/home/";
+
 /// A new folder, which disappears with this value.
 pub struct Folder(pub PathBuf);
 
@@ -47,8 +51,15 @@ impl Folder {
     }
 
     fn new() -> Self {
+        let folder = Self::with(&FILES);
+        fs::write(folder.0.join("full/d"), "full/d").unwrap();
+        folder
+    }
+
+    /// Makes files and folders as `World::with` does.
+    pub fn with(paths: &[&str]) -> Self {
         let folder = Self::empty();
-        for path in FILES {
+        for path in paths {
             let whole = folder.0.join(path);
             if path.ends_with('/') {
                 fs::create_dir_all(whole).unwrap();
@@ -57,13 +68,21 @@ impl Folder {
                 fs::write(whole, path).unwrap();
             }
         }
-        fs::write(folder.0.join("full/d"), "full/d").unwrap();
         folder
+    }
+
+    /// Makes a link. A target in `/home` lies in this folder instead.
+    pub fn link(&self, path: &str, target: &str) {
+        let target = match target.strip_prefix(HOME) {
+            Some(rest) => self.0.join(rest),
+            None => target.into(),
+        };
+        symlink(target, self.0.join(path)).unwrap();
     }
 
     /// Runs a tool of this computer. Returns its result, its output and whether it has printed
     /// a message.
-    fn run(&self, line: &str) -> (u64, String, bool) {
+    pub fn run(&self, line: &str) -> (u64, String, bool) {
         let (result, out, has_message) = self.run_line(&Line::read(line));
         (result, String::from_utf8(out).unwrap(), has_message)
     }
@@ -104,12 +123,17 @@ impl Folder {
     }
 
     /// Returns the same as `World::tree`.
-    fn tree(&self) -> Vec<(String, String)> {
+    pub fn tree(&self) -> Vec<(String, String)> {
         fn add(folder: &Path, before: &str, tree: &mut Vec<(String, String)>) {
             for entry in fs::read_dir(folder).unwrap() {
                 let entry = entry.unwrap();
                 let path = format!("{before}{}", entry.file_name().to_str().unwrap());
-                if entry.file_type().unwrap().is_dir() {
+                let kind = entry.file_type().unwrap();
+                if kind.is_symlink() {
+                    let target = fs::read_link(entry.path()).unwrap();
+                    let target = target.into_os_string().into_string().unwrap();
+                    tree.push((format!("{path}@"), target));
+                } else if kind.is_dir() {
                     let path = format!("{path}/");
                     add(&entry.path(), &path, tree);
                     tree.push((path, String::new()));
@@ -120,6 +144,12 @@ impl Folder {
         }
         let mut tree = Vec::new();
         add(&self.0, "", &mut tree);
+        let here = format!("{}/", self.0.display());
+        for (_, contents) in &mut tree {
+            if let Some(rest) = contents.strip_prefix(&here) {
+                *contents = format!("{HOME}{rest}");
+            }
+        }
         tree.sort();
         tree
     }

@@ -2,7 +2,7 @@
 //! does not show, and where they differ on purpose.
 
 use protocol::Error;
-use protocol::files::{self, LIST};
+use protocol::files::{self, ENTRIES};
 use protocol::start_page::Streams;
 use protocol::streams::{self, CLOSE, READ};
 
@@ -167,8 +167,8 @@ fn folders_come_in_the_order_of_their_names() {
     let all = ".\n./a\n./a/1\n./a/1/x\n./a/2\n./a.b\n./b\n./c\n";
     assert_eq!(world.run("find"), ran(0, all, ""));
     assert_eq!(world.run("find c b"), ran(0, "c\nb\n", ""));
-    let all =
-        "/\n/bin\n/home\n/home/a\n/home/a/1\n/home/a/1/x\n/home/a/2\n/home/a.b\n/home/b\n/home/c\n";
+    let all = "/\n/bin\n/home\n/home/a\n/home/a/1\n/home/a/1/x\n/home/a/2\n/home/a.b\n/home/b\n/home/c\n\
+        /tmp\n";
     assert_eq!(world.run("find /"), ran(0, all, ""));
     assert_eq!(world.run("find / -name /"), ran(0, "/\n", ""));
     let ran = world.run("grep -r -c / /");
@@ -180,7 +180,7 @@ fn folders_come_in_the_order_of_their_names() {
 fn a_folder_that_cannot_be_read_does_not_stop_them() {
     for (line, result) in [("find", 1), ("grep -r x", 2)] {
         let world = World::with(&["a/x", "b/x", "c"]);
-        world.refuse(files::NUMBER.get(), LIST, 1, Error::NotAllowed);
+        world.refuse(files::NUMBER.get(), ENTRIES, 1, Error::NotAllowed);
         let ran = world.run(line);
         let name = line.split(' ').next().unwrap();
         let message = format!("{name}: ./a: not allowed\n");
@@ -299,9 +299,12 @@ fn without_a_file_server_they_still_read_what_is_typed() {
 #[test]
 fn df_says_how_much_room_there_is() {
     let world = World::with_limit(1_000);
-    // `/`, `/bin` and `/home` are 3 Pages, and a file of 5,000 bytes is another 3.
+    // `/` and `/home` are 2 Pages, and a file of 5,000 bytes is another 3. `/bin` and `/tmp` do not
+    // count, and neither does what is in them.
     world.write("a", &[0; 5_000]);
-    let table = "        total  used  free\nFiles:   4000    24  3976\n";
+    world.write("/bin/a", &[0; 5_000]);
+    world.write("/tmp/a", &[0; 5_000]);
+    let table = "        total  used  free\nFiles:   4000    20  3980\n";
     assert_eq!(world.run("df"), ran(0, table, ""));
     world.fails("df -h", "df: -h: there is no such option");
     world.fails("df a", "df: a: this tool has no arguments");

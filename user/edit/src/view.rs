@@ -3,6 +3,15 @@
 //! Each request to the terminal costs time, and so does each character. So all of a picture goes
 //! out at once, and of each row only the part from the first to the last cell that differs. If
 //! nothing differs, nothing is printed.
+//!
+//! **Such a part never begins or ends within a wide character.** Its second cell is always a space
+//! with the same look as the first one. So if the first cells of two pictures are the same, the
+//! second ones are too, and a part begins with a whole character in both. The terminal writes the
+//! second cell by itself, and that is why it is skipped here. If a part ends with a first cell, the
+//! terminal has the space behind it already, or gets it now.
+//!
+//! If something narrow replaces the first cell, the terminal keeps the space of the second one with
+//! its old look. The picture before has the same there.
 
 use alloc::string::String;
 use alloc::vec;
@@ -58,12 +67,16 @@ impl View {
             let last = old.iter().zip(new).rposition(differs).unwrap_or(first);
             // Behind this, everything is empty.
             let filled = new.iter().rposition(|cell| *cell != Cell::EMPTY);
-            let filled = filled.map_or(0, |last| last + 1);
+            let filled = filled.map_or(0, |last| last + cells_of(new.get(last)));
             // `write!` into a `String` never fails.
             let _ = write!(out, "\x1b[{};{}H", row + 1, first + 1);
-            for cell in new.get(first..filled.min(last + 1)).unwrap_or_default() {
+            let mut place = first;
+            while let Some(cell) = new.get(place)
+                && place < filled.min(last + 1)
+            {
                 mark(&mut is_marked, cell.is_marked, out);
                 out.push(cell.character);
+                place += cells_of(Some(cell));
             }
             if filled <= last {
                 // The row is not full, so the cursor has moved on to the first empty place.
@@ -78,6 +91,15 @@ impl View {
             let _ = write!(out, "\x1b[{};{}H", row + 1, column + 1);
             self.cursor = Some(picture.cursor);
         }
+    }
+}
+
+/// Returns how many cells belong to a character that begins in this one.
+fn cells_of(first: Option<&Cell>) -> usize {
+    if first.is_some_and(|cell| cell.is_wide()) {
+        2
+    } else {
+        1
     }
 }
 

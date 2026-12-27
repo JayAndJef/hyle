@@ -1,7 +1,7 @@
 //! `rm` and `mkdir`: what they say, and what stays after an error. `linux.rs` has the rest.
 
 use protocol::Error;
-use protocol::files::{self, FULL, LIST, MAKE_FOLDER, NOT_EMPTY, REMOVE};
+use protocol::files::{self, ENTRIES, FULL, MAKE_FOLDER, NOT_EMPTY, REMOVE};
 
 use crate::world::{World, ran};
 
@@ -45,7 +45,7 @@ fn what_cannot_be_removed_stays_with_all_folders_on_the_way() {
     assert_eq!(world.paths(), "d/ d/b/ d/b/k");
 
     let world = World::with(&["d/a/x", "d/b/y"]);
-    world.refuse(files::NUMBER.get(), LIST, 1, Error::NotAllowed);
+    world.refuse(files::NUMBER.get(), ENTRIES, 1, Error::NotAllowed);
     world.fails("rm -r d/", "rm: d/a: not allowed");
     assert_eq!(world.paths(), "d/ d/a/ d/a/x");
 
@@ -82,7 +82,10 @@ fn folders_that_belong_to_the_system_stay() {
     world.fails("rm -r /bin", "rm: /bin/ls: not allowed");
     // As on Linux: what is in it goes, and only then it turns out that the folder has to stay.
     world.fails("rm -r /home", "rm: /home: not allowed");
-    assert_eq!(world.tree("/").len(), 3);
+    world.write("/tmp/a", b"");
+    world.fails("rm -r /tmp", "rm: /tmp: not allowed");
+    let paths = ["bin/", "bin/ls", "home/", "tmp/"].map(|path| (path.into(), String::new()));
+    assert_eq!(world.tree("/"), paths);
 }
 
 #[test]

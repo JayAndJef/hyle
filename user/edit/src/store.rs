@@ -4,11 +4,12 @@
 //! | Step | Request | If it fails |
 //! |---|---|---|
 //! | 1 | `look_up(NAME)`: is it the file that was opened or saved here? Not after a question | Nothing has happened |
-//! | 2 | `open(NAME.new)`, which must make it. After a question, it may also be there already | The same |
-//! | 3 | `write`, 64 KiB at a time | `NAME.new` is removed |
-//! | 4 | `close` | The same |
-//! | 5 | `look_up(NAME.new)`, to know the file again next time | The same |
-//! | 6 | `rename(NAME.new, NAME)`, which changes neither number, size nor time | The same |
+//! | 2 | `read_link(NAME)`, again as long as it is a link. `NAME` is the last one from here on | The same |
+//! | 3 | `open(NAME.new)`, which must make it. After a question, it may also be there already | The same |
+//! | 4 | `write`, 64 KiB at a time | `NAME.new` is removed |
+//! | 5 | `close` | The same |
+//! | 6 | `look_up(NAME.new)`, to know the file again next time | The same |
+//! | 7 | `rename(NAME.new, NAME)`, which changes neither number, size nor time | The same |
 //!
 //! So the old file is there until the last step replaces it. If removing `NAME.new` fails too, as
 //! on a disk that does not work, it stays, and the next try asks about it.
@@ -20,7 +21,7 @@ use alloc::vec::Vec;
 
 use protocol::files::{
     Create, DISK_FAILED, EntryKind, FULL, How, IS_A_FOLDER, MAX_NAME, MAX_PATH, NOT_A_FOLDER,
-    OTHER_PLACE, PATH_TOO_LONG,
+    OTHER_PLACE, PATH_TOO_LONG, TOO_MANY_LINKS,
 };
 use protocol::{Error, Failure};
 use runtime::files::{Files, Found};
@@ -64,6 +65,7 @@ pub fn reason(failure: Failure) -> &'static str {
         PATH_TOO_LONG => "the path is too long",
         DISK_FAILED => "the disk does not work",
         OTHER_PLACE => "it is at another place, and must be copied",
+        TOO_MANY_LINKS => "too many links lead to each other",
         Error::Other(_) => "an unknown error",
     }
 }
@@ -173,8 +175,12 @@ fn try_to_save<C: RootCalls>(
     if name.len() > MAX_NAME - NEW.len() {
         return Err(Saved::Failed("the name has more than 248 bytes"));
     }
+    // The text replaces the file behind a link, and not the link. If somebody makes a link after this,
+    // it does not count.
+    let path = files.behind_links(path, NEW.len());
+    let path = path.map_err(|failure| Saved::Failed(reason(failure)))?;
     if !save.may_replace {
-        match files.look_up(path) {
+        match files.look_up(&path) {
             Ok(found) if found.kind == EntryKind::File => match save.known {
                 Some(known) if known == found => {}
                 Some(_) => return Err(Saved::Changed),
@@ -202,7 +208,14 @@ fn try_to_save<C: RootCalls>(
         },
         empty: true,
     };
-    let stream = match files.open(&new, how) {
+    let mut opened = files.open_or_refuse(&new, how, false);
+    if matches!(opened, Err(Failure::Error(TOO_MANY_LINKS))) {
+        // This is a link, which may be replaced too. What is behind it stays as it is.
+        opened = files
+            .remove(&new, EntryKind::File)
+            .and_then(|()| files.open_or_refuse(&new, how, false));
+    }
+    let stream = match opened {
         Ok(opened) => opened.stream,
         Err(Failure::Error(Error::AlreadyExists)) => return Err(Saved::NewExists),
         Err(Failure::Error(Error::NotFound)) => {
@@ -218,7 +231,7 @@ fn try_to_save<C: RootCalls>(
     let closed = stream.close();
     let result = written.and(closed).and_then(|()| {
         let found = files.look_up(&new)?;
-        files.rename(&new, path)?;
+        files.rename(&new, &path)?;
         Ok(found)
     });
     match result {

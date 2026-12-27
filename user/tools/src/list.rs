@@ -8,10 +8,9 @@ use core::fmt::Write as _;
 
 use protocol::Failure;
 use protocol::clock::Zone;
-use protocol::files::EntryKind;
+use protocol::files::{Details, Thing};
 use protocol::streams::Kind;
 use runtime::command::Command;
-use runtime::files::{Found, Listed};
 use runtime::root::RootCalls;
 use runtime::terminal::Terminal;
 
@@ -58,9 +57,9 @@ pub fn ls<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'
     let mut is_done = true;
     let (mut files, mut folders) = (Vec::new(), Vec::new());
     for path in &paths {
-        match tree.look_up(path) {
-            Ok(found) if found.kind == EntryKind::Folder => folders.push(*path),
-            Ok(found) => files.push(entry(path, found)),
+        match look_at(&tree, path, look.is_long) {
+            Ok(details) if details.thing == Thing::Folder => folders.push(*path),
+            Ok(details) => files.push(look.entry(&tree, path, path, details)),
             Err(failure) => {
                 tool.report(path, failure);
                 is_done = false;
@@ -75,7 +74,7 @@ pub fn ls<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'
         }
     }
     for path in folders {
-        let entries = match list(&tree, path, is_all) {
+        let entries = match look.list(&tree, path, is_all) {
             Ok(entries) => entries,
             Err(failure) => {
                 tool.report(path, failure);
@@ -101,33 +100,32 @@ pub fn ls<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'
     tool.result(is_done)
 }
 
-/// Gives a name to what `look_up` has found.
-fn entry(name: &str, found: Found) -> Listed {
-    Listed {
-        name: name.into(),
-        kind: found.kind,
-        size: found.size,
-        time: found.time,
-    }
+/// One row of the output, or one name.
+struct Entry {
+    /// Its name, or the path from the command.
+    name: String,
+    /// What it is.
+    thing: Thing,
+    /// The size of a file, the length of the target of a link, or 0.
+    size: u64,
+    /// The time of the last change, in seconds since 1970.
+    time: u64,
+    /// Where a link leads, if somebody wants to know.
+    target: Option<String>,
 }
 
-/// Returns what is in a folder, in the order of the bytes of the names. `is_all` also returns
-/// what begins with `.`, and both folders that the server does not list.
-fn list<C: RootCalls>(
+/// Returns what a path in the command means. As on Linux, `-l` is about a link itself, and
+/// otherwise a link counts as its target, if there is one.
+fn look_at<C: RootCalls>(
     tree: &Tree<'_, C>,
     path: &str,
-    is_all: bool,
-) -> Result<Vec<Listed>, Failure> {
-    let mut entries = tree.list(path)?;
-    if is_all {
-        for name in [".", ".."] {
-            entries.push(entry(name, tree.look_up(&join(path, name))?));
-        }
-        entries.sort_unstable_by(|left, right| left.name.cmp(&right.name));
-    } else {
-        entries.retain(|entry| !entry.name.starts_with('.'));
+    is_long: bool,
+) -> Result<Details, Failure> {
+    let details = tree.look_at(path, false)?;
+    if is_long || details.thing != Thing::Link {
+        return Ok(details);
     }
-    Ok(entries)
+    Ok(tree.look_at(path, true).unwrap_or(details))
 }
 
 /// Returns how many characters fit into a row of the terminal, or `None` if the output goes
@@ -155,21 +153,80 @@ struct Look {
 }
 
 impl Look {
+    /// Gives a name to something that lies at `path`. With `-l`, it also finds out where a link leads.
+    fn entry<C: RootCalls>(
+        &self,
+        tree: &Tree<'_, C>,
+        path: &str,
+        name: &str,
+        details: Details,
+    ) -> Entry {
+        let is_shown = self.is_long && details.thing == Thing::Link;
+        // If it has gone since, only its name is left to show.
+        let target = is_shown.then(|| tree.read_link(path).unwrap_or_default());
+        Entry {
+            name: name.into(),
+            thing: details.thing,
+            size: details.size,
+            time: details.time.seconds(),
+            target: target.map(|target| String::from_utf8_lossy(&target).into()),
+        }
+    }
+
+    /// Returns what is in a folder, in the order of the bytes of the names. `is_all` also returns
+    /// what begins with `.`, and both folders that the server does not list.
+    fn list<C: RootCalls>(
+        &self,
+        tree: &Tree<'_, C>,
+        path: &str,
+        is_all: bool,
+    ) -> Result<Vec<Entry>, Failure> {
+        let mut entries = Vec::new();
+        for member in tree.list(path)? {
+            if !is_all && member.name.starts_with('.') {
+                continue;
+            }
+            let is_shown = self.is_long && member.thing == Thing::Link;
+            let target = is_shown.then(|| tree.read_link(&join(path, &member.name)));
+            let target = target.map(|target| target.unwrap_or_default());
+            entries.push(Entry {
+                name: member.name,
+                thing: member.thing,
+                size: member.size,
+                time: member.time.seconds(),
+                target: target.map(|target| String::from_utf8_lossy(&target).into()),
+            });
+        }
+        if is_all {
+            for name in [".", ".."] {
+                let path = join(path, name);
+                entries.push(self.entry(tree, &path, name, tree.look_at(&path, true)?));
+            }
+            entries.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+        }
+        Ok(entries)
+    }
+
     /// Returns the text for some files and folders.
-    fn show(&self, entries: &[Listed]) -> String {
+    fn show(&self, entries: &[Entry]) -> String {
         let mut text = String::new();
         if self.is_long {
             let sizes = entries.iter().map(|entry| format!("{}", entry.size).len());
             let width = sizes.max().unwrap_or(0);
             for entry in entries {
-                let kind = match entry.kind {
-                    EntryKind::File => '-',
-                    EntryKind::Folder => 'd',
+                let kind = match entry.thing {
+                    Thing::File => '-',
+                    Thing::Folder => 'd',
+                    Thing::Link => 'l',
                 };
                 let (size, date) = (entry.size, Date::new(entry.time, self.zone));
                 let name = self.colour(entry);
                 // Writing into a `String` never fails.
-                let _ = writeln!(text, "{kind} {size:>width$} {date:#} {name}");
+                let _ = write!(text, "{kind} {size:>width$} {date:#} {name}");
+                if let Some(target) = &entry.target {
+                    let _ = write!(text, " -> {}", self.name(target));
+                }
+                text.push('\n');
             }
         } else if let Some(width) = self.terminal {
             let names: Vec<_> = entries
@@ -195,11 +252,17 @@ impl Look {
         }
     }
 
-    /// Returns the name of a file or folder. In a terminal, folders are bold and blue.
-    fn colour(&self, entry: &Listed) -> String {
+    /// Returns the name of something. In a terminal, folders are bold and blue, and links are bold
+    /// and cyan.
+    fn colour(&self, entry: &Entry) -> String {
         let name = self.name(&entry.name);
-        if self.terminal.is_some() && entry.kind == EntryKind::Folder {
-            format!("\x1b[1;34m{name}\x1b[0m")
+        let colour = match entry.thing {
+            Thing::Folder => 34,
+            Thing::Link => 36,
+            Thing::File => return name,
+        };
+        if self.terminal.is_some() {
+            format!("\x1b[1;{colour}m{name}\x1b[0m")
         } else {
             name
         }

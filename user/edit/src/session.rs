@@ -16,22 +16,23 @@
 //! The text has all rows but the last. **With a single row, the text gets it,** and what is asked
 //! or said covers it for that time. Nobody could see what they type otherwise.
 //!
-//! Only the line of the cursor moves sideways. How far depends only on the column of the cursor,
-//! and not on where it was before. `<` and `>` in exchanged colours say that a line goes on.
+//! Only the line of the cursor moves sideways. How far depends only on the column of the cursor and
+//! on the character there, and not on where it was before. `<` and `>` in exchanged colours say that a line goes on.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 use core::mem;
 use core::ops::Range;
 
 use protocol::files::MAX_PATH;
 use protocol::keyboard::{Key, KeyCode, Special};
-use protocol::terminal::Size;
+use protocol::terminal::{self, Size};
 use runtime::files::Found as Version;
 
 use crate::editor::{Editor, Move, Refusal};
-use crate::shape::{Cell, add_cells};
+use crate::shape::{Cell, add_cells, cut};
 use crate::text::{Place, Text};
 
 /// What stands behind the name of the new file while saving.
@@ -515,27 +516,46 @@ fn change_input(input: &mut String, code: KeyCode, ctrl: bool) -> Input {
     Input::Nothing
 }
 
-/// Replaces characters that would control the terminal by `?`.
+/// Replaces characters that would control the terminal by `?`, and others that it does not show by
+/// their number, such as `<301>`.
 pub fn visible(text: &str) -> String {
-    let replace = |character: char| {
+    let mut shown = String::with_capacity(text.len());
+    for character in text.chars() {
         if character.is_control() {
-            '?'
+            shown.push('?');
+        } else if terminal::width(character) == 0 {
+            // Writing into a `String` never fails.
+            let _ = write!(shown, "<{:x}>", u32::from(character));
         } else {
-            character
+            shown.push(character);
         }
-    };
-    text.chars().map(replace).collect()
+    }
+    shown
+}
+
+/// Returns the cells of a text for the last row, which are all marked. It comes from [`visible`].
+fn marked(text: &str) -> Vec<Cell> {
+    let mut cells = Vec::with_capacity(text.len());
+    for character in text.chars() {
+        add_cells(character, cells.len(), true, &mut cells);
+    }
+    cells
 }
 
 /// Returns how far the line of the cursor moves to the left, if the cursor is in this column.
+/// `is_wide` says whether a wide character is there, which is visible as a whole then.
 ///
 /// It moves by half a screen at a time. The first and the last column stay free for the marks.
-const fn moved(column: usize, columns: usize) -> usize {
+fn moved(column: usize, is_wide: bool, columns: usize) -> usize {
+    // One column has no room for a wide character anyway.
+    let last = column + usize::from(is_wide && columns > 1);
     if columns < MIN_FOR_MARKS {
-        return column.saturating_sub(columns - 1);
+        return last.saturating_sub(columns - 1);
     }
     let step = columns / 2;
-    column.saturating_sub(columns - 2).div_ceil(step) * step
+    let left = last.saturating_sub(columns - 2).div_ceil(step) * step;
+    // With 4 columns, half a screen can be too far for a wide character.
+    left.min(column.saturating_sub(1))
 }
 
 /// What belongs on the screen.
@@ -550,7 +570,9 @@ impl Session {
         let rows = self.text_rows();
         self.top = scroll(self.top, line, rows);
 
-        let left = moved(column, self.columns);
+        let next = text.next(cursor);
+        let is_wide = next.is_some_and(|(character, _)| terminal::width(character) == 2);
+        let left = moved(column, is_wide, self.columns);
         let found = self.found();
         let text = self.editor.text();
         let mut cells = Vec::with_capacity(self.columns.saturating_mul(self.rows));
@@ -611,23 +633,28 @@ impl Session {
             place = next;
         }
         // There is more if a part of the last character does not fit, or another one follows.
+        // The row is full then.
         let goes_on = cells.len() > end
             || matches!(text.next(place), Some((character, _)) if character != '\n');
-        cells.truncate(end);
+        let has_marks = self.columns >= MIN_FOR_MARKS;
+        let mark = |character| Cell {
+            character,
+            is_marked: true,
+        };
+        if goes_on && has_marks {
+            // The mark can take the place of a second half.
+            cut(cells, end - 1);
+            cells.push(mark('>'));
+        } else {
+            cut(cells, end);
+        }
+        // If the first half of a character goes, the second one is a space already.
         cells.drain(first..first + hidden.min(cells.len() - first));
-        if self.columns >= MIN_FOR_MARKS {
-            let mark = |character| Cell {
-                character,
-                is_marked: true,
-            };
-            if left > 0
-                && let Some(cell) = cells.get_mut(first)
-            {
-                *cell = mark('<');
-            }
-            if goes_on && let Some(cell) = cells.get_mut(first + self.columns - 1) {
-                *cell = mark('>');
-            }
+        if left > 0
+            && has_marks
+            && let Some(cell) = cells.get_mut(first)
+        {
+            *cell = mark('<');
         }
         place
     }
@@ -637,19 +664,19 @@ impl Session {
     fn last_row(&self) -> Option<(Vec<Cell>, Option<usize>)> {
         let last = self.columns - 1;
         let input = |label: &str, input: &str| {
-            let mut row = format!("{label}: {}", visible(input));
-            let length = row.chars().count();
-            // The end is what somebody types, and the cursor needs a column behind it.
-            if let Some((start, _)) = row.char_indices().nth(length.saturating_sub(last)) {
-                row.drain(..start);
-            }
-            (row, Some(length.min(last)))
+            let mut row = marked(&format!("{label}: {}", visible(input)));
+            // The end is what somebody types, and the cursor needs a column behind it. If only the
+            // second half of a character stays, that is a space already.
+            row.drain(..row.len().saturating_sub(last));
+            let cursor = row.len();
+            (row, Some(cursor))
         };
         let question = |text: String| {
-            let length = text.chars().count();
-            (text, Some(length.min(last)))
+            let row = marked(&text);
+            let cursor = row.len().min(last);
+            (row, Some(cursor))
         };
-        let (row, cursor) = match &self.mode {
+        let (mut row, cursor) = match &self.mode {
             Mode::Name(name) => input("Name of the file", name),
             Mode::Search(wanted, found) => input(
                 match found {
@@ -666,17 +693,18 @@ impl Session {
             Mode::Question(Question::Changed) => question(self.ask_about("", "has changed")),
             Mode::Question(Question::Leftover) => question(self.ask_about(NEW, "exists")),
             Mode::Text => match &self.message {
-                Some(message) => (message.clone(), None),
+                Some(message) => (marked(message), None),
                 None if self.rows == 1 => return None,
-                None => (self.status(), None),
+                None => (marked(&self.status()), None),
             },
         };
-        let cells = row.chars().chain(core::iter::repeat(' '));
-        let cells = cells.take(self.columns).map(|character| Cell {
-            character,
+        cut(&mut row, self.columns);
+        let empty = Cell {
             is_marked: true,
-        });
-        Some((cells.collect(), cursor))
+            ..Cell::EMPTY
+        };
+        row.resize(self.columns, empty);
+        Some((row, cursor))
     }
 
     /// Asks whether to replace the file that is being saved, or the one with `end` behind its
@@ -707,15 +735,24 @@ impl Session {
     }
 }
 
-/// Cuts a path to so many characters. Its end stays, because the name of the file is there.
+/// Cuts a path to so many columns, or to one less if a wide character would not fit as a whole. Its
+/// end stays, because the name of the file is there. It comes from [`visible`].
 fn shorten(path: &str, room: usize) -> String {
-    let count = path.chars().count();
-    if count <= room {
+    let mut columns: usize = path.chars().map(terminal::width).sum();
+    if columns <= room {
         return path.into();
     }
     let dots = room.min(2);
-    let rest = path.chars().skip(count - (room - dots));
-    core::iter::repeat_n('.', dots).chain(rest).collect()
+    let rest = path.trim_start_matches(|character| {
+        let is_too_long = columns > room - dots;
+        if is_too_long {
+            columns -= terminal::width(character);
+        }
+        is_too_long
+    });
+    core::iter::repeat_n('.', dots)
+        .chain(rest.chars())
+        .collect()
 }
 
 /// Returns the first line on the screen, so that `line` is in one of the rows. If it is directly

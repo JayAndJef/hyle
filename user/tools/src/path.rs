@@ -1,7 +1,6 @@
 //! Taking paths apart. None of this asks the file server.
 
 use alloc::string::String;
-use alloc::vec::Vec;
 
 /// Returns the last part of a path, without `/` behind it. `None` if there is no part, as in
 /// `/`.
@@ -40,27 +39,23 @@ pub fn join(folder: &str, name: &str) -> String {
     path
 }
 
-/// Returns the shortest path that begins with `/` and leads to the same place. `start` is the
-/// folder in which `path` begins, unless it has a `/` at its start.
-///
-/// The file server has no links. So this is right for every path that exists.
-pub fn from_top(start: &str, path: &str) -> String {
-    let start = if path.starts_with('/') { "" } else { start };
-    let mut parts: Vec<&str> = Vec::new();
-    for part in start.split('/').chain(path.split('/')) {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            name => parts.push(name),
-        }
+/// Splits a path into the folder in which its last part lies, and the rest with all `/` at its end.
+pub fn split(path: &str) -> (&str, &str) {
+    let folder = folder_of(path);
+    match path.strip_prefix(folder) {
+        Some(rest) if folder.ends_with('/') => (folder, rest),
+        _ => (folder, path),
     }
-    let mut path = String::from("/");
-    for part in parts {
-        push(&mut path, part);
+}
+
+/// Returns a path for messages, which begins as the user has written it. `path` lies in a folder
+/// whose own path has the length `top`, and which the user has called `argument`.
+pub fn shown(argument: &str, top: usize, path: &str) -> String {
+    let rest = path.get(top..).unwrap_or_default();
+    if rest.is_empty() {
+        return argument.into();
     }
-    path
+    join(argument, rest.trim_start_matches('/'))
 }
 
 #[cfg(test)]
@@ -80,6 +75,23 @@ mod tests {
         ] {
             assert_eq!((last_part(path), folder_of(path)), (last, folder), "{path}");
         }
+        for (path, folder, rest) in [
+            ("a", ".", "a"),
+            ("a/", ".", "a/"),
+            ("/a", "/", "a"),
+            ("a//b//", "a//", "b//"),
+            (".", ".", "."),
+        ] {
+            assert_eq!(split(path), (folder, rest), "{path}");
+        }
+        for (argument, top, path, expected) in [
+            ("d", 7, "/home/d", "d"),
+            ("d/", 7, "/home/d/a/b", "d/a/b"),
+            ("d/.", 7, "/home/d/a", "d/./a"),
+            ("/", 1, "/a", "/a"),
+        ] {
+            assert_eq!(shown(argument, top, path), expected);
+        }
         assert_eq!(
             (last_part("/"), last_part("//"), last_part("")),
             (None, None, None)
@@ -90,19 +102,5 @@ mod tests {
                 .all(has_no_name)
         );
         assert!(!["a", "...", "../a", "/.a"].into_iter().any(has_no_name));
-    }
-
-    #[test]
-    fn a_path_from_the_top_has_no_points() {
-        for (start, path, whole) in [
-            ("/", "a", "/a"),
-            ("/home", "a//b/./c/", "/home/a/b/c"),
-            ("/home", "..", "/"),
-            ("/home/x", "../../../a", "/a"),
-            ("/home", "/bin/../b", "/b"),
-            ("/home", ".", "/home"),
-        ] {
-            assert_eq!(from_top(start, path), whole);
-        }
     }
 }

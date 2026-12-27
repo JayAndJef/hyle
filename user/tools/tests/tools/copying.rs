@@ -109,7 +109,7 @@ fn a_shorter_file_leaves_nothing_of_the_longer_one() {
 
 #[test]
 fn without_room_it_says_so_and_goes_on() {
-    // The three folders at the top take 3 Pages, `big` takes 9, `small` 2 and `e` 1.
+    // `/` and `/home` take 2 Pages, `big` takes 9, `small` 2 and `e` 1.
     let world = World::with_limit(20);
     world.write("big", &many(32_768));
     world.write("small", b"small");
@@ -164,7 +164,7 @@ fn an_error_in_a_folder_counts_and_the_rest_is_copied() {
     );
 
     // Nobody knows what is in `d/c`.
-    world.refuse(number, files::LIST, 1, Error::NotAllowed);
+    world.refuse(number, files::ENTRIES, 1, Error::NotAllowed);
     world.fails("cp -r d f", "cp: d/c: not allowed");
     assert_eq!(world.tree("f").len(), 3);
 

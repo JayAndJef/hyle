@@ -3,6 +3,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use protocol::terminal;
+
 /// On which side of its column a text stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -14,7 +16,7 @@ pub enum Side {
 
 /// Returns how many columns of a terminal a text takes.
 pub fn width(text: &str) -> usize {
-    text.chars().count()
+    text.chars().map(terminal::width).sum()
 }
 
 /// Adds as many spaces.
@@ -84,8 +86,9 @@ fn widest(widths: &[usize]) -> usize {
 /// Returns how many rows are needed so that no row is wider than `limit`. If a name is wider
 /// than that alone, each gets a row. Never 0.
 fn fewest_rows(widths: &[usize], limit: usize) -> usize {
-    // Each column but the last one takes at least 3.
-    let most = widths.len().min(limit.saturating_add(2) / 3).max(1);
+    // Each column but the last one takes at least 2, for the space behind it. A name of characters
+    // that the terminal does not show takes no more.
+    let most = widths.len().min(limit.saturating_add(2) / 2).max(1);
     for columns in (2..=most).rev() {
         let rows = widths.len().div_ceil(columns);
         let sum = widths.chunks(rows).fold(0, |sum: usize, column| {
@@ -121,6 +124,26 @@ mod tests {
         assert_eq!(table(sides, &rows), " No  Name   x\n100  ü     yy\n");
     }
 
+    /// `漢` takes two columns, and the terminal does not show the accent U+0301.
+    #[test]
+    fn wide_and_invisible_characters_leave_the_columns_straight() {
+        let rows = [["漢字", "1"], ["e\u{301}", "漢"], ["abcde", "x"]];
+        let rows = rows.map(|row| row.map(String::from));
+        assert_eq!(
+            table([Side::Left, Side::Right], &rows),
+            "漢字    1\ne\u{301}      漢\nabcde   x\n"
+        );
+        let names = ["漢字", "a", "e\u{301}", "b"];
+        // The columns are 4 and 1 wide, with a gap of 2.
+        assert_eq!(print(&names, 7), "<漢字>  <e\u{301}>\n<a>     <b>\n");
+        assert_eq!(print(&names, 6), "<漢字>\n<a>\n<e\u{301}>\n<b>\n");
+        // Names without any width have only the gaps between them.
+        assert_eq!(
+            print(&["\u{301}"; 3], 4),
+            "<\u{301}>  <\u{301}>  <\u{301}>\n"
+        );
+    }
+
     #[test]
     fn names_go_down_and_then_to_the_right() {
         let names = ["f1", "f2", "f3", "f4", "f5"];
@@ -147,7 +170,7 @@ mod tests {
     #[test]
     fn no_other_number_of_columns_would_be_better() {
         for count in 1..20 {
-            let widths: Vec<usize> = (0..count).map(|index| index * 7 % 11 + 1).collect();
+            let widths: Vec<usize> = (0..count).map(|index| index * 7 % 11).collect();
             for limit in 0..60 {
                 let rows = |columns: usize| count.div_ceil(columns);
                 let fits = |columns: &usize| {
