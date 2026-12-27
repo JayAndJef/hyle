@@ -1162,6 +1162,8 @@ impl<N: FnMut() -> u64, C: RootCalls> NetServer<N, C> {
 
     /// Handles one packet from outside.
     fn receive(&mut self, card: CardNumber, packet: &[u8]) {
+        #[cfg(feature = "testing")]
+        crash_if_asked(packet);
         let place = self.stack.place();
         let now = self.now;
         let Some(sorted) = sort(packet, card, place) else {
@@ -1311,5 +1313,18 @@ impl<N: FnMut() -> u64, C: RootCalls> Server for NetServer<N, C> {
         if let Some(waiting) = self.take_waiting(client) {
             self.cancel(waiting.wish);
         }
+    }
+}
+
+/// Panics at a packet of the protocol 0x88b5, which is kept free for experiments, with the name of
+/// this program behind it. So a test of the whole system can see what `init` does then.
+#[cfg(feature = "testing")]
+#[expect(clippy::panic, reason = "the test asks for a crash")]
+fn crash_if_asked(packet: &[u8]) {
+    let is_asked = packet
+        .get(12..)
+        .is_some_and(|rest| rest.starts_with(b"\x88\xb5net crash"));
+    if is_asked {
+        panic!("a packet has asked for it");
     }
 }
