@@ -1034,3 +1034,22 @@ fn a_refusal_can_be_for_one_program_only() {
     assert_eq!(second.usage().map(drop), Err(failure(error)));
     assert!(second.usage().is_ok());
 }
+
+/// The next stand-in of a Thread can get memory that was in use, and it is full of zeros.
+#[test]
+fn memory_can_be_used_by_the_next_stand_in() {
+    let mut places = Vec::new();
+    for _ in 0..3 {
+        let stand_in = StandIn::root();
+        let root = Root::with_calls(stand_in.client(12));
+        let memory = root.map(3, Access::ReadWrite).unwrap();
+        let mut bytes = [1; 3 * 4_096];
+        memory.read(0, &mut bytes).unwrap();
+        assert_eq!(bytes, [0; 3 * 4_096]);
+        memory.write(0, &[7; 3 * 4_096]).unwrap();
+        places.push(memory.start());
+        drop(memory);
+        stand_in.server().give_memory_back();
+    }
+    assert_eq!(places, [places[0]; 3]);
+}
