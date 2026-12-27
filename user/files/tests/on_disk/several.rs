@@ -138,6 +138,15 @@ fn what_is_read_ahead_never_replaces_what_was_written() {
 /// server tries again.
 #[test]
 fn a_failed_read_ahead_is_no_error() {
+    // With the largest requests, there is less that nobody has asked for yet.
+    for (size, least) in [(PIECE, 5), (BUFFER_SIZE, 1)] {
+        fail_every_read(size, least);
+    }
+}
+
+/// Lets one read of the disk after the other fail. At least `least` times as many failures stay
+/// silent as somebody hears of.
+fn fail_every_read(size: usize, least: u64) {
     let (disk, bytes) = disk_with_file(1_500, 1 << 20);
     let (mut silent, mut reported) = (0, 0);
     for number in 0.. {
@@ -145,14 +154,17 @@ fn a_failed_read_ahead_is_no_error() {
             let (stream, _) = init.open("/home/a", FOR_READING).unwrap();
             disk.fail_read(number);
             let mut errors = 0;
-            for (index, piece) in bytes.chunks(PIECE).enumerate() {
-                let result = init.read(stream, PIECE as u64);
+            for (index, piece) in bytes.chunks(size).enumerate() {
+                let result = init.read(stream, size as u64);
                 let result = result.or_else(|error| {
                     assert_eq!(error, DISK_FAILED);
                     errors += 1;
-                    init.read(stream, PIECE as u64)
+                    init.read(stream, size as u64)
                 });
-                assert!(result.unwrap() == piece, "read {number}, piece {index}");
+                assert!(
+                    result.unwrap() == piece,
+                    "read {number}, piece {index} of {size}"
+                );
             }
             let has_failed = disk.stop_failing();
             assert!(errors <= u64::from(has_failed));
@@ -166,7 +178,7 @@ fn a_failed_read_ahead_is_no_error() {
     }
     // Only the first piece has nobody who has asked for it before.
     assert!(
-        reported > 0 && silent > 5 * reported,
+        reported > 0 && silent > least * reported,
         "{reported}, {silent}"
     );
 }
@@ -216,10 +228,11 @@ fn large_files_survive_failures_in_the_middle() {
                 }
                 ahead += u64::from(disk.taken() > 0);
                 let index = dice.below(3) as usize;
+                let size = [PIECE, BUFFER_SIZE][usize::from(dice.one_in(2))];
                 let (stream, position, bytes) = &mut files[index];
                 let result = if dice.one_in(4) {
-                    let new = noise(&mut dice, PIECE);
-                    let place = dice.below((bytes.len() - PIECE) as u64) as usize;
+                    let new = noise(&mut dice, size);
+                    let place = dice.below((bytes.len() - size) as u64) as usize;
                     move_to(init, *stream, place);
                     let result = init.write(*stream, &new);
                     if let Ok(taken) = result {
@@ -229,8 +242,8 @@ fn large_files_survive_failures_in_the_middle() {
                     move_to(init, *stream, *position);
                     result.map(drop)
                 } else {
-                    init.read(*stream, PIECE as u64).map(|read| {
-                        let end = bytes.len().min(*position + PIECE);
+                    init.read(*stream, size as u64).map(|read| {
+                        let end = bytes.len().min(*position + size);
                         assert!(
                             read == bytes[*position..end],
                             "sequence {seed}, step {step}"

@@ -394,8 +394,8 @@ impl Program<'_, '_> {
     }
 
     /// Returns how many bytes fit into its buffer.
-    fn room(&self) -> usize {
-        self.buffer.as_ref().unwrap().size()
+    pub fn room(&self) -> usize {
+        self.buffer.as_ref().map_or(0, Mapping::size)
     }
 
     /// Reads to the end.

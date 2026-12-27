@@ -284,7 +284,8 @@ impl<'a, C: RootCalls> Files<'a, C> {
         // The server is trusted with a number, but not with all memory of this program.
         let guess = usize::try_from(size).unwrap_or(0).min(1 << 24);
         let mut contents = Vec::with_capacity(guess);
-        let mut part = vec![0; self.buffer()?.size()];
+        // A small file needs no more memory than it is long: a shell with little left loads tools.
+        let mut part = vec![0; self.buffer()?.size().min(guess.max(1 << 12))];
         let result = loop {
             match stream.read(&mut part) {
                 Ok(0) => break Ok(contents),

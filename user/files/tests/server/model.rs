@@ -194,6 +194,8 @@ struct Program {
     creator: Option<u64>,
     /// The number of its buffer, if it has asked for one.
     buffer: Option<u64>,
+    /// How many Pages that buffer has.
+    pages: u64,
     view: Option<View>,
     streams: BTreeSet<u64>,
 }
@@ -244,6 +246,8 @@ pub struct Model {
     stream_numbers: BTreeSet<u64>,
     waiting: Vec<Waiting>,
     programs: BTreeMap<u64, Program>,
+    /// How many programs that nobody else here knows have a large buffer.
+    pub strangers: usize,
 }
 
 /// Returns whether `path` is `folder`, or lies in it.
@@ -310,6 +314,7 @@ impl Model {
             stream_numbers: BTreeSet::new(),
             waiting: Vec::new(),
             programs: BTreeMap::new(),
+            strangers: 0,
         };
         for path in ["", "/bin", "/home"] {
             model.add(path, None);
@@ -332,6 +337,7 @@ impl Model {
         let program = Program {
             creator,
             buffer: None,
+            pages: 0,
             view: None,
             streams: BTreeSet::new(),
         };
@@ -952,7 +958,10 @@ impl Model {
     /// Goes through the first errors of `read` and `write`.
     fn check_bytes(&self, who: u64, count: u64) -> Result<(), Error> {
         unless(self.has_buffer(who), Error::NotAllowed)?;
-        unless((1..=BUFFER_SIZE as u64).contains(&count), wrong(2))
+        unless(
+            (1..=self.programs[&who].pages * 4_096).contains(&count),
+            wrong(2),
+        )
     }
 
     /// Returns where the next write to a stream begins, and how large the file can become.
@@ -1013,8 +1022,14 @@ impl Model {
             }
             Request::Buffer(_) => {
                 used = 2;
+                let large = self.programs.values().filter(|program| program.pages == 64);
+                let is_free = large.count() + self.strangers < 16;
                 let program = self.programs.get_mut(&who).unwrap();
-                assert_eq!((*program.buffer.get_or_insert(one), two), (one, 64));
+                if program.buffer.is_none() {
+                    program.buffer = Some(one);
+                    program.pages = if is_free { 64 } else { 16 };
+                }
+                assert_eq!((program.buffer, program.pages), (Some(one), two));
             }
             Request::Open { path, how } => {
                 used = 2;

@@ -523,7 +523,7 @@ fn stick_can_say_what_it_wants() {
         });
     };
     // More bytes than asked for, and more than fit into the buffer.
-    for count in [2, 65_536, 65_537, u64::MAX] {
+    for count in [2, 65_536, 65_537, 262_144, 262_145, u64::MAX] {
         lie(count, 0);
         assert_eq!(init.read(stream, 1), Err(DISK_FAILED), "{count}");
     }

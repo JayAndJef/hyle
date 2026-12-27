@@ -79,7 +79,7 @@ const HIGHEST_GENERATION: u64 = 1 << 62;
 const FOR_READING: usize = 1 << 19;
 
 /// The memory that a change needs, which keeps all new blocks until the end. A `write` of 256 KiB
-/// can touch 3 records of 128 KiB.
+/// can touch 3 records of 128 KiB, and behind a gap also the last one before it.
 const FOR_CHANGING: usize = 5 << 18;
 
 /// The memory for each row of free blocks: the library copies the list of them for each
