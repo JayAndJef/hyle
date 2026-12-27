@@ -53,7 +53,7 @@ Both names lead to the same server, so a program connects to the one that it has
 
 **A half-open connection makes room at once.** If somebody wants to connect and a limit is reached, `net` forgets the oldest connection from outside that is only half open, if there is one that counts towards the same limit. Otherwise it refuses. So a stranger who begins a few connections and leaves them half open keeps nobody out. **One who begins very many still can:** four new ones push out an honest one whose answer is still on its way. With a way of 50 ms there and back, about 80 in each second are enough. One who opens them all and then stays silent can too. Both only harm programs that [listen](#listen).
 
-**All connections take turns:** each one that has something to send may send one packet, before the first one may send again. What a server cannot promise is in [Processor time](processor-time.md): a program that sends without end can use up the share of `net`, and the others then wait longer, usually less than 100 ms.
+**All connections take turns:** each one that has something to send may send one packet, before the first one may send again. What a server cannot promise is in [Processor time](processor-time.md): a program that sends without end can use up the share of `net`, and the others then wait longer.
 
 ## Addresses
 
