@@ -1,18 +1,20 @@
 # The file server
 
-The file server keeps files and folders in one tree. It is an ordinary program, offers the service `files`, and speaks protocol 6, version 2, together with [streams](streams.md).
+The file server keeps files and folders in one tree. It is an ordinary program, offers the service `files`, and speaks protocol 6, version 3, together with [streams](streams.md).
 
 What holds for all servers is in [The protocol for servers](protocol.md).
 
-**Not done:** making a new file system on a disk. There are no users, no links, no permissions for single files, and nobody hears when a file changes.
+**Not done:** making a new file system on a disk. There are no users, no hard links, no permissions for single files, and nobody hears when a file changes.
 
 ## The tree
 
-The tree starts at `/`. At the start, it has the first two of these folders:
+The tree starts at `/`. At the start, it has all of these folders but `/usb`:
 
 | Folder | Holds |
 |---|---|
 | `/bin` | The programs. Only `init` can change anything in it, or `/bin` itself |
+| `/usr` | The files of [Unix programs](unix.md), if the image has any. Only `init` can change anything in it, or `/usr` itself |
+| `/tmp` | Files for a while. It is empty after each start of the server. Nobody can remove or rename `/tmp` itself |
 | `/home` | The files of the user |
 | [`/usb`](#usb) | The files on a USB stick, only while there is one |
 
@@ -24,11 +26,24 @@ The server follows a path from name to name, and every folder on the way must ex
 
 **A path must stay reachable.** Written from the top of the tree and without `.` and `..`, it can have 4,096 bytes, with the `/` at its start.
 
-**What a file has:** its bytes, a number that no other file or folder has at the same time, and the time of its last change, in seconds since 1970. The time comes from [the clock](clock.md). If there is no clock, it is 0. A folder has a number and a time too: when something was last added to it, removed or renamed. **The numbers of files in RAM have bit 63 set,** and those on the disk do not. So a file on the disk never has the number of one in `/bin`.
+**What a file has:** its bytes, a number that no other file or folder has at the same time, and the time of its last change, in seconds since 1970. The time comes from [the clock](clock.md), and is exact to a billionth of a second for [`look_at`](#look_at). If there is no clock, it is 0. A folder has a number and a time too: when something was last added to it, removed or renamed. **The numbers of files in RAM have bit 63 set,** and those on the disk do not. So a file on the disk never has the number of one in `/bin`.
+
+### Links
+
+A **link** is an entry that holds a path, its **target.** Unix calls it a symbolic link. Whoever uses a path that leads through a link goes on at its target.
+
+- **A target that begins with `/` starts at the top folder of the program** that uses the link, and every other one in the folder that holds the link. So a link never leads out of [what a program sees](#what-a-program-sees), whoever has made it.
+- `..` after a link leads to the folder above the target, and not above the link.
+- **A link at the end of a path** is followed by `open`, `list`, `set_folder`, `admit_to`, `look_up`, `space_at` and [`entries`](#entries). `remove`, `rename`, `make_folder`, `make_link` and `read_link` mean the link itself. `look_at`, `set_time` and `open` can choose. With a `/` at the end, a path always means the target.
+- A path can lead through 40 links. More is `TooManyLinks`, so a link to itself does no harm.
+- The target need not exist, and can have 1,024 bytes of UTF-8, without the byte 0. It is checked only when somebody uses it.
+- Links can be on the disk, in `/tmp`, in `/bin` and in `/usr`. On a stick there are none.
+
+**What the server remembers as a folder is never a link:** `set_folder` and `admit_to` follow all links first, and remember where they lead. If somebody replaces a part of a remembered path by a link later, the program gets `NotFound`.
 
 ## Where files are kept
 
-**On [the disk](disk.md),** if there is one with a file system of the kind RedoxFS. Only `/bin` is always in RAM, and `init` fills it at each start. If the disk has a folder `bin` too, nobody can see it.
+**On [the disk](disk.md),** if there is one with a file system of the kind RedoxFS. `/bin`, `/usr` and `/tmp` are always in RAM, and `init` fills the first two at each start. If the disk has a folder with one of these names too, nobody can see it.
 
 - **What a request has changed is stored when its answer comes,** also if the power fails right after that. A request that is interrupted has done everything or nothing. For `write`, that is each request by itself: a program that writes a long file with many requests can leave half of it.
 - So a program that replaces an important file writes a new one, and then calls [`rename`](#rename).
@@ -43,7 +58,7 @@ The server follows a path from name to name, and every folder on the way must ex
 
 **Some blocks are kept back,** 1 of 64 and at least 256, because RedoxFS needs free blocks also to remove something. When only these are left, `write` and everything that makes a file or folder fail with `Full`. `remove`, `rename` and emptying a file still work. `space` does not count them as free.
 
-A disk that was filled on Linux can hold links. They do not appear in a list, and a path that leads to one gets `NotFound`.
+A disk that was filled on Linux can hold hard links, sockets and other things. What is no file, folder or symbolic link does not appear in a list, and a path that leads to it gets `NotFound`.
 
 **In RAM,** if there is no disk, it cannot be read, or it holds something else. The server writes the reason to the log. Then all files are gone when the server ends. **It never changes a disk that it does not understand.**
 
@@ -122,6 +137,16 @@ The server remembers both folders as text, from the top of the tree on. If someb
 | 24 | `0x6_0018` | [`set_folder`](#set_folder) | Changes the current folder of the caller |
 | 25 | `0x6_0019` | [`folder`](#folder) | Returns the current folder |
 | 26 | `0x6_001a` | [`space`](#space) | Says how much room there is |
+| 27 | `0x6_001b` | [`seek`](#seek) | Changes the position relative to something |
+| 28 | `0x6_001c` | [`read_at`](#read_at-and-write_at) | Reads at a place, without the position |
+| 29 | `0x6_001d` | [`write_at`](#read_at-and-write_at) | Writes at a place, without the position |
+| 30 | `0x6_001e` | [`set_size`](#set_size) | Makes a file shorter or longer |
+| 31 | `0x6_001f` | [`look_at`](#look_at) | Returns all about a file, folder or link |
+| 32 | `0x6_0020` | [`set_time`](#set_time) | Changes the time of the last change |
+| 33 | `0x6_0021` | [`make_link`](#make_link) | Makes a link |
+| 34 | `0x6_0022` | [`read_link`](#read_link) | Returns the target of a link |
+| 35 | `0x6_0023` | [`entries`](#entries) | Like `list`, with links and numbers |
+| 36 | `0x6_0024` | [`space_at`](#space_at) | Says how much room there is at a place |
 
 No operation waits, and neither do `read` and `write`. `take_back` of [streams](streams.md#take_back) also ends an admission from `admit_to`.
 
@@ -141,18 +166,20 @@ Besides the [errors that all servers share](protocol.md#errors), the protocol ha
 | 105 | `PathTooLong` | From the top of the tree on, the path has more than 4,096 bytes |
 | 106 | `DiskFailed` | [The disk](#where-files-are-kept) does not work. Every operation that needs a file can fail with it |
 | 107 | `OtherPlace` | The old and the new path are at places between which nothing can be renamed, see [`/usb`](#usb) |
+| 108 | `NotALink` | The request is for a link, and the path names something else |
+| 109 | `TooManyLinks` | The path leads through more than 40 links |
 
 Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. **Every request with a path** can fail as follows, in this order, and before all errors that its section lists after "the path":
 
 1. The caller has no buffer: `NotAllowed`.
 2. The length is 0 or above 1,024, or the path is not valid by the rules above: `InvalidArgument` with the word of the length.
 3. The caller sees nothing: `NotAllowed`.
-4. A folder on the way does not exist: `NotFound`. It is a file: `NotAFolder`. The first of these on the way counts.
+4. A folder on the way does not exist: `NotFound`. It is a file: `NotAFolder`. The first of these on the way counts. So does `TooManyLinks`.
 5. The whole path is too long: `PathTooLong`.
 
 Every operation for which the server has to remember something can also fail with `Full`, if its memory is nearly used up. Then nothing has changed.
 
-**To change something** in this page means: to make, remove or rename, or to open for writing. If the caller may only read, or the place is `/bin` or in it and the caller is not `init`, that is `NotAllowed`.
+**To change something** in this page means: to make, remove or rename, or to open for writing. If the caller may only read, or the place is `/bin` or `/usr` or in it and the caller is not `init`, that is `NotAllowed`.
 
 ## open
 
@@ -171,16 +198,17 @@ Every operation for which the server has to remember something can also fail wit
 | 3 | 8 | Make the file if it does not exist |
 | 4 | 16 | Make the file empty |
 | 5 | 32 | Fail if the file exists |
+| 6 | 64 | Do not follow a link at the end of the path |
 
 The position starts at 0. A file that is removed or replaced while it is open stays as it is for the users of its streams.
 
 Errors, in order:
 
-1. `how` has an unknown bit, has neither 1 nor 2, has one of the bits 2 to 5 without 2, or has 32 without 8: `InvalidArgument` with 2.
+1. `how` has an unknown bit, has neither 1 nor 2, has 4 or 16 without 2, or has 32 without 8: `InvalidArgument` with 2.
 2. The path, as [above](#errors).
-3. It names a folder: `IsAFolder`. It ends with `/`: `NotAFolder`.
+3. It names a folder: `IsAFolder`. It ends with `/`: `NotAFolder`. It names a link, and `how` has 64: `TooManyLinks`. With 32, a link counts as something that exists, wherever it leads.
 4. The file does not exist, and `how` does not have 8: `NotFound`. It exists, and `how` has 32: `AlreadyExists`.
-5. The caller may not change something here, and `how` has 2: `NotAllowed`.
+5. The caller may not change something here, and `how` has 2, or the file would have to be made: `NotAllowed`.
 6. The caller is a user of 64 streams: `LimitReached`.
 7. There is no room for a new file: `Full`.
 
@@ -227,10 +255,10 @@ Errors, in order: the path. Something with this path exists: `AlreadyExists`. Th
 
 Errors, in order:
 
-1. Word 2 is not 1 or 2: `InvalidArgument` with 2.
+1. Word 2 is not 1 or 2: `InvalidArgument` with 2. A link counts as a file.
 2. The path. It does not exist: `NotFound`.
 3. It is of the other kind: `IsAFolder` or `NotAFolder`. A path with `/` at its end never names a file: `NotAFolder`.
-4. It is the top folder of the caller, or `/home`, or the caller may not change something here: `NotAllowed`.
+4. It is the top folder of the caller, `/home` or `/tmp`, or the caller may not change something here: `NotAllowed`.
 5. The folder is not empty: `NotEmpty`.
 
 A folder can be removed while it is the current folder of a program.
@@ -248,8 +276,8 @@ Errors, in order:
 
 1. Both paths, first the old one.
 2. The old one does not exist: `NotFound`. It is a file, and the old path ends with `/`: `NotAFolder`.
-3. It is the top folder of the caller, or `/home`, or the caller may not change something at one of the two places: `NotAllowed`.
-4. Both name the same file or folder: no error, and nothing changes. One of them lies in `/bin` and the other one does not: `NotAllowed`, also for `init`, because these are two different places.
+3. It is the top folder of the caller, `/home` or `/tmp`, or the caller may not change something at one of the two places: `NotAllowed`.
+4. Both name the same file or folder: no error, and nothing changes. One of them lies in `/bin` or `/usr` and the other one does not lie in the same one: `NotAllowed`, also for `init`, because these are different places. One of them lies in `/tmp` and the other one does not: `OtherPlace`.
 5. The new path lies in the folder that is to be renamed: `InvalidArgument` with 2.
 6. The new path names a folder and the old one a file: `IsAFolder`. The other way round, or the old one is a file and the new path ends with `/`: `NotAFolder`.
 7. The new path names a folder that is not empty: `NotEmpty`.
@@ -323,7 +351,127 @@ Error: the caller has no buffer, or sees nothing: `NotAllowed`.
 | Request | 0 | 0 | 0 | 0 |
 | Answer | How many Pages the server has for files | How many of them are free | 0 | 0 |
 
-On a disk, these are its blocks, which have the size of a Page, without [those that are kept back](#where-files-are-kept). `/bin` does not count there. In RAM, a file counts as 1 Page, and 1 for every 4,096 bytes that it has or a part of them. A folder counts as 1, also `/`. A file that is removed counts as long as a stream leads to it. It has no errors.
+On a disk, these are its blocks, which have the size of a Page, without [those that are kept back](#where-files-are-kept). `/bin`, `/usr` and `/tmp` do not count there. In RAM, a file counts as 1 Page, and 1 for every 4,096 bytes that it has or a part of them. A folder counts as 1, also `/`. A file that is removed counts as long as a stream leads to it. It has no errors.
+
+## seek
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The stream | How far, in the way in which processors store negative numbers (two's complement) | 0 from the start, 1 from the position, 2 from the end | 0 |
+| Answer | The new position | The size of the file | 0 | 0 |
+
+With 0 in word 2 and 1 in word 3, it only returns the position.
+
+Errors, in order: word 3 is above 2: `InvalidArgument` with 3. The caller is no user of the stream: `NotFound`. The new position is negative, or 2^48 or more: `InvalidArgument` with 2.
+
+## read_at and write_at
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The stream | How many bytes | The place in the file | 0 |
+| Answer | How many bytes there are, or how many the server has taken | 0 | 0 | 0 |
+
+They are [`read`](streams.md#read) and [`write`](streams.md#write), but begin at this place, and leave the position as it is. `write_at` does that also if the stream was opened with 4 in `how`.
+
+The errors are those of `read` and `write`. After the number of bytes, one more counts: the place is 2^48 or more: `InvalidArgument` with 3.
+
+## set_size
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The stream | The size in bytes | 0 | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+What is behind the new end is lost. What is added is full of zeros, at most 1 MiB in one request. The position stays.
+
+Errors, in order: the size is 2^48 or more: `InvalidArgument` with 2. The caller is no user of the stream: `NotFound`. The stream is not for writing: `NotAllowed`. The file would become more than 1 MiB longer: `TooFar`. There is no room: `Full`. If it fails, the size stays as it was.
+
+## look_at
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The length of the path, or 0 for a stream | The stream, or 0 for a path | 0, or 1 to look at a link itself | 0 |
+| Answer | 48, the number of bytes in the buffer | 0 | 0 | 0 |
+
+The bytes:
+
+| Bytes | Hold |
+|---|---|
+| 0 to 7 | The size of a file, the length of the target of a link, or 0 for a folder |
+| 8 to 15 | The time of the last change, in whole seconds |
+| 16 to 23 | Its number |
+| 24 to 27 | Billionths of a second for the time |
+| 28 to 31 | 1 for a file, 2 for a folder, 3 for a link |
+| 32 to 35 | The place: 1 for the disk or the RAM instead of it, 2 for `/bin`, 3 for `/usr`, 4 for `/tmp`, 5 for `/usb` |
+| 36 to 39 | 1 if the caller may [change something](#errors) at this place, otherwise 0 |
+| 40 to 47 | 0 |
+
+A stream also works if its file was renamed or removed.
+
+Errors, in order: word 3 is above 1: `InvalidArgument` with 3. Words 1 and 2 are both 0, or none of them is: `InvalidArgument` with 2. For a stream: the caller has no buffer: `NotAllowed`. It is no user: `NotFound`. For a path: those of [`look_up`](#look_up).
+
+## set_time
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The length of the path, or 0 for a stream | The stream, or 0 for a path | Whole seconds since 1970 | Billionths, and 2^32 more to mean a link itself |
+| Answer | 0 | 0 | 0 | 0 |
+
+Errors, in order:
+
+1. Words 1 and 2 are both 0, or none of them is: `InvalidArgument` with 2. The seconds are 2^48 or more: 3. The billionths are 1,000,000,000 or more, or a higher bit is set: 4.
+2. For a stream: the caller is no user: `NotFound`. The stream is not for writing: `NotAllowed`.
+3. For a path: the path. It does not exist: `NotFound`. The caller may not change something here, or it is a folder that [must stay](#remove): `NotAllowed`.
+
+On a stick, times are exact to 2 seconds, and begin in 1980. The server takes the next earlier one that fits.
+
+## make_link
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The length of the target | The length of the path | 0 | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+The target lies at the start of the buffer, and the path of the new link behind it.
+
+Errors, in order: the caller has no buffer: `NotAllowed`. The target is empty, has more than 1,024 bytes, or [breaks the rules](#links): `InvalidArgument` with 1. The path. Something with this path exists: `AlreadyExists`. The caller may not change something here, or it is a stick: `NotAllowed`. There is no room: `Full`.
+
+## read_link
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The length of the path | 0 | 0 | 0 |
+| Answer | The length of the target, which is at the start of the buffer | 0 | 0 | 0 |
+
+Errors, in order: the path. It does not exist: `NotFound`. It is no link: `NotALink`.
+
+## entries
+
+The words, the order and the errors are those of [`list`](#list). But links are in it, with the kind 3, and an entry has 32 bytes and the name:
+
+| Bytes | Hold |
+|---|---|
+| 0 to 7 | The size, as for [`look_at`](#look_at) |
+| 8 to 15 | The time of the last change |
+| 16 to 23 | The number, never 0 |
+| 24 to 27 | Billionths of a second for the time |
+| 28 | 1 for a file, 2 for a folder, 3 for a link |
+| 29 | The length of the name |
+| 30 to 31 | 0 |
+| From 32 on | The name |
+
+**`list` leaves links out,** because older programs do not know the kind 3.
+
+## space_at
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The length of the path | 0 | 0 | 0 |
+| Answer | How many Pages this place has for files | How many of them are free | The place, as for [`look_at`](#look_at) | 0 |
+
+`/bin` and `/usr` have as many as they use, and none are free. For a stick, both numbers are 0, because the server does not know them.
+
+Errors, in order: the path. It does not exist: `NotFound`.
 
 ## Reading and writing
 
@@ -339,9 +487,10 @@ The server expects a [start page](start-page.md#settings-for-servers) with this 
 | Name | Means | Built in |
 |---|---|---|
 | `limit` | How many Pages it has for files in RAM | 4,096 |
+| `tmp` | How many Pages `/tmp` has | 4,096 |
 | `disk` | `yes`: use [the disk](#where-files-are-kept). `no`: keep everything in RAM | `no` |
 
-It can serve 128 programs at once. The next one gets `LimitReached`. A program that starts many others can use up these places, and all of the room for files.
+It can serve 256 programs at once. The next one gets `LimitReached`. A program that starts many others can use up these places, and all of the room for files.
 
 ## Example
 
@@ -356,4 +505,4 @@ Program 20 sees everything, and its current folder is `/home`.
 | 5 | `rename(10, 5)` | `work/a.txtb.txt` | Success |
 | 6 | `write(7, 1)` | `!` | 1. The stream still leads to the same file |
 | 7 | `look_up(11)` | `/home/b.txt` | 1, 6, the time, and the number of the file |
-| 8 | `list(1, 0)` | `/` | 43 bytes, 0: `bin` and `home`, both folders |
+| 8 | `list(1, 0)` | `/` | 64 bytes, 0: `bin`, `home` and `tmp`, all folders. This image has no `/usr` |

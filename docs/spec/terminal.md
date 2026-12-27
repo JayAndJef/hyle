@@ -2,9 +2,9 @@
 
 A terminal is the place where a person and programs exchange text. Programs print into it, and read what is typed. Hyle has four, and each one fills the whole [screen](screen.md) when it is visible.
 
-Each terminal is a program of its own, so if one crashes, the others go on. They offer the services `terminal/1` to `terminal/4`, and speak protocol 7, version 1, together with [streams](streams.md). What holds for all servers is in [The protocol for servers](protocol.md).
+Each terminal is a program of its own, so if one crashes, the others go on. They offer the services `terminal/1` to `terminal/4`, and speak protocol 7, version 2, together with [streams](streams.md). What holds for all servers is in [The protocol for servers](protocol.md).
 
-**Not done:** marking and copying text, tabs of another width than 8, characters that take two columns, and characters made of several numbers of Unicode. Most escape codes are ignored.
+**Not done:** marking and copying text, tabs of another width than 8, and characters made of several numbers of Unicode. Many escape codes are ignored.
 
 ## Its two streams
 
@@ -19,7 +19,7 @@ They last as long as the terminal, also without users.
 
 If the controller ends, only `init` can name a new one. If a terminal ends, [`init` also ends its shell](init.md#when-a-program-ends). Other programs keep their streams.
 
-## Two ways of reading
+## Three ways of reading
 
 **By lines** is the normal way. The terminal shows what is typed, and lets the person correct it. `read` returns text only when a line is finished. Until then, it **waits**.
 
@@ -43,23 +43,47 @@ A line can have 1,024 bytes together with the byte 10, so Enter always fits. Cha
 - When that program changes back or ends, the terminal reads by lines again. Keys that it has not fetched count as if they were typed at this moment, also Ctrl+C.
 - So nothing is lost if somebody types ahead. The terminal keeps 4,096 keys that nobody has read, in both ways together. It ignores further ones, apart from Ctrl+C and Ctrl+\ where they stop a program.
 
-**In both ways,** Shift with Page Up and Page Down scrolls by one screen, through the last 1,000 lines that have left it at the top. The terminal handles these two itself. Any other key leads back to the end.
+**As bytes** is for Unix programs such as `vim`. [`set_mode`](#set_mode) switches the lines off. Then every key becomes bytes at once, which `read`, `read_now` and `ready` of [streams](streams.md) see. `read` waits only if there are none.
+
+| Key | Bytes |
+|---|---|
+| A character | Its UTF-8 |
+| Enter | 10, or 13 if the mode says so |
+| Backspace, Ctrl+H, Tab, Escape | 127, 8, 9, 27 |
+| Shift+Tab | `ESC [ Z` |
+| Ctrl with a letter | 1 to 26 |
+| Ctrl with Space, `[`, `]`, `^`, `_` | 0, 27, 29, 30, 31 |
+| Up, Down, Right, Left | `ESC [ A`, `B`, `C`, `D` |
+| Home, End | `ESC [ H`, `ESC [ F` |
+| Insert, Delete, Page Up, Page Down | `ESC [ 2 ~`, `3`, `5`, `6` |
+| F1 to F4 | `ESC O P`, `Q`, `R`, `S` |
+| F5 to F12 | `ESC [ 15 ~`, `17`, `18`, `19`, `20`, `21`, `23`, `24` |
+| Alt with a key that gives a character or one of the bytes up to 127 | 27 and then the same |
+| One of the keys from Up to F12 with Shift, Alt or Ctrl | The number 1 + 1 for Shift + 2 for Alt + 4 for Ctrl is added, as in `ESC [ 1 ; 5 A`, `ESC [ 3 ; 5 ~` and `ESC [ 1 ; 2 P` |
+
+`ESC` stands for the byte 27, and the spaces are not sent. These are the bytes of `xterm`. **Ctrl+\ never becomes a byte.** Shift with Page Up and Page Down neither, because they scroll.
+
+- When a terminal changes from lines to bytes, what was typed and not read can be read at once, also the unfinished line. When it changes back, unread bytes stay as they are, and count as finished.
+- While a program reads by keys, that comes first.
+- The bytes of one key are never separated by those of another one, but one `read` can end in the middle of them.
+
+**In all three ways,** Shift with Page Up and Page Down scrolls by one screen, through the last 1,000 lines that have left it at the top. The terminal handles these two itself. Any other key leads back to the end.
 
 ## Stopping a program
 
 | Key | When | Effect |
 |---|---|---|
-| Ctrl+C | Reading by lines | The controller gets a signal |
+| Ctrl+C | Reading by lines or as bytes | The controller gets a signal. If [the mode](#set_mode) switches that off, it is the character 3 |
 | Ctrl+C | Reading by keys | An ordinary key for the program that has asked for keys |
 | Ctrl+\ | Always | The controller gets a signal. If it reads by keys itself, it gets the key instead. The unfinished line stays |
 
-The terminal ends nothing. The controller hears the signal, asks with [`next_stop`](#next_stop), and decides. Ctrl+\ is for a program that reads by keys and hangs.
+The terminal ends nothing. The controller hears the signal, asks with [`next_stop`](#next_stop), and decides. For Unix programs, it can ask with [`front`](#set_front-and-front) which group is meant. Ctrl+\ is for a program that reads by keys and hangs.
 
 For Ctrl+C and Ctrl+\, the terminal shows `^C` or `^\`, unless they are ordinary keys.
 
 ## What can be printed
 
-Text is UTF-8. Bytes that are not appear as the character U+FFFD. A character can be split over several requests, if the same program sends its parts one after the other. Every character takes one column.
+Text is UTF-8. Bytes that are not appear as the character U+FFFD. A character can be split over several requests, if the same program sends its parts one after the other. **A character takes one column, or two** if it is a wide one, such as those of Chinese and most pictures. The widths are those of `musl`, so that programs and the terminal agree. One without a width, such as an accent that belongs to the character before, is not shown. A wide one that does not fit into the last column goes to the next row. If a half of a wide one is replaced, the other half becomes a space. If the font does not have a character, a box appears, with the same width.
 
 **After the last column,** the cursor stays there until the next character comes, which then goes to the next row. So a full row followed by the character 10 leaves no empty row.
 
@@ -81,11 +105,24 @@ Text is UTF-8. Bytes that are not appear as the character U+FFFD. A character ca
 | `H`, `f` | Moves the cursor to a row and a column, both from 1 on |
 | `J` | Clears from the cursor to the end (0), from the start to the cursor (1), or everything (2). 3 does the same as 2, and also forgets the lines for scrolling back |
 | `K` | Clears the row: from the cursor on (0), up to it (1), or all of it (2) |
-| `m` | Chooses the look: 0 for normal, 1 bold, 4 underlined, 7 exchanged, 22, 24 and 27 for the end of these. 30 to 37, 90 to 97 and `38;5;N` for the colour, 39 for the usual one. 40 to 47, 100 to 107, `48;5;N` and 49 for the colour behind |
+| `m` | Chooses the look: 0 for normal, 1 bold, 4 underlined, 7 exchanged, 22, 24 and 27 for the end of these. 30 to 37, 90 to 97 and `38;5;N` for the colour, 39 for the usual one. 40 to 47, 100 to 107, `48;5;N` and 49 for the colour behind. `38;2;R;G;B` and `48;2;R;G;B` choose the colour that comes closest |
+| `E`, `F` | Moves the cursor to the start of a row further down or up |
+| `@`, `P`, `X` | Inserts empty places, removes places, or clears places, from the cursor on in its row |
+| `L`, `M` | Inserts empty rows at the cursor, or removes rows there. What is below moves, down to the end of the region |
+| `S`, `T` | Moves the region up or down |
+| `r` | Chooses the region that moves, by its first and last row. Without numbers, that is all. The cursor goes to the start |
+| `s`, `u` | Remembers the place and the look of the cursor, and returns to it |
+| `n` | With 6, the terminal answers with the place of the cursor, as `ESC [ row ; column R`. With 5, it answers `ESC [ 0 n` |
+| `c` | The terminal answers `ESC [ ? 1 ; 2 c` |
+| `?7h`, `?7l` | Goes on in the next row after the last column, or stays there |
 | `?25h`, `?25l` | Shows or hides the cursor |
 | `?1049h`, `?1049l` | Changes to an empty second screen without scrolling back, and returns to the first, with the cursor and the look from before |
 
-Cleared places take the chosen colour behind. It ignores every other code as a whole, also one with more than 32 numbers. A code can be split over several requests. When the program that has asked for keys ends, the terminal shows the cursor, returns to the first screen and to the normal look.
+**Some codes have no `[`:** `ESC 7` and `ESC 8` are `s` and `u`. `ESC D` moves the cursor one row down, `ESC M` one row up, and `ESC E` to the start of the next row. At the edge of the region, the region moves. `ESC c` puts all of the screen back to the start.
+
+**The answers to `n` and `c` come as if somebody had typed them,** and only while the terminal reads as bytes. So a text that is only shown cannot type anything into a shell.
+
+Cleared places take the chosen colour behind. It ignores every other code as a whole, also one with more than 32 numbers. A code can be split over several requests. When the program that has asked for keys ends, or the controller sets the mode, the terminal shows the cursor, makes the region the whole screen, returns to the first screen and to the normal look.
 
 ## Operations
 
@@ -99,8 +136,13 @@ Cleared places take the chosen colour behind. It ignores every other code as a w
 | 19 | `0x7_0013` | [`next_key`](#next_key) | Returns a key |
 | 20 | `0x7_0014` | [`next_stop`](#next_stop) | Says whether somebody wants to stop the running program |
 | 21 | `0x7_0015` | [`size`](#size) | Returns columns and rows |
+| 22 | `0x7_0016` | [`set_mode`](#set_mode) | Chooses lines or bytes, and more |
+| 23 | `0x7_0017` | [`mode`](#mode) | Returns that |
+| 24 | `0x7_0018` | [`set_front`](#set_front-and-front) | Says which group is in front |
+| 25 | `0x7_0019` | [`front`](#set_front-and-front) | Returns that |
+| 26 | `0x7_001a` | [`forget`](#forget) | Throws away what was typed |
 
-None of these waits. Of the requests of [streams](streams.md), only `read` does. The protocol has no errors of its own. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0.
+None of these waits. Of the requests of [streams](streams.md), only `read` does. **The operations from 22 on are for every user of one of the two streams,** and fail with `NotAllowed` for all others. The protocol has no errors of its own. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0.
 
 ## control
 
@@ -168,6 +210,57 @@ It never changes while the terminal runs.
 
 Error: the caller is not a user of one of the streams: `NotAllowed`.
 
+## set_mode
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The mode | A number that the terminal only keeps | 0 | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+The mode is the sum of:
+
+| Bit | Value | Means | Without it |
+|---|---|---|---|
+| 0 | 1 | Reading by lines | Reading as bytes |
+| 1 | 2 | The terminal shows what is typed | It shows nothing |
+| 2 | 4 | Ctrl+C signals the controller | Ctrl+C is the character 3 |
+| 3 | 8 | Enter gives 10 | Enter gives 13. For lines, that does not finish the line, but Ctrl+J does |
+
+At the start, the mode is 15 and the number is 0. **They belong to the terminal, and stay when a program ends,** as on other systems. When the controller calls this, the screen returns to its [normal state](#what-can-be-printed) too.
+
+The number is for the library of Unix programs, which has more settings than the terminal.
+
+Error: word 1 is above 15: `InvalidArgument` with 1. It counts before `NotAllowed`.
+
+## mode
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | 0 | 0 | 0 | 0 |
+| Answer | The mode | The number | 0 | 0 |
+
+## set_front and front
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request `set_front` | The number of a [group](copies.md#groups), or 0 for none | 0 | 0 | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+| Request `front` | 0 | 0 | 0 | 0 |
+| Answer | The number | 0 | 0 | 0 |
+
+The terminal does not check whether there is such a group, and does nothing with it: other programs can still read. The shell uses the number after Ctrl+C, and the library of Unix programs before it reads.
+
+Error of `set_front`: the number is above 2^48 − 1: `InvalidArgument` with 1. It counts before `NotAllowed`.
+
+## forget
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | 0 | 0 | 0 | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+All that was typed and that nobody has read is gone, in all three ways of reading.
+
 ## Reading and writing
 
 `read` and `write` are specified in [Streams](streams.md). For terminals:
@@ -184,7 +277,7 @@ The server expects a [start page](start-page.md#settings-for-servers). It has no
 |---|---|---|
 | `number` | 1 to 4, which terminal this is | |
 
-It can serve 64 programs at once. The next one gets `LimitReached`.
+It can serve 256 programs at once. The next one gets `LimitReached`.
 
 ## Example
 

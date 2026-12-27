@@ -172,8 +172,8 @@ Errors, in order:
 1. The priority is above 62: `InvalidArgument` with 1. Word 2 is above 1: 2.
 2. The caller does not have `copies`, or is [fixed](#the-permission): `NotAllowed`. The priority is above its own: `NotAllowed`.
 3. The computer has no AVX-512: `NotFound`.
-4. There is no room for another program, the pot has 64, or it has less than 80 Pages left: `LimitReached`.
-5. There is not enough free RAM, as for `create`: `OutOfMemory`.
+4. There is no room for another program, or the pot has 64: `LimitReached`.
+5. The pot has less than 80 Pages left, or there is not enough free RAM, as for `create`: `OutOfMemory`.
 
 ## copy
 
@@ -192,8 +192,8 @@ Errors, in order:
 2. The program is not one of the caller: `NotFound`. It is no copy, or it is complete: `NotAllowed`.
 3. Word 2 is not the address from the last answer for this copy: `InvalidArgument` with 2.
 4. The caller does not have `copies`, or is [fixed](#the-permission): `NotAllowed`.
-5. There is no room for another program, the pot has 64, or it would have more than its limit: `LimitReached`.
-6. There is not enough free RAM: `OutOfMemory`.
+5. There is no room for another program, or the pot has 64: `LimitReached`.
+6. The pot would have more than its limit, or there is not enough free RAM: `OutOfMemory`. This differs from `create`, so that a program can tell memory from places.
 
 If the first request fails, there is no copy. If a later one fails, the copy stays as it is, and the caller can try again or end it with `stop`. **For a copy that is not complete, only `copy`, `stop`, `handle` and `set_group` work.** All other requests that need a new program fail with `NotAllowed`. For a complete copy, all work as for every other new program.
 

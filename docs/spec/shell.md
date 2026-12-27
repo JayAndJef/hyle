@@ -108,7 +108,7 @@ Those that are built in are refused with quotes too. If `*` puts one of them, or
 
 **In a pipeline,** the shell starts `/bin/echo` for `echo`, which prints the same.
 
-**All others are programs.** A name with a `/` is a path. Without one, the shell looks in `/bin` only.
+**All others are programs.** A name with a `/` is a path. Without one, the shell looks in `/bin`, and then in `/usr/bin`. A [link](files.md#links) counts as what it leads to.
 
 **What a program gets:**
 
@@ -124,12 +124,33 @@ Those that are built in are refused with quotes too. If `*` puts one of them, or
 | The service `network-listen` | Only what `allow` starts |
 | Priority | 20 |
 | Memory | 16,384 Pages, or half of what the shell has left if that is less. In a pipeline, all commands together get this half, in equal parts |
-| Trust | If its file is not in `/bin`, it is [untrusted](untrusted-programs.md) |
+| Trust | If its file is not in `/bin` or `/usr`, it is [untrusted](untrusted-programs.md) |
 | Name for lists | The last part of its path, up to 24 bytes, with `_` for everything that [a name](protocol.md#text) cannot have |
 
-Trust, `inspect`, `power`, `log` and `network` depend on the file itself, by its [number](files.md#look_up), and not on the name in the command. Only `init` can change files in `/bin`, so no other program can get them by taking the name. A copy of `/bin/ls` in `/home` is untrusted.
+Trust, `inspect`, `power`, `log` and `network` depend on the file itself, by its [number](files.md#look_up), and not on the name in the command. Only `init` can change files in `/bin` and `/usr`, so no other program can get them by taking the name. A copy of `/bin/ls` in `/home` is untrusted.
 
 **On a processor on which the kernel [cannot protect others](untrusted-programs.md#if-the-processor-cannot-do-this),** the shell does not start untrusted programs. It prints `untrusted, and this processor offers no protection` after the name, and the result is 126. If the file is no program, that counts first.
+
+### Unix programs
+
+A file with the number 72 in byte 7 of its header is a [Unix program](unix.md). The tools that build such programs write it there. In other files, it is 0. The shell starts them like all others, with these additions:
+
+| Part | Is |
+|---|---|
+| Permission | [`copies`](copies.md#the-permission), so that it can use `fork` and `exec` |
+| Services | Also [`random`](random.md) |
+| Streams | It is admitted to both streams of the terminal, also if `stdin` or `stdout` lead elsewhere |
+| [Start page](start-page.md#version-2) | Version 2, with the terminal and [the environment](unix.md#what-a-program-finds) |
+| Its words | `PWD` in the environment is the current folder. There is no way to set others in this shell. `env A=1 ./a` does it for one command |
+| The group in front | In a pipeline, the first Unix program that has been started. The shell [sets it](terminal.md#set_front-and-front) |
+
+**The number is no protection,** because everybody can write it into a file of their own. It only says how a program wants to be started. `copies` gives nothing that a program could not have by starting others, and all of it stays within its [limit](copies.md#the-pot).
+
+**After Ctrl+C,** the shell asks the terminal which group is in front, and [sends](copies.md#send_signal) signal 2 to it. If no program is in it any more, or if several Unix programs run in one pipeline, it sends the signal to each program that it has started, and to its group. Then it goes on waiting, because the program may handle the signal. Programs for Hyle in the same line end at once, as ever.
+
+**Ctrl+\ ends all of them,** without asking.
+
+After each line, the shell sets [the usual mode](terminal.md#set_mode) of the terminal again, and puts no group in front.
 
 ### Programs that may use the network
 
@@ -157,20 +178,20 @@ A program of the user can reach no other computer, unless the line says so:
 | 2 | The line was refused |
 | 126 | The path leads to a folder or to a file that is no program, or the program could not be started. Or it is untrusted, and this processor offers no protection |
 | 127 | There is no such command |
-| 130 | Ctrl+C has ended it. In a pipeline, it ends all programs |
+| 130 | Ctrl+C has ended it. In a pipeline, it ends all programs. A [Unix program](#unix-programs) can handle it, and then has a result of its own |
 | 131 | Ctrl+\ has ended it. This too ends all of them |
 | 141 | It has printed into [a pipe without a reader](pipes.md#when-nobody-reads) |
-| 128 + a number | It has crashed. The number is that of the Unix signal for this fault: 4 for a wrong instruction, 8 for a wrong calculation, 11 for everything else |
+| 128 + a number | It has crashed. The number is that of the Unix signal for this fault: 4 for a wrong instruction, 8 for a wrong calculation, 11 for everything else. Or a [signal](copies.md#signals) with this number has ended it |
 
 After a crash, the shell prints what has happened: the kind of the fault, the address of the instruction, and for a forbidden access the address that the program wanted.
 
-If somebody stops a command with Ctrl+C, the rest of the line does not run either. After Ctrl+\, it goes on, as after any other command that has failed.
+If somebody stops a command with Ctrl+C, the rest of the line does not run either. For a Unix program, that is so if its result is 130. After Ctrl+\, it goes on, as after any other command that has failed.
 
 While a command runs, the shell [watches](process-server.md#watch) it and [listens](terminal.md#listen) to its terminal, with one Notification for both. It does not use `wait` until the command has ended, because it would not hear Ctrl+C then.
 
 ## Typing
 
-The shell reads by [keys](terminal.md#two-ways-of-reading) while it waits for a command, and leaves the terminal reading by lines while one runs.
+The shell reads by [keys](terminal.md#three-ways-of-reading) while it waits for a command, and leaves the terminal reading by lines while one runs.
 
 | Key | Does |
 |---|---|
