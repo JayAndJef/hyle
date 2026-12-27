@@ -56,7 +56,7 @@ The first part of a name says which program is meant, by its name in [the list](
 
 **A mistake in `disk.partition` is an exception** from the rule that the built-in value counts: Hyle then uses no disk at all, and the log says so. Otherwise a typing mistake would lead to a disk that the user has not chosen. The same goes if two lines name different partitions. If all of `system.conf` is ignored, no NVMe disk is used.
 
-Numbers are decimal, or start with `0x`. Four checks look at several settings together:
+Numbers are decimal, or start with `0x`. Five checks look at several settings together:
 
 - **All shares together can be at most 1.** If they are more, no share of the file counts.
 - **All numbers of Pages together must fit into what `init` can give away.** If they do not, no setting of the memory counts, and `init` writes that to the log without a line.
