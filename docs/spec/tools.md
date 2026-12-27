@@ -55,7 +55,9 @@ They compare the [numbers](files.md#look_up) of the files for that.
 - `rm` removes a link itself, and never goes through one, also not inside a folder. A path to a link with `/` at its end is refused.
 - `cp` follows a link that is named in the command. With `-r`, it copies links inside a folder as links.
 - `mv` renames a link itself. To [another place](files.md#rename), it makes a new link with the same target.
-- `ls` shows links too, and `ls -l` with their target.
+- `ls` shows links too, and `ls -l` with their target. A link to a folder that is named in the command counts as the folder, but with `-l` only if the path ends with `/`.
+- `find` and `grep -r` do not follow links inside a folder.
+- `edit` and `fetch -o` replace the file to which a link leads, and the link stays.
 - All comparisons above use [numbers](files.md#look_up) and the real folders from the file server. **A path must never be shortened as text,** because `a/..` need not be the folder of `a`.
 
 **If `to` is a folder,** `cp` and `mv` put everything into it, under the old names. With several sources, it must be one.
@@ -136,7 +138,7 @@ A full-screen editor for text in UTF-8, up to 16 MiB. The last row shows the nam
 
 A file that does not exist is an empty text, and is made when it is saved.
 
-A file that is not UTF-8, or is larger, is not opened, and nothing happens to it. Tabs are shown as spaces up to the next multiple of 8. A line that is wider than the screen moves sideways. `edit` needs a terminal for `stdin` and `stdout`, and otherwise ends with 1.
+A file that is not UTF-8, or is larger, is not opened, and nothing happens to it. Tabs are shown as spaces up to the next multiple of 8. A character that a terminal [does not show](terminal.md#what-can-be-printed) appears as its number, such as `<301>`. A line that is wider than the screen moves sideways. `edit` needs a terminal for `stdin` and `stdout`, and otherwise ends with 1.
 
 ## grep
 
