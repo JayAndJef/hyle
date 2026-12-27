@@ -365,3 +365,23 @@ fn thirty_two_with_ports_of_their_own() {
     let ports: BTreeSet<_> = world.judge().ports.iter().copied().collect();
     assert_eq!(ports.len(), 32);
 }
+
+#[test]
+fn a_computer_that_takes_very_small_packets() {
+    for (most, right) in [(1, 48), (47, 48), (48, 48), (49, 49)] {
+        let world = World::new();
+        let program = world.program(20);
+        let manner = Manner {
+            most: Some(most),
+            ..ALIVE
+        };
+        let (stream, flow) = program.open(FRIEND, 80, manner);
+        world.take();
+        let bytes = text(1, 1_000);
+        program.put(stream, &bytes);
+        assert_eq!(world.peer(flow).got, bytes);
+        let sent = world.segments(flow);
+        let largest = sent.iter().map(|one| one.data.len()).max();
+        assert_eq!(largest, Some(right), "it takes {most}");
+    }
+}

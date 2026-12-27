@@ -303,12 +303,12 @@ fn some_refuse_and_some_are_silent() {
     let request = ask(&program);
     // The second one is silent, so not all have answered like this.
     world.pass(9_990);
-    assert!(request.waits() || request.now() == Err(NO_ANSWER));
+    assert!(request.waits());
     let asked = world.judge().asked.clone();
     assert_eq!((asked[0].at, asked[1].at), (begin, begin));
     assert!((2_000_000..2_020_000).contains(&(asked[2].at - begin)));
     world.pass(20);
-    assert!(matches!(request.now(), Err(TIMED_OUT | NO_ANSWER)));
+    assert_eq!(request.now(), Err(TIMED_OUT));
 }
 
 /// Changes a right answer in one way, and returns what comes of it.
@@ -588,11 +588,10 @@ fn an_answer_that_comes_too_late() {
     world.pass(2_100);
     let second = last(&world);
     assert_eq!(second.server, NAMES[1]);
-    // The page does not say whether the first server still counts. If so, the answer is right.
-    reply(&world, &first, &Reply::new(&first.question, &[ANSWER]));
-    if request.waits() {
-        reply(&world, &second, &Reply::new(&second.question, &[ANSWER]));
-    }
+    // "Only the one that was asked last can answer."
+    reply(&world, &first, &Reply::new(&first.question, &[FRIEND]));
+    assert!(request.waits());
+    reply(&world, &second, &Reply::new(&second.question, &[ANSWER]));
     assert_eq!(program.found(&request), Ok(vec![ANSWER]));
     // After the end, the port is closed, and the answer is for nobody else.
     let other = world.program(21);
