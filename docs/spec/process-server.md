@@ -1,10 +1,10 @@
 # The process server
 
-The process server starts programs, ends them, and connects them with each other. It is a part of the root program and speaks protocol 2, version 9.
+The process server starts programs, ends them, and connects them with each other. It is a part of the root program and speaks protocol 2, version 10.
 
 What holds for all servers is in [The protocol for servers](protocol.md). The other part of the root program is [the memory server](memory-server.md).
 
-**Not done:** several Threads in one program, copying a running program (`fork`), an environment as text, handing over a running program to another creator, and a setting for the largest number of programs. Arguments as text are not a matter of the root program: [the start page](start-page.md) holds them. Only `init` can give [processor time](#processor-time) to a program. A program cannot divide its own among those that it starts.
+**Not done:** several Threads in one program, an environment as text, handing over a running program to another creator, and a setting for the largest number of programs. Arguments as text are not a matter of the root program: [the start page](start-page.md) holds them. Only `init` can give [processor time](#processor-time) to a program. A program cannot divide its own among those that it starts.
 
 ## The life of a program
 
@@ -25,6 +25,7 @@ No program ever gets the highest number, 2^48 − 1. The root program uses it fo
 
 A program can only give away what it has. The [limit](memory-server.md#the-limit) of a new program is taken out of the limit of its creator:
 
+- **Copies are different:** they [share the limit](copies.md#the-pot) of their original. What follows is about programs from `create`.
 - **From `create` on,** the whole limit of the new program counts for the creator, also what the new program does not use.
 - **When the program ends,** nothing changes until its whole family is gone. Then it counts as 80 Pages, until its creator has asked for the result with `wait`. After that it counts as nothing.
 - **What counts for a program that ends** needs no rule of its own. All of it is a part of that program's limit, and comes back with it.
@@ -93,8 +94,9 @@ The root program starts one program by itself: the ELF file with the name `init`
 | 0 | It has called `exit` | Its code | 0 |
 | 1 | Somebody has stopped it, or it never ran | 0 | 0 |
 | 2 + 256 × fault | It has [crashed](threads.md#faults): `fault` is the processor's number. 14 is a [forbidden access](memory-server.md#the-memory-of-a-program) | For fault 14, the address that it wanted. Otherwise 0 | Word 4 of [the kernel's message](messages.md#faults): in most cases the address of the instruction |
+| 3 + 256 × signal | A [signal](copies.md#signals) has ended it that it did not handle | 0 | 0 |
 
-In all three cases, the whole family ends, in two rounds. From the start on, the program is Ending.
+In all four cases, the whole family ends, in two rounds. From the start on, the program is Ending.
 
 **First, everything stops.** The root program destroys the Thread of the program at once, then those of the programs that it has created, and so on downwards. A creator always comes before its own programs. Otherwise, the order is open. A program further down goes on until its turn comes, and until then it is Running for itself and for all others. It can even create another one, but only within its own limit, so this comes to an end.
 
@@ -130,7 +132,7 @@ A service is a name under which clients find a server. A program can offer up to
 
 ## Hearing that a program has ended
 
-1. A program calls [`listen`](#listen) once, with a capability for a Notification.
+1. A program calls [`listen`](#listen) once, with a capability for a Notification. It also [hears of signals](copies.md#signals) there, and of the end of programs that it has created.
 2. It calls [`watch`](#watch) for each program of which it wants to hear.
 3. After each signal, it calls [`next_gone`](#next_gone) until the answer is 0.
 
@@ -182,6 +184,8 @@ A server does this for its clients, and a client that waits for signals for its 
 | 54 | `0x2_0036` | [`give_more_ports`](#give_more_ports) | Hands another range of I/O ports to a new program |
 | 55 | `0x2_0037` | [`boot_disk`](#boot_disk) | Says from which disk Hyle has started |
 | 56 | `0x2_0038` | [`may_connect`](#may_connect) | Says whether a program may use a service of the caller |
+
+**The operations 57 to 66 are in [Copies of programs](copies.md#operations):** they copy and replace programs, and send signals.
 
 There are no operations 30 and 44 and no `buffer`, and the protocol has no errors of its own. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. The sections below list the other errors in the order in which they count. "0" for an answer means that all words are 0.
 
@@ -250,7 +254,7 @@ Errors, in order:
 | Request | The program | The address of the first instruction | The argument | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-Errors, in order: the address is not below `0x7000_0000_0000`: `InvalidArgument` with 2. The program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`.
+Errors, in order: the address is not below `0x7000_0000_0000`: `InvalidArgument` with 2. The program is not one of the caller: `NotFound`. It is not new any more, or is [a copy that is not complete](copies.md#copy): `NotAllowed`.
 
 If nothing can be executed at the address, the program begins and crashes at once.
 

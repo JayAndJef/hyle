@@ -30,7 +30,7 @@ If a program lets the server choose, it gets the lowest address from `0x2000_000
 
 ### The limit
 
-Every program has a limit, in Pages. It is chosen when the program is made. Towards it count:
+Every program has a limit, in Pages. It is chosen when the program is made. [Copies](copies.md#the-pot) of a program share one limit with it, and what counts for all of them is added up. Towards it count:
 
 - each Page of its ranges, also if it has not been used yet, and also if others share it
 - 2 for each PageTable that its ranges need, because a PageTable has 8 KiB
@@ -203,6 +203,8 @@ Errors, in order:
 |---|---|---|---|---|
 | Request | 0 | 0 | 0 | 0 |
 | Answer | How many Pages count now | The limit | How many of them count for programs that it has created, also those that have ended | 0 |
+
+With [copies](copies.md#the-pot), all three numbers are those of the pot.
 
 It has no other errors.
 
