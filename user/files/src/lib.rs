@@ -103,7 +103,8 @@
 //! # Memory
 //!
 //! - **`limit` counts Pages for files,** by the rule of the section `space`. The names, streams
-//!   and admissions come on top, and so do the buffers of the clients, with 16 Pages each.
+//!   and admissions come on top, and so do the buffers of the clients, with 64 Pages for
+//!   each of the first 16 and 16 for each of the others.
 //! - **Only the bytes of a file can be large.** They are asked for with `try_reserve`, 4,096 at a
 //!   time.
 //! - **Everything else is small.** Before the server adds to it, it checks that 256 KiB are free.
@@ -710,7 +711,7 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
         if let Some(path) = place.inside() {
             let path = path.into();
             let list = self.do_on_stick(Job::List { path, after: name })?;
-            let bytes = self.take_from_stick(client, list.first, self.copy.len())?;
+            let bytes = self.take_from_stick(client, list.first, MOST_ON_STICK)?;
             return Ok((in_64_bits(bytes), list.second != 0));
         }
         // `/usb` comes at its place among the names in `/`.
@@ -722,7 +723,9 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
             time: 0,
         });
 
-        let mut rest = &mut *self.copy;
+        // The buffer of this client can be smaller than the copy.
+        let size = self.clients.buffer(client)?.size();
+        let mut rest = self.copy.get_mut(..size).unwrap_or_default();
         let mut bytes = 0_usize;
         let mut more = false;
         let mut add = |name: &str, node: store::Node| {
@@ -754,9 +757,9 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
             add(usb::NAME, stick);
         }
         let entries = self.copy.get(..bytes).unwrap_or_default();
-        let buffer = self.clients.buffer(client)?;
-        // The copy is as large as the buffer.
-        let _ = buffer.write(0, entries);
+        let written = self.clients.buffer(client)?.write(0, entries);
+        // It always fits. If it did not, the client must not hear that something is there.
+        written.map_err(|_| Error::Gone)?;
         Ok((in_64_bits(bytes), more))
     }
 
@@ -910,8 +913,8 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
         let bytes = bytes.ok_or(DISK_FAILED)?;
         self.sticks.as_ref().ok_or(DISK_FAILED)?.copy(bytes)?;
         let buffer = self.clients.buffer(client)?;
-        // The copy is as large as the buffer.
-        let _ = buffer.write(0, bytes);
+        // Each buffer has room for what the stick gives at once.
+        buffer.write(0, bytes).map_err(|_| DISK_FAILED)?;
         Ok(bytes.len())
     }
 
@@ -1002,9 +1005,14 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
     /// Returns the answer to a client that asks for its buffer. The first ones get a large one, so
     /// that they can write much at once. It never changes afterwards.
     fn open_buffer(&mut self, client: ProgramNumber) -> Result<Buffer, Error> {
-        let has_room = self.clients.count_buffers(LARGE) < LARGE_BUFFERS;
-        let pages = if has_room { LARGE } else { PAGES };
-        self.clients.open_buffer(client, pages)
+        if self.clients.count_buffers(LARGE) < LARGE_BUFFERS {
+            match self.clients.open_buffer(client, LARGE) {
+                // A small one can still fit.
+                Err(Error::LimitReached | Error::OutOfMemory) => {}
+                answer => return answer,
+            }
+        }
+        self.clients.open_buffer(client, PAGES)
     }
 
     /// Returns how many bytes a client wants to read or write, and checks everything that is the

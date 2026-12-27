@@ -31,7 +31,7 @@ use crate::editor::MAX_SIZE;
 use crate::session::{NEW, Save, Saved};
 use crate::text::Text;
 
-/// How many bytes go into one request. So many fit into the buffer of the file server. On a disk,
+/// How many bytes go into one request. So many fit into every buffer of the file server. On a disk,
 /// each request is stored by itself, so there should be few.
 const PART: usize = 1 << 16;
 

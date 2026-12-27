@@ -931,5 +931,6 @@ A copied file is safe as soon as `cp` ends. Linux writes it a few seconds later,
 - **What stays slow:** many tiny files, with about 16 ms for each. One change for several requests could solve that. It needs an answer to what happens if one of them fails, and an operation such as `fsync`.
 - **Why 256 KiB:** requests of 1 MiB were no faster.
 - **Why only 16 programs get the large buffer:** with 64 Pages for all 128 programs, the buffers would take 32 MiB. So they take at most 11 MiB instead of 8. More programs than that rarely use files at the same time, and the others work as before.
+- **The price is RAM:** `init` keeps 3 MiB more free for the file server. A computer with a disk, USB and a network card now needs 200 MiB instead of 192.
 
 *Added in M15.*

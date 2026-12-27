@@ -97,15 +97,16 @@ const OWN_PAGES: u64 = 1_000;
 /// clients. The others are for files.
 ///
 /// With 128 clients, the buffers alone take 2,816: 64 for each of the first 16, and 16 for each
-/// of the others.
+/// of the others. The copy of one of them takes 64. A larger number here is not harmless: with
+/// 200 MiB of RAM, there is little more room than the tools in `/bin` need.
 ///
 /// It also needs PageTables and lists for the bytes of files, which take about 1 Page for every
 /// 100. So it gets 1 for every 64 on top. This was measured with one file that uses everything.
-const FILES_OWN_PAGES: u64 = 3_300;
+const FILES_OWN_PAGES: u64 = 3_316;
 
 /// How many Pages more it needs with a disk: 1,024 for the blocks that it remembers, 256 for a
-/// larger stack, and about 1,000 for the work of RedoxFS.
-const DISK_PAGES: u64 = 2_300;
+/// larger stack, and about 1,060 for the work of RedoxFS.
+const DISK_PAGES: u64 = 2_364;
 
 /// How many Pages the driver of a USB controller gets at most.
 const MOST_USB_PAGES: u64 = 400;

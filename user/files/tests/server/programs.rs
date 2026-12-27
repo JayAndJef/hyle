@@ -1,6 +1,8 @@
 //! Buffers, places for programs, and programs that end.
 
-use protocol::Error;
+use protocol::memory::Limit;
+use protocol::{Error, ProgramNumber};
+use runtime::root::Root;
 use runtime::stand_in::StandIn;
 
 use crate::common::*;
@@ -85,6 +87,79 @@ fn sixteen_programs_get_a_large_buffer() {
     assert_eq!(ask(202)[1], 64);
     assert_eq!(ask(203)[1], 16);
     init.fill("/a", b"abc");
+}
+
+/// "Or if there is no room for it, it has 16." And without room for that, it is an error.
+#[test]
+fn a_server_with_little_memory_gives_small_buffers() {
+    let root = StandIn::root();
+    let world = World::new(&root, 10);
+    let init = world.init();
+    init.fill("/a", b"abc");
+    let server = Root::with_calls(root.client(SERVER));
+    let sizes: Vec<_> = (0..200)
+        .map(|room| {
+            let used = server.usage().unwrap().used;
+            let limit = Limit::new(used + 200 - room).unwrap();
+            root.server()
+                .set_limit(ProgramNumber::new(SERVER).unwrap(), limit);
+            let number = 100 + room;
+            let answer = world.new_program(number, 1).ask(0x6_0001, &[]);
+            world.end(number);
+            answer.map(|words| words[1])
+        })
+        .collect();
+    let first_small = sizes.iter().position(|size| *size == Ok(16)).unwrap();
+    let first_none = sizes.iter().position(Result::is_err).unwrap();
+    assert!(sizes[..first_small].iter().all(|size| *size == Ok(64)));
+    assert!(
+        sizes[first_small..first_none]
+            .iter()
+            .all(|size| *size == Ok(16))
+    );
+    assert!(
+        sizes[first_none..]
+            .iter()
+            .all(|size| *size == Err(Error::LimitReached))
+    );
+    // At least 48 Pages lie between both.
+    assert_eq!(first_none - first_small, 48);
+    assert_eq!(init.contents("/a"), b"abc");
+}
+
+/// A small buffer changes nothing but the number of requests.
+#[test]
+fn a_program_with_a_small_buffer_can_do_the_same() {
+    let root = StandIn::root();
+    let world = World::new(&root, 4_000);
+    let init = world.init();
+    for number in 100..115 {
+        world.new_program(number, 1).ask(0x6_0001, &[]).unwrap();
+    }
+    let small = world.child(200, &init, ("/", "/"), READ_WRITE);
+    assert_eq!(small.ask(0x6_0001, &[]).unwrap()[1], 16);
+    // Each entry takes 218 bytes, so 300 of them fit into 65,536 bytes, and 1,202 into 262,144.
+    let names: Vec<_> = (0..1_300).map(|number| format!("{number:0200}")).collect();
+    for name in &names {
+        init.make_folder(&format!("/home/{name}")).unwrap();
+    }
+    let (items, more) = small.list_once("/home", "").unwrap();
+    assert_eq!((items.len(), more), (300, true));
+    let (items, more) = init.list_once("/home", "").unwrap();
+    assert_eq!((items.len(), more), (1_202, true));
+    assert_eq!(small.names("/home").as_ref(), Ok(&names));
+    assert_eq!(init.names("/home").as_ref(), Ok(&names));
+
+    let bytes: Vec<u8> = (0..200_000_u32).map(|n| (n % 251) as u8).collect();
+    small.fill("/long", &bytes);
+    assert!(init.contents("/long") == bytes);
+    assert!(small.contents("/long") == bytes);
+    let (stream, _) = small.open("/long", FOR_READING | FOR_WRITING).unwrap();
+    let wrong = Error::InvalidArgument(protocol::Argument::Word2);
+    for operation in [READ, WRITE] {
+        assert_eq!(small.ask(operation, &[stream, 65_537]), Err(wrong));
+        assert_eq!(small.ask(operation, &[stream, 65_536]).unwrap()[0], 65_536);
+    }
 }
 
 #[test]

@@ -41,13 +41,13 @@ A second image boots the kernel with a program that tests the kernel alone.
 
 ## How long you wait
 
-These times go from the key Enter to the next prompt on the screen, as `cargo xtask measure --waiting` shows them. Each is the middle one of five, in a virtual computer on a laptop. They vary by about a third.
+`cargo xtask measure --waiting` measures these times in a virtual computer, here on a laptop. For a line of the shell, the time goes from the key Enter to the next prompt on the screen, and is the middle one of five. The key was pressed 20 times, and the computer switched on once. The times vary by about a third.
 
 | What | Before M15 | Now |
 |---|---|---|
 | From power on to the prompt | 0.7 s | 0.7 s |
 | From a key to its character | 7 ms | 8 ms |
-| An empty line | 9 ms | 7 ms |
+| `echo` alone | 9 ms | 7 ms |
 | `ls`, 10 times | 25 ms | 26 ms |
 | `cat` prints 1 MiB | 27 ms | 34 ms |
 | **`cp` of 10 MiB** | **756 ms** | **171 ms** |
@@ -89,7 +89,7 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 - The root program keeps 7 to 11 % of the RAM that it gets from the kernel. Most of it is for slots, of which each 4 KiB need two.
 - If a server hangs before it offers its service, `init` waits for 30 seconds and goes on without it. If it hangs later, in the middle of a request of `init`, then `init` waits for it for ever.
 - **The network works only in QEMU so far,** and with one card at a time. On a real computer, `log` says that there is no driver for its card. A stranger who sends about 80 beginnings of connections in each second can [keep others](spec/network.md#limits) from a program that listens. If `random` hangs, `net` hangs too.
-- **Hyle needs 160 MiB of RAM, and 192 MiB with a disk, USB and a network card,** measured in QEMU with a release build. With less, tools are missing in `/bin`. With 96 MiB, the shell appears, but cannot start a program, and the disk is not used.
+- **Hyle needs 160 MiB of RAM, and 200 MiB with a disk, USB and a network card,** measured in QEMU with a release build. With less, tools are missing in `/bin`. With 96 MiB, the shell appears, but cannot start a program, and the disk is not used.
 - A shell that ends at once without a crash is started again without limit.
 - **Switching off** works only on computers that name the numbers for it in [a simple form](spec/abi.md#switching-off). The kernel does not run the program of the firmware. On all others, you hold the power button.
 - If a server or `init` waits for ever before the shell appears, the screen shows only the last line of the kernel.

@@ -15,7 +15,8 @@ use crate::tree::Tree;
 /// How many bytes are read at once. So many fit into the buffer of a server.
 pub const PIECE: usize = 1 << 16;
 
-/// How many bytes tools write into a file at once: as many as fit into the buffer of `files`. On a
+/// How many bytes `cp`, `cat` and `fetch` write into a file at once: as many as fit into a large
+/// buffer of `files`, and a small one takes them in several requests. On a
 /// disk, storing takes as long for one byte as for all of these.
 pub const LARGE_PIECE: usize = 1 << 18;
 

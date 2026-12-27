@@ -19,7 +19,7 @@
 //! repair shows as well.
 //!
 //! `HYLE_CUTS=100 cargo test -p files --release --test on_disk cuts` runs so many sequences of
-//! each kind. The stand-ins never give memory back, so 100 need about 3 GB of RAM.
+//! each kind. 100 of them take half a minute and 0.5 GB of RAM.
 #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
 use std::collections::BTreeMap;

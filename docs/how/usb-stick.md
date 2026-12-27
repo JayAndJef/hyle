@@ -14,7 +14,7 @@ sequenceDiagram
     participant S as stick
     participant U as usb/1
     participant H as Stick
-    C->>F: write 64 KiB to /usb/notes
+    C->>F: write the next bytes to /usb/notes
     F->>S: begin this job
     Note over F: serves others meanwhile
     S-)U: signal: there is an order
@@ -29,7 +29,7 @@ sequenceDiagram
     F-->>C: 65,536 bytes
 ```
 
-Steps 4 to 9 happen many times for each piece, because one command for the stick needs three orders: the command itself, the data, and the answer of the stick.
+`files` takes at most 64 KiB of each request here, and `cp` sends the rest again. Steps 4 to 9 happen many times for each piece, because one command for the stick needs three orders: the command itself, the data, and the answer of the stick.
 
 ## The stations
 
