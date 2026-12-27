@@ -16,6 +16,7 @@
 //! | `limits` | Rights and limits, and that nobody can take more |
 //! | `ends` | When a program, `clock`, `random` or the driver ends |
 //! | `hostile` | Packets of strangers that mean harm |
+//! | `settled` | What the page says since the independent tests have found it unclear |
 //! | `chaos` | Long random sequences of everything at once |
 #![expect(
     clippy::unwrap_used,
@@ -36,3 +37,4 @@ mod listening;
 mod names;
 mod outside;
 mod pings;
+mod settled;

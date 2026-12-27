@@ -2,11 +2,11 @@
 
 `net` gives programs connections to other computers. This page follows a connection from `connect` to the card, and explains the parts of the server on the way. [The network](../spec/network.md) says what it promises, and [Network cards](../spec/network-cards.md) how it works together with the driver.
 
-**Not tested:** no real card and no real computer has been used yet. The tests connect it to a second copy of the same library on paper, so both could misunderstand TCP in the same way. **Known limits:**
+**Not tested:** no real card and no real computer has been used yet. Many tests connect it to a second copy of the same library on paper, so both could misunderstand TCP in the same way. Others make each packet by hand, and know only the pages. **Known limits:**
 
 - If the router is outside of the own network, as in some clouds with a mask of 32 bits, `net` finds no way out. The library ignores what such a router says about its card.
 - The first answer to a `ping` or a wrong port can get lost, because `net` does not know the card of the stranger yet.
-- Without the server `clock`, nothing is sent again that got lost.
+- Without the server `clock`, nothing is sent again that got lost, and no time limit ends. [With a new one](#time-limits-and-a-new-clock), all of them begin again.
 - A connection on which many bytes get lost is slow: the library sends all of them again, and not only the missing ones.
 
 ## The parts
@@ -88,6 +88,8 @@ The library would need a socket that waits for each connection, with 128 KiB of 
 |---|---|
 | Asks for a card with ARP only once each second for all connections together, and always for the first one that needs it. A program that connects to an address at which nobody is would keep all others waiting | Asks by itself, once each second for each address |
 | Goes back to the first byte without confirmation after a loss, and gives its confirmations a number from there. The other computer drops these. If both do that at once, the connection stands still for ever | Corrects the number of packets without bytes, right before the driver gets them (`Connections::correct`) |
+| Takes bytes that come after the end of the other computer, confirms them, and hands them out | Remembers the number of the end, and cuts off what lies behind it (`Connection::check_end`). An end before bytes that are there already is a lie, so that packet is dropped |
+| Drops a packet whose bytes are all there already, and the end in it too | Passes on only the end |
 | Changes the header of a packet that it refuses with ICMP: options and the number of the packet are missing | Puts the first 548 bytes of the packet there, as they arrived (`refusals::correct`) |
 | Refuses a packet without a confirmation by one that confirms nothing. The other computer cannot know what is meant | Adds the right confirmation, as RFC 9293 wants it (section 3.10.7.1) |
 | Waits twice as long each time before it asks a computer that takes no more bytes, up to 60 seconds. That is as long as the limit for silence, so a busy computer would seem gone | Passes a copy of a late answer to the library first, in which there is room for one byte. Then the library begins again with short times |
@@ -105,6 +107,14 @@ Four traps lead to a panic in the library, or to a lost connection. The code avo
 | `auto-icmp-echo-reply` | Answering a `ping` from outside |
 | `assembler-max-segment-count-32` | Up to 32 gaps in what has arrived. The usual 4 are too few for a bad line |
 | `iface-neighbor-cache-count-64` | Remembering 64 cards. `net` has at most 49 sockets at once |
+
+## Time limits and a new clock
+
+Without the server `clock`, nobody wakes `net`. So the time for all limits stands still from the moment at which the clock is gone. When there is a new clock, **every limit begins again with its full time:** `connect`, names, `ping`, half-open connections, silence, the cable and DHCP. Otherwise a `connect` could fail at once, although the other computer never had a chance to answer.
+
+- `clock` notices that there is a new one. `server` then calls `begin_again` for each part.
+- **The own address** gets its full time again too. But nobody knows how much of it has really passed, so `dhcp` asks its server at once.
+- `ping` measures with the counter of the processor, which goes on without a clock.
 
 ## Nobody takes more than their part
 

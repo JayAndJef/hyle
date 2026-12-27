@@ -281,6 +281,16 @@ impl LookUps {
         asked.map(|asked| asked.due).min()
     }
 
+    /// Lets all limits begin again.
+    pub(crate) fn begin_again(&mut self, now: u64) {
+        for one in &mut self.all {
+            one.ends_at = now.saturating_add(WHOLE_TIME);
+            if let Some(asked) = &mut one.asked {
+                asked.due = now.saturating_add(SERVER_TIME);
+            }
+        }
+    }
+
     /// Returns the servers that are asked at the moment.
     pub(crate) fn wanted(&self) -> impl Iterator<Item = Ipv4Addr> {
         let asked = self.all.iter().filter_map(|one| one.asked.as_ref());

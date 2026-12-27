@@ -4,8 +4,8 @@
 //! processors stands still while they sleep. Then only the alarms say more: when one comes, at
 //! least its time has passed.
 //!
-//! **Without a clock, nobody wakes the server.** It connects anew each time that it needs one, so
-//! it finds a clock that `init` has started again.
+//! **Without a clock, the time stands still,** because no time limit works then. The server looks for
+//! a new one at each message and each signal, so it finds a clock that `init` has started again.
 
 use abi::SlotName;
 use protocol::clock::{Answer, Request, SERVICE};
@@ -54,12 +54,18 @@ pub struct Clock<N, C = SystemCalls> {
     counted: u64,
     /// How many of its steps have passed at least.
     passed: u128,
+    /// How much of the time there was no clock, up to the start of the one that runs now.
+    lost: u64,
+    /// When the last clock was found to be gone, as from [`real`](Self::real).
+    gone_at: u64,
     /// The slot for the capability of the clock. Nobody else uses it.
     slot: SlotName,
     /// The capability that goes to the clock.
     notification: SlotName,
     /// The clock to which the server is connected.
     server: Option<ProgramNumber>,
+    /// Whether this clock is one that the server does not know of yet.
+    is_new: bool,
     /// Whether this clock has signalled already. It does so once by itself at the start.
     has_signalled: bool,
     /// The alarm.
@@ -86,9 +92,12 @@ impl<N: FnMut() -> u64, C: RootCalls> Clock<N, C> {
             counter,
             rate,
             passed: 0,
+            lost: 0,
+            gone_at: 0,
             slot,
             notification,
             server: None,
+            is_new: false,
             has_signalled: false,
             alarm: None,
         }
@@ -99,8 +108,27 @@ impl<N: FnMut() -> u64, C: RootCalls> Clock<N, C> {
         u128::from(self.rate.per_second.max(1))
     }
 
-    /// Returns the time since the start, in millionths of a second. It never goes back.
+    /// Returns the time for everything that has a limit, in millionths of a second. It never goes
+    /// back, and stands still as long as there is no clock.
     pub(crate) fn now(&mut self) -> u64 {
+        let real = match self.server {
+            Some(_) => self.real(),
+            None => self.gone_at,
+        };
+        real.saturating_sub(self.lost)
+    }
+
+    /// Looks for a clock if there is none. Returns whether there is a new one since the last call.
+    /// All limits begin again then.
+    pub(crate) fn look(&mut self) -> bool {
+        // Without one, the time goes on standing still.
+        let _ = self.connect();
+        core::mem::take(&mut self.is_new)
+    }
+
+    /// Returns the time since the start, in millionths of a second. It never goes back either. It is
+    /// for measuring, and goes on without a clock.
+    pub(crate) fn real(&mut self) -> u64 {
         let counted = (self.counter)();
         let more = counted.saturating_sub(self.counted);
         self.counted = self.counted.max(counted);
@@ -149,13 +177,15 @@ impl<N: FnMut() -> u64, C: RootCalls> Clock<N, C> {
         if let Some(Alarm { due, .. }) = alarm.filter(|alarm| alarm.is_certain)
             && !self.rate.is_steady
         {
+            let due = due.saturating_add(self.lost);
             let steps = u128::from(due).saturating_mul(self.steps());
             self.passed = self.passed.max(steps.div_ceil(u128::from(SECOND)));
         }
     }
 
     /// Forgets the clock, and its alarm with it.
-    const fn lose(&mut self) {
+    fn lose(&mut self) {
+        self.gone_at = self.real();
         self.server = None;
         self.alarm = None;
     }
@@ -196,7 +226,10 @@ impl<N: FnMut() -> u64, C: RootCalls> Clock<N, C> {
         self.root.watch(server).ok()?;
         let notification = self.notification;
         self.ask_now(&Request::Listen { notification })?;
+        let away = self.real().saturating_sub(self.gone_at);
+        self.lost = self.lost.saturating_add(away);
         self.server = Some(server);
+        self.is_new = true;
         self.has_signalled = false;
         Some(())
     }

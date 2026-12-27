@@ -218,7 +218,7 @@ fn another_server_takes_over() {
 }
 
 #[test]
-fn a_change_of_the_address_ends_all() {
+fn a_confirmation_with_another_address_does_not_count() {
     let world = changed(|_, told| told.seconds = Some(1_000));
     world.outside.borrow_mut().computer(ROUTER).listen(80);
     let program = world.program(20);
@@ -246,7 +246,11 @@ fn a_change_of_the_address_ends_all() {
         told.own = other;
         vec![told.packet()]
     });
-    world.pass(500 * SECOND);
+    // Nothing changes until the time is over, and then it begins from the start.
+    world.pass(890 * SECOND);
+    assert_eq!(world.state(), State::Ready(addresses));
+    assert_eq!(program.bytes(&reading), None);
+    world.pass(20 * SECOND);
     assert_eq!(program.bytes(&reading), Some(Err(NO_NETWORK)));
     let State::Ready(addresses) = world.state() else {
         panic!("no address");
