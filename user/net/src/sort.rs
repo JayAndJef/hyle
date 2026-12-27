@@ -10,8 +10,8 @@ use protocol::network::{End, Host};
 use protocol::network_cards::{CardNumber, MAX_PACKET};
 use smoltcp::wire::{
     DHCP_CLIENT_PORT, DHCP_SERVER_PORT, EthernetAddress, EthernetFrame, EthernetProtocol,
-    Icmpv4Message, Icmpv4Packet, IpAddress, IpProtocol, Ipv4Packet, TcpPacket, TcpSeqNumber,
-    UdpPacket,
+    Icmpv4Message, Icmpv4Packet, IpAddress, IpProtocol, Ipv4Packet, TcpOption, TcpPacket,
+    TcpSeqNumber, UdpPacket,
 };
 
 use crate::stack::Place;
@@ -72,6 +72,10 @@ pub(crate) struct Wish {
     pub(crate) resets: bool,
     /// Whether the other computer takes no more bytes at the moment.
     pub(crate) is_full: bool,
+    /// How many bytes it takes, before the scale.
+    pub(crate) window: u16,
+    /// How often this number must be doubled in all later packets. Only the first one says that.
+    pub(crate) scale: u8,
     /// The number of the byte that it expects next, if it says that.
     pub(crate) expects: Option<i32>,
     /// The number of its first byte.
@@ -104,6 +108,8 @@ pub(crate) struct Sent {
     pub(crate) bytes: usize,
     /// The number of the byte that this computer expects next, if the packet says that.
     pub(crate) confirms: Option<i32>,
+    /// How many bytes it takes.
+    pub(crate) window: u16,
     /// Whether it refuses a packet that belongs to no connection. Its number is then the one that
     /// this packet has asked for.
     pub(crate) refuses: bool,
@@ -128,6 +134,7 @@ impl Sent {
             count: i32::try_from(segment.segment_len()).ok()?,
             bytes: segment.payload().len(),
             confirms: segment.ack().then(|| segment.ack_number().0),
+            window: segment.window_len(),
             refuses: segment.rst() && !segment.ack(),
         })
     }
@@ -154,13 +161,93 @@ pub(crate) fn change(
     Some(())
 }
 
-/// Returns a copy of a packet of TCP in which the other computer takes one more byte.
-pub(crate) fn with_room(packet: &[u8]) -> Option<([u8; MAX_PACKET], usize)> {
+/// Returns a copy of a packet of TCP with a change in its header.
+fn changed(
+    packet: &[u8],
+    work: impl FnOnce(&mut TcpPacket<&mut [u8]>),
+) -> Option<([u8; MAX_PACKET], usize)> {
     let mut copy = [0; MAX_PACKET];
     let bytes = copy.get_mut(..packet.len())?;
     bytes.copy_from_slice(packet);
-    change(bytes, |segment| segment.set_window_len(1))?;
+    change(bytes, work)?;
     Some((copy, packet.len()))
+}
+
+/// Returns a copy of a packet of TCP in which the other computer takes one more byte.
+pub(crate) fn with_room(packet: &[u8]) -> Option<([u8; MAX_PACKET], usize)> {
+    changed(packet, |segment| segment.set_window_len(1))
+}
+
+/// Returns a copy of a packet of TCP that confirms everything before this number, and in which the
+/// other computer takes so many bytes from there on.
+pub(crate) fn confirming(
+    packet: &[u8],
+    number: i32,
+    window: u16,
+) -> Option<([u8; MAX_PACKET], usize)> {
+    changed(packet, |segment| {
+        segment.set_ack_number(TcpSeqNumber(number));
+        segment.set_window_len(window);
+    })
+}
+
+/// Turns a packet of TCP into one without bytes that only asks how far this computer is. `next` is
+/// the number that it expects, and `expected` the one that the other computer expects.
+pub(crate) fn question(
+    packet: &[u8],
+    next: i32,
+    expected: i32,
+) -> Option<([u8; MAX_PACKET], usize)> {
+    let (mut copy, length) = shorten(packet, 0)?;
+    change(copy.get_mut(..length)?, |segment| {
+        segment.clear_flags();
+        segment.set_ack(true);
+        segment.set_seq_number(TcpSeqNumber(next.wrapping_sub(1)));
+        segment.set_ack_number(TcpSeqNumber(expected));
+    })?;
+    Some((copy, length))
+}
+
+/// How many bytes the headers of Ethernet, IPv4 and TCP have together, without options.
+pub(crate) const HEADERS: usize = 14 + 20 + 20;
+
+/// What a packet of TCP says that `net` makes by itself.
+pub(crate) struct Segment<'a> {
+    /// The number of its first byte.
+    pub(crate) number: i32,
+    /// The number up to which it confirms everything.
+    pub(crate) confirms: i32,
+    /// How many bytes this computer takes from there on.
+    pub(crate) window: u16,
+    /// Whether nothing more comes after its bytes.
+    pub(crate) ends: bool,
+    /// Its bytes.
+    pub(crate) bytes: &'a [u8],
+}
+
+/// Fills a packet of TCP. The addresses and ports come from an earlier one of the same connection.
+/// `packet` has [`HEADERS`] and the bytes. `None` if the earlier one is none.
+pub(crate) fn fill(packet: &mut [u8], earlier: &[u8; HEADERS], text: &Segment<'_>) -> Option<()> {
+    let (headers, bytes) = packet.split_at_mut_checked(HEADERS)?;
+    headers.copy_from_slice(earlier);
+    bytes
+        .get_mut(..text.bytes.len())?
+        .copy_from_slice(text.bytes);
+    let total = packet.len().checked_sub(14)?;
+    let mut frame = EthernetFrame::new_checked(&mut *packet).ok()?;
+    let mut inner = Ipv4Packet::new_unchecked(frame.payload_mut());
+    inner.set_total_len(u16::try_from(total).ok()?);
+    inner.fill_checksum();
+    TcpPacket::new_unchecked(inner.payload_mut()).set_header_len(20);
+    change(packet, |segment| {
+        segment.clear_flags();
+        segment.set_ack(true);
+        segment.set_psh(!text.bytes.is_empty());
+        segment.set_fin(text.ends);
+        segment.set_seq_number(TcpSeqNumber(text.number));
+        segment.set_ack_number(TcpSeqNumber(text.confirms));
+        segment.set_window_len(text.window);
+    })
 }
 
 /// Returns a copy of a packet of TCP that has only its first `count` bytes, and does not say that
@@ -275,12 +362,28 @@ fn sort_tcp(payload: &[u8], source: Host, target: Ipv4Addr) -> Option<Sorted<'_>
             opens: packet.syn() && !packet.ack() && !packet.rst() && !packet.fin(),
             resets: packet.rst(),
             is_full: packet.window_len() == 0,
+            window: packet.window_len(),
+            scale: read_scale(packet.options()),
             expects: packet.ack().then(|| packet.ack_number().0),
             number: packet.seq_number().0,
             count: i32::try_from(packet.payload().len()).ok()?,
             ends: packet.fin(),
         },
     })
+}
+
+/// Finds the scale of the window. Without one, or with a mistake before it, it is 0.
+fn read_scale(options: &[u8]) -> u8 {
+    let mut rest = options;
+    while let Ok((next, option)) = TcpOption::parse(rest) {
+        match option {
+            // The library uses the same limit, which is that of RFC 7323.
+            TcpOption::WindowScale(scale) => return scale.min(14),
+            TcpOption::EndOfList => return 0,
+            _ => rest = next,
+        }
+    }
+    0
 }
 
 /// Looks at a packet of UDP.

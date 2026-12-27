@@ -92,6 +92,10 @@ The library would need a socket that waits for each connection, with 128 KiB of 
 | Drops a packet whose bytes are all there already, and the end in it too | Passes on only the end |
 | Changes the header of a packet that it refuses with ICMP: options and the number of the packet are missing | Puts the first 548 bytes of the packet there, as they arrived (`refusals::correct`) |
 | Refuses a packet without a confirmation by one that confirms nothing. The other computer cannot know what is meant | Adds the right confirmation, as RFC 9293 wants it (section 3.10.7.1) |
+| Sends the end when all bytes are sent, whether there is room or not. But the end takes a number like a byte (RFC 9293, 3.4) | Tells the library of the end only when there is room for it (`Connection::close`). [More about that](#the-end-needs-room) |
+| Sends a full packet again after three equal confirmations, also if the other computer takes less | Counts these itself if there is room for less than 1,460 bytes, and sends a copy of the first bytes on their way. The library hears of a confirmation only if it does not know it yet, for example because it has dropped the packet that said so first |
+| Drops bytes if their packet confirms less than an earlier one. But packets can overtake each other | Changes the confirmation of such a packet to the newest one (`Connections::raise`) |
+| Takes a RST with any number inside the window, so somebody who knows the ports can guess one | Passes on only a RST with exactly the next number. For another one inside the window, the library asks the other computer once more, at most once each second (RFC 5961, 3.2) |
 | Waits twice as long each time before it asks a computer that takes no more bytes, up to 60 seconds. That is as long as the limit for silence, so a busy computer would seem gone | Passes a copy of a late answer to the library first, in which there is room for one byte. Then the library begins again with short times |
 
 Four traps lead to a panic in the library, or to a lost connection. The code avoids each at one place: a sender that is no single computer (`sort`), a socket that does not exist (`stack`), a packet to all computers at a port with a listener (`sort`), and a change of the own address, which clears the buffers of all connections (`connections` takes the bytes out first).
@@ -107,6 +111,18 @@ Four traps lead to a panic in the library, or to a lost connection. The code avo
 | `auto-icmp-echo-reply` | Answering a `ping` from outside |
 | `assembler-max-segment-count-32` | Up to 32 gaps in what has arrived. The usual 4 are too few for a bad line |
 | `iface-neighbor-cache-count-64` | Remembering 64 cards. `net` has at most 49 sockets at once |
+
+## The end needs room
+
+A program calls `finish`, but the other computer has room for the last bytes and for nothing else. Then `net` waits, and the library believes that more bytes could follow. **Nothing that was held back can be forgotten,** because the library never believes that it is on its way:
+
+| What comes next | What `net` does |
+|---|---|
+| A confirmation with more room | It tells the library of the end, which sends it at once, and again if it gets lost |
+| Bytes are still on their way, and nothing comes | The library sends them again |
+| All bytes are confirmed, but there is no room at all, and nothing comes for 15 seconds | The message about new room can have got lost. So `net` sends the end as a question, and again every 15 seconds. The library does not know of it |
+| The other computer takes the end from such a question | It tells the library of the end first, and then passes on the confirmation |
+| Nothing comes for 60 seconds, not even an answer to a question | The connection ends with `TimedOut` |
 
 ## Time limits and a new clock
 

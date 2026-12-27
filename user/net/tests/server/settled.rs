@@ -4,9 +4,9 @@ use std::cell::Cell;
 use std::net::Ipv4Addr;
 
 use protocol::Error;
-use protocol::network::{NO_ANSWER, NO_NETWORK, State, TIMED_OUT};
+use protocol::network::{NO_ANSWER, NO_NETWORK, RESET, State, TIMED_OUT};
 use protocol::network_cards::{self as cards, Request as FromDriver};
-use smoltcp::wire::{IpProtocol, Ipv4Packet};
+use smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket};
 
 use crate::common::{
     DRIVER, Program, READY, SECOND, World, answer, pattern, pinged, stream, written,
@@ -166,6 +166,206 @@ fn a_forged_end_does_no_harm() {
     world.outside.borrow_mut().sent.clear();
     assert_eq!(hand.send(0, b"hello", false), Some(5));
     assert_eq!(hand.program.get(hand.stream), Ok(b"hello".to_vec()));
+}
+
+impl ByHand<'_> {
+    /// Sends a packet in which so many bytes have room, and returns what `net` sends then.
+    fn say(&self, tcp: Tcp, room: u16) -> Vec<Tcp> {
+        let mut packet = tcp_packet((card_of(HAND), CARD_BYTES), tcp, b"");
+        let mut segment = TcpPacket::new_unchecked(&mut packet[34..]);
+        segment.set_window_len(room);
+        segment.fill_checksum(&HAND.into(), &OWN.into());
+        self.world.outside.borrow_mut().more.push(packet);
+        self.world.pass(2);
+        self.world.outside.borrow_mut().sent_tcp()
+    }
+}
+
+#[test]
+fn only_the_right_number_breaks_off() {
+    let world = World::new();
+    let hand = ByHand::open(&world);
+    let rst = |place: i32| Tcp {
+        number: 1_001 + place,
+        confirmed: 0,
+        ack: false,
+        rst: true,
+        ..hand.usual
+    };
+    // Bytes that nobody has read, and some behind a hole, do not change what comes next.
+    assert_eq!(hand.send(0, b"abc", false), Some(3));
+    assert_eq!(hand.program.get(hand.stream), Ok(b"abc".to_vec()));
+    assert_eq!(hand.send(3, b"de", false), Some(5));
+    assert_eq!(hand.send(7, b"hi", false), Some(5));
+    // Outside of the window, there is no answer.
+    for place in [4, 0, -1, 5 + 65_533, 200_000, i32::MIN] {
+        assert_eq!(hand.say(rst(place), 0), [], "{place}");
+    }
+    // Inside of it, `net` asks once more, but at most once each second.
+    for place in [6, 7, 9, 5 + 65_532] {
+        let [answer] = hand.say(rst(place), 0)[..] else {
+            panic!("no answer to {place}");
+        };
+        assert!(answer.ack && !answer.rst && answer.count == 0);
+        assert_eq!(
+            (answer.confirmed, answer.number),
+            (1_006, hand.usual.confirmed)
+        );
+        assert_eq!(hand.say(rst(place), 0), []);
+        world.pass(1_000);
+    }
+    hand.program.put(hand.stream, b"still open");
+    world.run();
+    world.outside.borrow_mut().sent.clear();
+    // The right one.
+    assert_eq!(hand.say(rst(5), 0), []);
+    assert_eq!(hand.program.get(hand.stream), Ok(b"de".to_vec()));
+    assert_eq!(hand.program.get(hand.stream), Err(RESET));
+}
+
+#[test]
+fn the_end_waits_for_room() {
+    // The message about new room arrives, or the question finds some.
+    for is_told in [true, false] {
+        let world = World::new();
+        let hand = ByHand::open(&world);
+        let start = hand.usual.confirmed;
+        hand.program.put(hand.stream, b"last");
+        world.run();
+        world.outside.borrow_mut().sent.clear();
+        let taken = Tcp {
+            confirmed: start.wrapping_add(4),
+            ..hand.usual
+        };
+        assert_eq!(hand.say(taken, 0), []);
+        assert_eq!(hand.program.finish(hand.stream), Ok(()));
+        world.run();
+        assert_eq!(world.outside.borrow_mut().sent_tcp(), []);
+        // As long as the other computer answers, this has no limit.
+        for _ in 0..20 {
+            world.pass(15 * SECOND);
+            let [question] = world.outside.borrow_mut().sent_tcp()[..] else {
+                panic!("no question");
+            };
+            assert!(question.fin && question.ack && question.count == 0);
+            assert_eq!(question.number, taken.confirmed);
+            assert_eq!(hand.say(taken, 0), []);
+        }
+        let done = Tcp {
+            confirmed: taken.confirmed.wrapping_add(1),
+            ..taken
+        };
+        if is_told {
+            let sent = hand.say(taken, 1);
+            assert!(matches!(sent[..], [Tcp { fin: true, .. }]), "{sent:?}");
+        }
+        assert_eq!(hand.say(done, 100), []);
+        world.pass(100 * SECOND);
+        assert_eq!(world.outside.borrow_mut().sent_tcp(), []);
+        // The other direction still works, and then all is over.
+        let last = Tcp { fin: true, ..done };
+        assert_eq!(hand.say(last, 100).len(), 1);
+        assert_eq!(hand.program.get(hand.stream), Ok(vec![]));
+    }
+}
+
+#[test]
+fn an_end_without_room_gets_no_answer_for_ever() {
+    let world = World::new();
+    let hand = ByHand::open(&world);
+    assert_eq!(hand.say(hand.usual, 0), []);
+    assert_eq!(hand.program.finish(hand.stream), Ok(()));
+    let reading = hand.program.read(hand.stream, 1);
+    world.pass(60 * SECOND - 10);
+    assert_eq!(hand.program.bytes(&reading), None);
+    world.pass(20);
+    assert_eq!(hand.program.bytes(&reading), Some(Err(TIMED_OUT)));
+}
+
+#[test]
+fn news_in_a_late_packet_are_not_lost() {
+    // The other computer confirms bytes in a packet that comes twice. The library drops that one.
+    // What confirms the same or less then is no repeated confirmation.
+    for behind in [0, 100] {
+        let world = World::new();
+        let hand = ByHand::open(&world);
+        let start = hand.usual.confirmed;
+        assert_eq!(hand.send(0, b"abc", false), Some(3));
+        let after = |number, place| Tcp {
+            number,
+            confirmed: start.wrapping_add(place),
+            ..hand.usual
+        };
+        assert_eq!(hand.say(after(1_004, 0), 200), []);
+        // Without a program that waits for room, both go out at once.
+        hand.program.put(hand.stream, &pattern(1, 200));
+        world.run();
+        world.outside.borrow_mut().sent.clear();
+        let mut late = tcp_packet((card_of(HAND), CARD_BYTES), after(1_001, 100), b"abc");
+        let mut segment = TcpPacket::new_unchecked(&mut late[34..]);
+        segment.set_window_len(200);
+        segment.fill_checksum(&HAND.into(), &OWN.into());
+        world.outside.borrow_mut().more.push(late);
+        world.pass(2);
+        world.outside.borrow_mut().sent.clear();
+        for _ in 0..4 {
+            hand.say(after(1_004, 100 - behind), 200);
+        }
+        world.outside.borrow_mut().sent.clear();
+        world.pass(5 * SECOND);
+        // Nothing that has arrived comes again.
+        let sent = world.outside.borrow_mut().sent_tcp();
+        assert!(!sent.is_empty());
+        for one in sent {
+            let place = one.number.wrapping_sub(start);
+            assert!(place >= 100 && one.count <= 100, "{one:?}");
+        }
+    }
+}
+
+#[test]
+fn early_repeats_know_the_news() {
+    let world = World::new();
+    let hand = ByHand::open(&world);
+    let start = hand.usual.confirmed;
+    assert_eq!(hand.say(hand.usual, 100), []);
+    hand.program.put(hand.stream, &pattern(1, 300));
+    world.run();
+    let sent = world.outside.borrow_mut().sent_tcp();
+    assert!(matches!(sent[..], [Tcp { count: 100, .. }]), "{sent:?}");
+    // Bytes in between are no repeated confirmation, but `net` confirms them from then on.
+    let mut packet = tcp_packet((card_of(HAND), CARD_BYTES), hand.usual, b"news");
+    let mut segment = TcpPacket::new_unchecked(&mut packet[34..]);
+    segment.set_window_len(100);
+    segment.fill_checksum(&HAND.into(), &OWN.into());
+    world.outside.borrow_mut().more.push(packet);
+    world.pass(2);
+    world.outside.borrow_mut().sent.clear();
+    let later = Tcp {
+        number: 1_005,
+        ..hand.usual
+    };
+    for count in 1..6 {
+        let sent = hand.say(later, 100);
+        if count != 3 {
+            assert_eq!(sent, [], "{count}");
+            continue;
+        }
+        let [again] = sent[..] else {
+            panic!("{sent:?}");
+        };
+        assert_eq!((again.number, again.count), (start, 100));
+        assert_eq!(again.confirmed, 1_005);
+    }
+    // The rest comes as soon as there is room, and nothing waits for a timer.
+    for place in [100, 200] {
+        let tcp = Tcp {
+            confirmed: start.wrapping_add(place),
+            ..later
+        };
+        let sent = hand.say(tcp, 100);
+        assert!(matches!(sent[..], [Tcp { count: 100, .. }]), "{sent:?}");
+    }
 }
 
 #[test]
