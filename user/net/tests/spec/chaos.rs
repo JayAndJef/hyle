@@ -2,6 +2,7 @@
 //! packets. Each number of a sequence always gives the same one.
 
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 
 use crate::judge::Flow;
 use crate::lan::{
@@ -26,7 +27,7 @@ struct Stream {
 }
 
 enum Doing {
-    Connect,
+    Connect((Ipv4Addr, u16)),
     Accept,
     Read(u64),
     Write(u64, Vec<u8>),
@@ -62,10 +63,13 @@ impl Actor<'_> {
         };
         let (doing, request) = self.waits_for.take().unwrap();
         match doing {
-            Doing::Connect => match answer {
+            Doing::Connect(to) => match answer {
                 Ok([stream, 0, 0, 0]) => self.learn(stream, chaos),
                 Ok(words) => panic!("{words:?}"),
-                Err(error) => assert!([LIMIT, TIMED_OUT].contains(&error), "{error:?}"),
+                Err(error) => {
+                    assert!([LIMIT, TIMED_OUT].contains(&error), "{error:?}");
+                    chaos.world.judge().forgets(to);
+                }
             },
             Doing::Accept => match answer {
                 Ok([stream, ..]) => self.learn(stream, chaos),
@@ -124,8 +128,11 @@ impl Actor<'_> {
     /// Takes the next request, which ends the one that waits.
     fn give_up(&mut self, chaos: &mut Shared<'_>) {
         self.look(chaos);
-        if let Some((_, request)) = self.waits_for.take() {
+        if let Some((doing, request)) = self.waits_for.take() {
             self.program.ask(STATE, [0; 4]).unwrap();
+            if let Doing::Connect(to) = doing {
+                chaos.world.judge().forgets(to);
+            }
             assert_eq!(request.now(), Err(GONE));
         }
     }
@@ -133,10 +140,12 @@ impl Actor<'_> {
 
 impl Stream {
     /// An error is right only if the other side has broken it off, or if so many packets get lost
-    /// that nothing comes for 60 seconds.
+    /// that nothing comes for 60 seconds. The judge has looked at that.
     fn fails(&mut self, error: (u64, u64), chaos: &Shared<'_>) {
         self.has_failed = true;
-        if error == TIMED_OUT && chaos.world.lan().trouble.lost > 10 {
+        if error == TIMED_OUT {
+            let judge = chaos.world.judge();
+            assert!(judge.flows[&self.flow.unwrap()].was_silent, "too early");
             return;
         }
         assert_eq!(error, RESET);
@@ -245,7 +254,7 @@ impl<'w> Chaos<'w> {
                 world.lan().servers.insert((host, self.port), manner);
                 let actor = &mut self.actors[index];
                 let request = actor.program.connect(host, self.port);
-                actor.waits_for = Some((Doing::Connect, request));
+                actor.waits_for = Some((Doing::Connect((host, self.port)), request));
             }
             (10..15, _) if is_free => {
                 let port = 80 + u16::try_from(index).unwrap();
@@ -310,7 +319,11 @@ impl<'w> Chaos<'w> {
                 });
             }
             (68, _) => {
-                self.actors.remove(index).program.end();
+                let mut actor = self.actors.remove(index);
+                actor.program.end();
+                if let Some((Doing::Connect(to), _)) = actor.waits_for.take() {
+                    self.world.judge().forgets(to);
+                }
                 self.start();
             }
             (69..82, _) => {
@@ -386,6 +399,12 @@ impl<'w> Chaos<'w> {
             peer.read();
             lan.push(world.now(), flow);
         }
+        // Nobody sends a RST again that got lost. `net` then learns of it only when it sends
+        // something itself (RFC 9293, 3.5.1), and a program that only reads would wait for ever.
+        for flow in self.broken.keys() {
+            let reset = world.peer(*flow).rst();
+            world.lan().send(world.now(), &reset);
+        }
         for peer in world.lan().peers.values_mut() {
             peer.manner.reads = true;
             peer.read();
@@ -408,7 +427,12 @@ impl<'w> Chaos<'w> {
                         world.pass(1_000);
                         world.take();
                     }
-                    assert!(self.actors[index].waits_for.is_none(), "nothing comes");
+                    let stream = &self.actors[index].streams[&number];
+                    assert!(
+                        self.actors[index].waits_for.is_none(),
+                        "nothing comes on {:?}",
+                        stream.flow.unwrap()
+                    );
                     let stream = &self.actors[index].streams[&number];
                     if stream.has_read_end || stream.error.is_some() {
                         break;
@@ -425,7 +449,10 @@ impl<'w> Chaos<'w> {
                         break;
                     }
                 }
-                let is_broken = stream.has_failed || self.broken.contains_key(&flow);
+                // If the other side had ended it before the 60 seconds were over, `read` returns 0
+                // and not the error.
+                let was_silent = world.judge().flows[&flow].was_silent;
+                let is_broken = stream.has_failed || was_silent || self.broken.contains_key(&flow);
                 if !is_broken {
                     let peer = world.peer(flow);
                     assert_eq!(peer.got.len(), stream.written.len(), "{flow:?}");
@@ -452,51 +479,119 @@ impl<'w> Chaos<'w> {
     }
 }
 
-fn play(seeds: std::ops::Range<u64>, trouble: Trouble) {
-    for seed in seeds {
-        let world = World::new();
-        world.lan().trouble = trouble;
-        world.lan().dice = Dice::new(seed + 1_000);
-        let mut chaos = Chaos::new(&world, seed);
-        for _ in 0..600 {
-            chaos.step();
-        }
-        chaos.end();
-    }
-}
-
-#[test]
-fn on_a_good_line() {
-    play(0..12, Trouble::default());
-}
-
-#[test]
-fn on_a_slow_line() {
-    let trouble = Trouble {
+/// The kinds of lines, from good to terrible.
+const GOOD: (&str, Trouble) = (
+    "good",
+    Trouble {
+        lost: 0,
+        doubled: 0,
+        damaged: 0,
+        delay: 0,
+    },
+);
+const SLOW: (&str, Trouble) = (
+    "slow",
+    Trouble {
         delay: 80_000,
-        ..Trouble::default()
-    };
-    play(100..112, trouble);
-}
-
-#[test]
-fn on_a_bad_line() {
-    let trouble = Trouble {
+        ..GOOD.1
+    },
+);
+const BAD: (&str, Trouble) = (
+    "bad",
+    Trouble {
         lost: 5,
         doubled: 5,
         damaged: 3,
         delay: 30_000,
-    };
-    play(200..212, trouble);
-}
-
-#[test]
-fn on_a_terrible_line() {
-    let trouble = Trouble {
+    },
+);
+const TERRIBLE: (&str, Trouble) = (
+    "terrible",
+    Trouble {
         lost: 15,
         doubled: 20,
         damaged: 5,
         delay: 200_000,
-    };
-    play(300..306, trouble);
+    },
+);
+
+fn number_from(name: &str) -> Option<u64> {
+    let value = std::env::var(name).ok()?;
+    Some(value.parse().expect("a number"))
+}
+
+/// Plays one sequence for each seed, and says at the end which ones have failed.
+fn play(line: (&str, Trouble), seeds: std::ops::Range<u64>) {
+    let steps = number_from("CHAOS_STEPS").unwrap_or(600);
+    let mut failed = Vec::new();
+    for seed in seeds {
+        let one = || {
+            let world = World::new();
+            world.lan().trouble = line.1;
+            world.lan().dice = Dice::new(seed.wrapping_add(1_000));
+            let mut chaos = Chaos::new(&world, seed);
+            for _ in 0..steps {
+                chaos.step();
+            }
+            chaos.end();
+        };
+        if std::panic::catch_unwind(one).is_err() {
+            println!("^ seed {seed} on the {} line", line.0);
+            failed.push(seed);
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "on the {} line, these seeds fail: {failed:?}",
+        line.0
+    );
+}
+
+/// Plays sequences that nobody has played before. To repeat them, set `CHAOS_FIRST` to the first
+/// seed, and `CHAOS_COUNT` to their number.
+fn play_new(line: (&str, Trouble), count: u64) {
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_micros();
+    let first = number_from("CHAOS_FIRST").unwrap_or(u64::try_from(now).unwrap());
+    let count = number_from("CHAOS_COUNT").unwrap_or(count);
+    play(line, first..first + count);
+}
+
+#[test]
+fn on_a_good_line() {
+    play(GOOD, 0..12);
+}
+
+#[test]
+fn on_a_slow_line() {
+    play(SLOW, 100..112);
+}
+
+#[test]
+fn on_a_bad_line() {
+    play(BAD, 200..212);
+}
+
+#[test]
+fn on_a_terrible_line() {
+    play(TERRIBLE, 300..306);
+}
+
+#[test]
+fn new_on_a_good_line() {
+    play_new(GOOD, 30);
+}
+
+#[test]
+fn new_on_a_slow_line() {
+    play_new(SLOW, 30);
+}
+
+#[test]
+fn new_on_a_bad_line() {
+    play_new(BAD, 30);
+}
+
+#[test]
+fn new_on_a_terrible_line() {
+    play_new(TERRIBLE, 30);
 }

@@ -48,7 +48,7 @@ pub fn card_of(address: Ipv4Addr) -> Mac {
 
 /// One connection, as it went over the line. All places count from the first number on, so the
 /// first byte has the place 1.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Track {
     /// The first number of `net`.
     pub first: u32,
@@ -58,11 +58,24 @@ pub struct Track {
     pub bytes: Vec<u8>,
     /// Whether it has sent the end.
     pub has_ended: bool,
-    /// Whether one side has broken it off.
+    /// Whether `net` has broken it off.
     pub is_dead: bool,
+    /// Whether the other side has broken it off.
+    pub was_reset: bool,
+    /// Whether `net` has refused a segment of it, so that the other side takes it as broken off.
+    was_refused: bool,
+    /// Whether the program has given up before it was open.
+    is_forgotten: bool,
+    /// When the last segment has come that counts, in millionths of a second.
+    heard: u64,
+    /// Whether `net` has broken it off after nothing had come that counts for 60 seconds.
+    pub was_silent: bool,
     /// Up to where the other side has confirmed.
     confirmed: i64,
-    /// The same before the last exchange. `net` may have prepared a packet before the answer came.
+    /// The same, also from segments that `net` may have dropped.
+    confirmed_at_most: i64,
+    /// The first of the two before the last exchange. `net` may have prepared a packet before the
+    /// answer came.
     settled: i64,
     /// Up to where `net` may send.
     edge: i64,
@@ -89,15 +102,30 @@ fn long(length: usize) -> i64 {
     i64::try_from(length).unwrap()
 }
 
+impl std::fmt::Debug for Track {
+    /// Leaves out the bytes.
+    fn fmt(&self, to: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let sent = (self.confirmed, self.next(), self.edge, self.has_ended);
+        let given = (self.ack, self.given, self.promised, self.given_end);
+        write!(to, "sent {sent:?}, given {given:?}")
+    }
+}
+
 impl Track {
-    fn new(first: u32, own_scale: Option<u8>) -> Self {
+    fn new(first: u32, own_scale: Option<u8>, now: u64) -> Self {
         Self {
             first,
             other_first: None,
             bytes: Vec::new(),
             has_ended: false,
             is_dead: false,
+            was_reset: false,
+            was_refused: false,
+            is_forgotten: false,
+            heard: now,
+            was_silent: false,
             confirmed: 0,
+            confirmed_at_most: 0,
             settled: 0,
             edge: 0,
             most: 536,
@@ -116,9 +144,14 @@ impl Track {
         1 + long(self.bytes.len()) + i64::from(self.has_ended)
     }
 
-    /// Returns whether the other side has the end, and everything before it.
-    pub fn is_confirmed(&self) -> bool {
-        self.has_ended && self.confirmed == self.next()
+    /// Returns whether nothing is left of the connection: one side has broken it off, or both have
+    /// ended it.
+    fn is_over(&self) -> bool {
+        // `net` has confirmed the end of the other side, and may know that its own has arrived.
+        let other_has_ended = self.given_end.is_some_and(|end| self.ack > end);
+        let own_has_arrived = self.has_ended && self.confirmed_at_most == self.next();
+        let is_broken = self.is_dead || self.was_refused || self.was_reset;
+        is_broken || self.is_forgotten || own_has_arrived && other_has_ended
     }
 
     /// The SYN of the other side, with or without an ACK.
@@ -130,16 +163,26 @@ impl Track {
         self.edge = i64::from(syn.window) + 1;
     }
 
-    fn arrives(&mut self, segment: &Segment) {
+    fn arrives(&mut self, segment: &Segment, now: u64) {
         let Some(first) = self.other_first else {
-            let is_right = segment.has(SYN) && segment.has(ACK) && !segment.has(RST);
-            if is_right && segment.ack == self.first.wrapping_add(1) {
+            if !segment.has(ACK) || segment.ack != self.first.wrapping_add(1) {
+                return;
+            }
+            // RFC 9293, 3.10.7.3: a RST counts here only if it confirms the SYN.
+            if segment.has(RST) {
+                self.was_reset = true;
+            } else if segment.has(SYN) {
                 self.meets(segment);
                 self.confirmed = 1;
+                self.heard = now;
             }
             return;
         };
         let start = distance(first, segment.seq);
+        // RFC 9293, 3.10.7.4: a RST counts if it lies inside of the window. It may also need exactly
+        // the next number, but that is "optional".
+        let is_inside = start == self.ack || (self.ack..self.promised).contains(&start);
+        self.was_reset |= segment.has(RST) && is_inside;
         if segment.has(SYN) || segment.has(RST) {
             return;
         }
@@ -147,6 +190,8 @@ impl Track {
         if segment.has(ACK) && end >= self.ack && start <= self.promised.max(self.given) {
             let ack = distance(self.first, segment.ack);
             if (0..=self.next()).contains(&ack) {
+                self.heard = now;
+                self.confirmed_at_most = self.confirmed_at_most.max(ack);
                 // `net` may drop a segment that comes too late or has no room, with all that it
                 // says. It must not drop this one.
                 let is_next = start == self.ack && self.given == self.ack;
@@ -178,14 +223,14 @@ impl Track {
     fn sends(&mut self, segment: &Segment) {
         assert!(segment.has(ACK), "nothing goes without an ACK");
         assert!(!self.is_dead, "the connection is broken off");
+        assert!(!self.was_refused, "it has refused this connection");
         let other_first = self.other_first.expect("it is not open yet");
         let start = distance(self.first, segment.seq);
         let length = long(segment.data.len());
         assert!(start >= 1, "before the first byte");
         assert!(start <= self.next(), "a hole");
         assert!(start >= self.settled, "sent again long after the answer");
-        // The pages say nothing about a side that takes less than 48 bytes at once. Many systems
-        // send it 48 all the same, because it could make them send thousands of tiny packets.
+        // "A computer that can take only very small packets still gets up to 48 bytes in each."
         let most = self.most.max(48);
         let count = segment.data.len();
         assert!(count <= most, "{count} bytes, and {most} are allowed");
@@ -260,6 +305,8 @@ pub struct Judge {
     /// The own port of each connection that a program has opened.
     pub ports: Vec<u16>,
     pub asked: Vec<Asked>,
+    /// The time of the last exchange, in millionths of a second.
+    now: u64,
     /// Whether somebody has lied about cards. Then the judge does not look at them.
     pub has_liar: bool,
 }
@@ -282,14 +329,23 @@ impl Judge {
             firsts: Vec::new(),
             ports: Vec::new(),
             asked: Vec::new(),
+            now: 0,
             has_liar: false,
         }
     }
 
     /// Notes that the driver hands over packets now.
-    pub fn exchanges(&mut self) {
+    pub fn exchanges(&mut self, now: u64) {
+        self.now = now;
         for track in self.flows.values_mut() {
             track.settled = track.confirmed;
+        }
+    }
+
+    /// Notes that a program does not wait for this connection any more, which has never been open.
+    pub fn forgets(&mut self, to: (Ipv4Addr, u16)) {
+        for (flow, track) in &mut self.flows {
+            track.is_forgotten |= (flow.1, flow.2) == to;
         }
     }
 
@@ -315,7 +371,7 @@ impl Judge {
                         self.syns.entry(flow).or_default().push(segment.clone());
                     }
                     if let Some(track) = self.flows.get_mut(&flow) {
-                        track.arrives(&segment);
+                        track.arrives(&segment, self.now);
                     }
                     if segment.has(RST) {
                         return;
@@ -468,21 +524,15 @@ impl Judge {
             }
             (3, code @ (2 | 3)) => {
                 assert_eq!(icmp.rest, [0; 4]);
-                assert!(icmp.data.len() >= 20, "too little of the packet");
                 let asked = self.repay(|owed| {
                     owed.ip().is_some_and(|owed| {
-                        // `strangers` has a test of its own for the options and fields that are
-                        // left out here.
-                        let bytes = Ip {
-                            options: Vec::new(),
-                            ..owed.clone()
-                        }
-                        .bytes();
+                        // RFC 1122, 3.2.2: the header, with its options, and at least 8 bytes after
+                        // it, "unchanged from the received datagram".
+                        let bytes = owed.bytes();
+                        let least = bytes.len().min(28 + owed.options.len());
                         owed.from == ip.to
-                            && icmp.data.len() >= bytes.len().min(28)
-                            && bytes[2..4] == icmp.data[2..4]
-                            && bytes[8..10] == icmp.data[8..10]
-                            && bytes[12..].starts_with(&icmp.data[12..])
+                            && icmp.data.len() >= least
+                            && bytes.starts_with(&icmp.data)
                             && match owed.protocol {
                                 UDP => code == 3 && owed.udp().unwrap().to != 68,
                                 TCP | ICMP => false,
@@ -494,13 +544,6 @@ impl Judge {
             }
             other => panic!("ICMP {other:?}"),
         }
-    }
-
-    /// Returns whether a connection still uses this own port.
-    fn is_used(&self, port: u16) -> bool {
-        self.flows
-            .iter()
-            .any(|(flow, track)| flow.0 == port && !track.is_dead && !track.is_confirmed())
     }
 
     fn sends_tcp(&mut self, ip: &Ip) {
@@ -538,10 +581,16 @@ impl Judge {
         self.connects
             .remove(wanted.expect("nobody wants this connection"));
         assert!(flow.0 >= FIRST_PORT, "own port {}", flow.0);
-        assert!(!self.is_used(flow.0), "two with the own port {}", flow.0);
+        let other = self
+            .flows
+            .iter()
+            .find(|(other, track)| other.0 == flow.0 && !track.is_over());
+        if let Some((other, track)) = other {
+            panic!("two with the own port {}: {other:?}, {track:?}", flow.0);
+        }
         self.firsts.push(segment.seq);
         self.ports.push(flow.0);
-        let track = Track::new(segment.seq, segment.scale());
+        let track = Track::new(segment.seq, segment.scale(), self.now);
         self.flows.insert(flow, track);
     }
 
@@ -561,7 +610,7 @@ impl Judge {
             return;
         }
         self.firsts.push(segment.seq);
-        let mut track = Track::new(segment.seq, segment.scale());
+        let mut track = Track::new(segment.seq, segment.scale(), self.now);
         if syn.scale().is_none() {
             assert_eq!(segment.scale(), None, "RFC 7323: only if both can");
         }
@@ -572,33 +621,54 @@ impl Judge {
 
     fn sends_reset(&mut self, flow: Flow, segment: &Segment) {
         assert!(!segment.has(SYN | FIN) && segment.data.is_empty());
-        let asked = self.repay(|owed| {
-            let Some(owed) = owed.ip().filter(|ip| ip.from == flow.1).and_then(Ip::tcp) else {
-                return false;
-            };
-            (owed.to, owed.from) == (flow.0, flow.2)
-                && if owed.has(ACK) {
-                    segment.seq == owed.ack
-                } else {
-                    let end = owed.seq.wrapping_add(owed.len());
-                    segment.seq == 0 && segment.has(ACK) && segment.ack == end
-                }
-        });
-        // The end of a connection, which has the next number.
-        if let Some(track) = self.flows.get_mut(&flow)
-            && !track.is_dead
-            && asked.is_none()
-        {
+        let track = self.flows.get(&flow).filter(|track| !track.is_dead);
+        let has_track = track.is_some_and(|track| {
             let start = distance(track.first, segment.seq);
-            if (track.confirmed.max(1)..=track.next()).contains(&start) {
-                if let (true, Some(first)) = (segment.has(ACK), track.other_first) {
-                    let ack = distance(first, segment.ack);
-                    assert!((track.ack..=track.given).contains(&ack));
-                }
-                track.is_dead = true;
-                return;
-            }
+            (track.confirmed.max(1)..=track.next()).contains(&start)
+        });
+        // A refusal of a segment with ACK has none itself (RFC 9293, 3.10.7.1: `<SEQ=SEG.ACK>
+        // <CTL=RST>`), and one of a segment without ACK has the number 0. So one with ACK and the
+        // number of a connection breaks that off, whatever has come before.
+        let is_listener = self.listeners.contains(&flow.0);
+        let is_end = has_track && segment.has(ACK);
+        let asked = !is_end
+            && self
+                .repay(|owed| {
+                    let owed = owed.ip().filter(|ip| ip.from == flow.1);
+                    let Some(owed) = owed.and_then(Ip::tcp) else {
+                        return false;
+                    };
+                    if (owed.to, owed.from) != (flow.0, flow.2) {
+                        return false;
+                    }
+                    if owed.has(ACK) {
+                        return segment.seq == owed.ack && !segment.has(ACK);
+                    }
+                    // A connection that nobody has accepted can be broken off before `net` has sent
+                    // its own SYN. The RST then has the number of that SYN (RFC 9293, 3.10.5), which
+                    // is a random one.
+                    let may_begin = owed.has(SYN) && !owed.has(RST | FIN) && is_listener;
+                    let end = owed.seq.wrapping_add(owed.len());
+                    (segment.seq == 0 || may_begin) && segment.has(ACK) && segment.ack == end
+                })
+                .is_some();
+        if !has_track {
+            assert!(asked, "a reset without a reason: {segment:?}");
+            return;
         }
-        assert!(asked.is_some(), "a reset without a reason: {segment:?}");
+        let track = self.flows.get_mut(&flow).unwrap();
+        if asked {
+            // It has forgotten the connection, or has broken it off right now. The RST for that can
+            // come after this one. Both have the right number (RFC 9293, 3.10.5 and 3.10.7.1), and
+            // the line could also change their order.
+            track.was_refused = true;
+            return;
+        }
+        if let (true, Some(first)) = (segment.has(ACK), track.other_first) {
+            let ack = distance(first, segment.ack);
+            assert!((track.ack..=track.given).contains(&ack));
+        }
+        track.is_dead = true;
+        track.was_silent = self.now - track.heard >= 60_000_000;
     }
 }
