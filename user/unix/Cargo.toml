@@ -1,0 +1,22 @@
+[package]
+name = "unix"
+version.workspace = true
+edition.workspace = true
+# It becomes a part of every C program, so it must not ask anything of their authors.
+license = "MIT"
+publish.workspace = true
+
+[features]
+# The start of a program and everything else that only works in Hyle.
+program = ["runtime/program", "runtime/panic-handler"]
+
+[dependencies]
+abi = { path = "../../crates/abi" }
+protocol = { path = "../../crates/protocol" }
+runtime = { path = "../runtime", features = ["heap"] }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

@@ -35,6 +35,7 @@ members = [
     "user/system-test",
     "user/terminal",
     "user/tools",
+    "user/unix",
     "user/usb",
     "user/virtio",
     "user/virtio-net",
