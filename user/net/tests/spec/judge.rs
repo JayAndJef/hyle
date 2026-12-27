@@ -9,7 +9,7 @@ use std::net::Ipv4Addr;
 
 use crate::wire::{
     ACK, Body, Dhcp, EVERYBODY, FIN, Frame, ICMP, Icmp, Ip, Mac, Question, RST, SYN, Segment, TCP,
-    UDP, check,
+    UDP, check, check_end,
 };
 
 /// What names a connection: the own port, the other address and its port.
@@ -329,6 +329,7 @@ impl Judge {
         assert!(self.has_cable, "a packet without a cable");
         assert!(bytes.len() <= self.largest, "larger than the network takes");
         let frame = Frame::read(bytes).unwrap_or_else(|wrong| panic!("{wrong}: {bytes:02x?}"));
+        check_end(bytes, &frame).unwrap();
         assert_eq!(frame.from, self.card, "from another card");
         match &frame.body {
             Body::Arp(_) => self.sends_arp(&frame),
@@ -452,12 +453,18 @@ impl Judge {
             }
             (3, code @ (2 | 3)) => {
                 assert_eq!(icmp.rest, [0; 4]);
-                assert!(icmp.data.len() >= 28, "too little of the packet");
+                assert!(icmp.data.len() >= 20, "too little of the packet");
                 let asked = self.repay(|owed| {
                     owed.ip().is_some_and(|owed| {
-                        let bytes = owed.bytes();
-                        // `strangers` has a test of its own for the fields that are left out.
+                        // `strangers` has a test of its own for the options and fields that are
+                        // left out here.
+                        let bytes = Ip {
+                            options: Vec::new(),
+                            ..owed.clone()
+                        }
+                        .bytes();
                         owed.from == ip.to
+                            && icmp.data.len() >= bytes.len().min(28)
                             && bytes[2..4] == icmp.data[2..4]
                             && bytes[8..10] == icmp.data[8..10]
                             && bytes[12..].starts_with(&icmp.data[12..])
@@ -565,10 +572,10 @@ impl Judge {
         // The end of a connection, which has the next number.
         if let Some(track) = self.flows.get_mut(&flow)
             && !track.is_dead
-            && (asked.is_none() || track.other_first.is_some())
+            && asked.is_none()
         {
             let start = distance(track.first, segment.seq);
-            if (track.confirmed..=track.next()).contains(&start) {
+            if (track.confirmed.max(1)..=track.next()).contains(&start) {
                 if let (true, Some(first)) = (segment.has(ACK), track.other_first) {
                     let ack = distance(first, segment.ack);
                     assert!((track.ack..=track.given).contains(&ack));

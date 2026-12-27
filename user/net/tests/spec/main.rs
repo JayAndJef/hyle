@@ -11,17 +11,21 @@
     reason = "a test fails by panicking"
 )]
 
+mod ends;
 mod judge;
 mod lan;
+mod limits;
+mod listening;
 mod wire;
 mod world;
 
 mod cards;
 mod connect;
-mod dbg;
 mod dhcp;
 mod names;
 mod pings;
 mod requests;
+mod strangers;
 mod streams;
 mod times;
+mod turns;

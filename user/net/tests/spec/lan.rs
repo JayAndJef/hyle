@@ -270,6 +270,13 @@ impl Peer {
         self.pack(&segment)
     }
 
+    /// Returns the first segment once more, although `net` has answered.
+    pub fn syn_again(&self) -> Frame {
+        let mut peer = self.clone();
+        peer.other_first = None;
+        peer.syn()
+    }
+
     /// Learns from the first segment of `net`.
     pub fn meets(&mut self, syn: &Segment) {
         self.other_first = Some(syn.seq);
@@ -292,12 +299,12 @@ impl Peer {
 
     /// Takes a segment that is no SYN, and answers nothing. Returns whether it needs an answer.
     fn note(&mut self, segment: &Segment, now: u64) -> bool {
-        let first = self.other_first.unwrap().wrapping_add(1);
         if segment.has(RST) {
             self.was_reset = true;
             self.is_gone = true;
             return false;
         }
+        let first = self.other_first.unwrap().wrapping_add(1);
         let confirmed = segment.ack.wrapping_sub(self.first.wrapping_add(1));
         let confirmed = usize::try_from(confirmed).unwrap();
         // A test that sends by hand does not note everything. The judge looks at this too.
