@@ -1,9 +1,11 @@
 //! Buffers, places for programs, and programs that end.
+#![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
 use protocol::memory::Limit;
 use protocol::{Error, ProgramNumber};
 use runtime::root::Root;
 use runtime::stand_in::StandIn;
+use runtime::stand_in::root::RootStandIn;
 
 use crate::common::*;
 
@@ -12,8 +14,8 @@ fn describe_names_both_protocols() {
     let root = StandIn::root();
     let world = World::new(&root, 100);
     let program = world.new_program(20, 1);
-    assert_eq!(program.ask(0x5_0000, &[]), Ok([5, 2, 0, 0]));
-    assert_eq!(program.ask(0x6_0000, &[]), Ok([6, 2, 0, 0]));
+    assert_eq!(program.ask(0x5_0000, &[]), Ok([5, 3, 0, 0]));
+    assert_eq!(program.ask(0x6_0000, &[]), Ok([6, 3, 0, 0]));
 }
 
 #[test]
@@ -162,32 +164,142 @@ fn a_program_with_a_small_buffer_can_do_the_same() {
     }
 }
 
+/// Lets the server have so many Pages of RAM.
+fn give_memory(root: &StandIn<RootStandIn>, pages: u64) {
+    let server = ProgramNumber::new(SERVER).unwrap();
+    root.server().set_limit(server, Limit::new(pages).unwrap());
+}
+
+/// Starts 64 programs with a buffer, `init` among them. The next one gets 4 Pages.
+fn many<'w, 'a>(world: &'w World<'a>) -> Program<'w, 'a> {
+    give_memory(world.root, 10_000);
+    let init = world.init();
+    for number in 100..163 {
+        world.new_program(number, 1).ask(0x6_0001, &[]).unwrap();
+    }
+    init
+}
+
+/// Everything works with 4 Pages, only with more requests.
 #[test]
-fn there_is_room_for_128_programs() {
+fn a_program_with_4_pages_can_do_the_same() {
+    let root = StandIn::root();
+    let world = World::new(&root, 4_000);
+    let init = many(&world);
+    let small = world.child(300, &init, ("/", "/"), READ_WRITE);
+    assert_eq!(small.room(), 16_384);
+    assert_eq!(small.ask(0x5_0001, &[]).unwrap()[1], 4);
+
+    let bytes: Vec<u8> = (0..100_000_u32).map(|n| (n % 251) as u8).collect();
+    small.fill("/long", &bytes);
+    assert!(init.contents("/long") == bytes);
+    assert!(small.contents("/long") == bytes);
+    let (stream, _) = small.open("/long", FOR_READING | FOR_WRITING).unwrap();
+    for operation in [READ, WRITE, READ_NOW, WRITE_NOW, READ_AT, WRITE_AT] {
+        for count in [0, 16_385, 65_536] {
+            assert_eq!(small.ask(operation, &[stream, count]), Err(wrong(2)));
+        }
+        let [count, ..] = small.ask(operation, &[stream, 16_384]).unwrap();
+        assert_eq!(count, 16_384, "{operation:#x}");
+    }
+
+    // Two paths of the greatest length lie behind each other.
+    let [old, new] = ["old", "new"].map(|name| "./".repeat(510) + "/" + name);
+    assert_eq!(old.len(), 1_024);
+    small.fill(&old, b"x");
+    assert_eq!(small.rename(&old, &new), Ok(()));
+    assert_eq!(small.make_link(&new, &old), Ok(()));
+    assert_eq!(small.read_link("old"), Ok(new.clone().into_bytes()));
+    assert_eq!(small.contents("old"), b"x");
+    assert_eq!(small.look_at("old", true).unwrap().size, 1_024);
+    let folders = "./".repeat(512);
+    assert_eq!(small.let_into(400, &folders, &folders, READ_WRITE), Ok(()));
+
+    // The longest names there are.
+    let names: Vec<_> = (0..200).map(|n| format!("{n:0>252}")).collect();
+    for name in &names {
+        init.make_link("x", &format!("/home/{name}")).unwrap();
+    }
+    init.fill("/home/z", b"");
+    assert_eq!(small.names("/home"), Ok(vec!["z".into()]));
+    let (part, more) = small.entries_once("/home", "").unwrap();
+    // Each of them takes 284 bytes.
+    assert_eq!((part.len(), more), (57, true));
+    let all = small.entries("/home").unwrap();
+    assert_eq!(all, init.entries("/home").unwrap());
+    let found = all.iter().map(|member| &member.name[..]);
+    assert!(found.eq(names.iter().map(String::as_bytes).chain([&b"z"[..]])));
+}
+
+/// "If 16 programs have such a large one already, […] it has 16. If 64 programs have a buffer, it
+/// has 4." The stand-in for the root program lets a server share as much as it wants, so this test
+/// cannot find out what happens after "about 120".
+#[test]
+fn later_programs_get_smaller_buffers() {
+    let root = StandIn::root();
+    let world = World::new(&root, 100);
+    let init = world.init();
+    give_memory(&root, 10_000);
+    init.fill("/a", b"abc");
+    for count in 1..110 {
+        let program = world.new_program(100 + count, 1);
+        let [_, pages, ..] = program.ask(0x6_0001, &[]).unwrap();
+        let expected = match count {
+            ..16 => 64,
+            16..64 => 16,
+            _ => 4,
+        };
+        assert_eq!(pages, expected, "{count}");
+    }
+    assert_eq!(init.contents("/a"), b"abc");
+}
+
+/// "It can serve 256 programs at once. The next one gets `LimitReached`."
+#[test]
+fn there_is_room_for_256_programs() {
+    let root = StandIn::root();
+    let world = World::new(&root, 100);
+    let init = world.init();
+    give_memory(&root, 10_000);
+    init.fill("/a", b"abc");
+    let (stream, _) = init.open("/a", FOR_READING).unwrap();
+    init.let_in(stream, 400).unwrap();
+    init.let_into(400, "/", "/", READ_ONLY).unwrap();
+    // Together with `init`, these are 255. The page leaves open what makes a program one of the
+    // 256, and with a buffer it is one in any case.
+    for number in 1..255 {
+        let program = world.new_program(100 + number, 1);
+        assert!(program.ask(0x6_0001, &[]).is_ok(), "{number}");
+    }
+    // The server watches program 400 already, so nobody else gets the last place.
+    let other = world.new_program(401, 1);
+    assert_eq!(other.ask(0x6_0001, &[]), Err(Error::LimitReached));
+    assert_eq!(init.let_in(stream, 401), Err(Error::LimitReached));
+    let late = world.program(400, 1);
+    assert_eq!(late.read_all(stream), b"abc");
+    assert_eq!(late.folder(), Ok("/".into()));
+    assert_eq!(other.ask(0x6_0001, &[]), Err(Error::LimitReached));
+    // Those who are there notice nothing. As soon as one ends, there is room.
+    assert_eq!(init.contents("/a"), b"abc");
+    world.end(150);
+    assert!(other.ask(0x6_0001, &[]).is_ok());
+}
+
+/// "It can serve 256 programs at once", and what was taken back waits no more.
+#[test]
+fn an_admission_that_was_taken_back_uses_up_no_place() {
     let root = StandIn::root();
     let world = World::new(&root, 100);
     let init = world.init();
     init.fill("/a", b"abc");
     let (stream, _) = init.open("/a", FOR_READING).unwrap();
-    for number in 100..227 {
-        world.new_program(number, 1).ask(0x6_0001, &[]).unwrap();
+    // All of these programs run, and none of them ever sends anything.
+    for number in 0..300 {
+        assert_eq!(init.let_in(stream, 1_000 + number), Ok(()), "{number}");
+        assert_eq!(init.take_back(1_000 + number), Ok(()));
     }
-    init.let_in(stream, 300).unwrap();
-    init.let_into(300, "/", "/", READ_ONLY).unwrap();
-    let mut late = world.new_program(300, 1);
-    for label in [0x6_0001, SPACE, FOLDER, 0x5_0000] {
-        assert_eq!(late.ask(label, &[]), Err(Error::LimitReached));
-    }
-    let other = world.new_program(301, 1);
-    assert_eq!(other.ask(0x6_0001, &[]), Err(Error::LimitReached));
-    // Those who are there notice nothing.
-    assert_eq!(init.contents("/a"), b"abc");
-    // As soon as one ends, there is room, and the admissions are still there.
-    world.end(150);
-    late.open_buffer();
-    assert_eq!(late.read_all(stream), b"abc");
-    assert_eq!(late.folder(), Ok("/".into()));
-    assert_eq!(other.ask(0x6_0001, &[]), Err(Error::LimitReached));
+    let program = world.child(20, &init, ("/", "/"), READ_ONLY);
+    assert_eq!(program.contents("/a"), b"abc");
 }
 
 #[test]
@@ -212,6 +324,35 @@ fn the_end_of_a_program_ends_its_streams() {
     init.expect_free(100, start - 1);
     assert!(child.uses(shared));
     world.end(31);
+    init.expect_free(100, start);
+}
+
+/// "It ends with that program, and with the one that is admitted."
+#[test]
+fn an_admission_ends_with_the_program_that_is_admitted() {
+    let root = StandIn::root();
+    let world = World::new(&root, 100);
+    let init = world.init();
+    let start = init.free(100);
+    let (stream, _) = init.open("/a", FOR_WRITING | MAKE).unwrap();
+    init.write_all(stream, &[1; 5_000]).unwrap();
+    let _new = world.new_program(20, 1);
+    init.let_in(stream, 20).unwrap();
+    init.let_into(20, "/", "/", READ_ONLY).unwrap();
+    init.close(stream).unwrap();
+    init.remove("/a", FILE).unwrap();
+    // Program 20 has never sent anything, and could still read the file.
+    init.expect_free(100, start - 3);
+    world.end(20);
+    init.expect_free(100, start);
+    // "When the program has ended, that is not needed, but does no harm."
+    assert_eq!(init.take_back(20), Ok(()));
+
+    // An admission after the end keeps nothing alive either.
+    let (stream, _) = init.open("/a", FOR_WRITING | MAKE).unwrap();
+    assert_eq!(init.let_in(stream, 20), Ok(()));
+    init.close(stream).unwrap();
+    init.remove("/a", FILE).unwrap();
     init.expect_free(100, start);
 }
 

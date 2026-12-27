@@ -2,10 +2,9 @@
 
 use alloc::string::String;
 
-use protocol::Error;
-use protocol::files::{FULL, check_name};
+use protocol::files::check_name;
 
-use crate::place::{View, is_in, parts};
+use crate::place::is_in;
 use crate::store::Number;
 
 /// The folder with the files of the stick. It exists only while there is one.
@@ -20,40 +19,6 @@ const ON_STICK: u64 = 1 << 62;
 /// Returns whether this is `/usb`, or lies in it.
 pub(crate) fn is_usb(path: &str) -> bool {
     path == USB || is_in(path, USB)
-}
-
-/// Follows a path of a program with this view as text, if it leads through `/usb`. Returns
-/// `None` if it does not.
-///
-/// The result has no `.` and no `..`. Nobody has looked yet whether it exists. It need not lie
-/// in `/usb`, such as for `/usb/../home`.
-///
-/// # Errors
-/// [`FULL`] if there is no memory for the text.
-pub(crate) fn through_usb(view: &View, path: &str) -> Result<Option<String>, Error> {
-    let start = view.start(path);
-    let mut text = String::new();
-    let length = start.len().saturating_add(path.len()).saturating_add(1);
-    text.try_reserve_exact(length).map_err(|_| FULL)?;
-    text.push_str(start);
-    let mut is_through = is_usb(&text);
-    for part in parts(path) {
-        match part {
-            "." => {}
-            ".." => {
-                // It stops at the top folder of the program.
-                if text.len() > view.top().len() {
-                    text.truncate(text.rfind('/').unwrap_or(0));
-                }
-            }
-            name => {
-                text.push('/');
-                text.push_str(name);
-            }
-        }
-        is_through |= text == USB;
-    }
-    Ok(is_through.then_some(text))
 }
 
 /// Returns the path on the stick of something in `/usb`. It has no `/` at its start.
@@ -132,54 +97,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::format;
 
-    use protocol::files::Rights;
-
     use super::*;
-
-    /// Returns where a path leads as text, for a program with these folders.
-    fn text(top: &str, current: &str, path: &str) -> Option<String> {
-        let view = View::new(top, current.into(), Rights::Read).unwrap();
-        through_usb(&view, path).unwrap()
-    }
-
-    #[test]
-    fn a_path_through_usb_is_followed_as_text() {
-        for (current, path, whole) in [
-            ("", "/usb", Some("/usb")),
-            ("", "usb//./a/", Some("/usb/a")),
-            ("/home", "../usb/a/../b", Some("/usb/b")),
-            ("/home", "/usb/../bin", Some("/bin")),
-            ("/home", "/usb/..", Some("")),
-            ("/usb/a", ".", Some("/usb/a")),
-            ("/usb/a", "../../../b", Some("/b")),
-            // It begins in `/usb`, but does not lead through it.
-            ("/usb/a", "/home", None),
-            ("/home", "/usb2/a", None),
-            ("/home", "/home/usb/a", None),
-            ("/home", "usb", None),
-            ("", "/USB", None),
-        ] {
-            assert_eq!(
-                text("", current, path).as_deref(),
-                whole,
-                "{current} {path}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_path_does_not_leave_the_top_folder() {
-        for (path, whole) in [
-            ("..", "/usb/a"),
-            ("../../c", "/usb/a/c"),
-            ("/../../home", "/usb/a/home"),
-            ("x/../../../../y/..", "/usb/a"),
-        ] {
-            assert_eq!(text("/usb/a", "/usb/a/b", path).as_deref(), Some(whole));
-        }
-        assert_eq!(text("/home", "/home", "/../usb"), None);
-        assert_eq!(text("/usb", "/usb", "/../x").as_deref(), Some("/usb/x"));
-    }
 
     #[test]
     fn only_the_case_can_differ() {

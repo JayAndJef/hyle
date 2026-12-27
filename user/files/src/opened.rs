@@ -5,7 +5,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 
 use protocol::Error;
-use protocol::files::{How, MAX_GAP, TOO_FAR};
+use protocol::files::{How, MAX_GAP, Moment, TOO_FAR};
 use protocol::streams::Direction;
 
 use crate::place::is_in;
@@ -152,38 +152,40 @@ impl<S: Store> Opened<S> {
         self.streams.get(&number).cloned().ok_or(Error::NotFound)
     }
 
-    /// Changes only the position, for a file on a stick.
+    /// Changes the position.
     pub(crate) fn set_position(&mut self, number: u64, position: u64) {
         if let Some(stream) = self.streams.get_mut(&number) {
             stream.position = position;
         }
     }
 
-    /// Changes the position. Returns the size of the file. This and the next two are only for files
-    /// that are not on a stick.
-    pub(crate) fn move_to(&mut self, number: u64, position: u64) -> Result<u64, Error> {
-        let stream = self.streams.get_mut(&number).ok_or(Error::NotFound)?;
-        let size = self.store.look(stream.file)?.size;
-        stream.position = position;
-        Ok(size)
-    }
-
-    /// Reads the next bytes. Returns how many, which is 0 at the end of the file.
+    /// Reads bytes at `place`, or at the position, which is behind them then. Returns how many,
+    /// which is 0 at the end of the file. This and the next two are only for files that are not on
+    /// a stick.
     ///
     /// # Errors
     /// [`Error::NotAllowed`] if the stream is not for reading.
-    pub(crate) fn read(&mut self, number: u64, bytes: &mut [u8]) -> Result<usize, Error> {
+    pub(crate) fn read(
+        &mut self,
+        number: u64,
+        place: Option<u64>,
+        bytes: &mut [u8],
+    ) -> Result<usize, Error> {
         let stream = self.streams.get_mut(&number).ok_or(Error::NotFound)?;
         if !stream.direction.can_read() {
             return Err(Error::NotAllowed);
         }
-        let count = self.store.read(stream.file, stream.position, bytes)?;
-        stream.position = behind(stream.position, count);
+        let start = place.unwrap_or(stream.position);
+        let count = self.store.read(stream.file, start, bytes)?;
+        if place.is_none() {
+            stream.position = behind(start, count);
+        }
         Ok(count)
     }
 
-    /// Writes bytes. Returns how many it has taken, at least one. `time` says what time it is,
-    /// and is asked only if something can change.
+    /// Writes bytes at `place`. Without one, it writes at the position, or at the end if the stream
+    /// is made for that, and the position is behind them then. Returns how many it has taken, at
+    /// least one. `time` says what time it is, and is asked only if something can change.
     ///
     /// # Errors
     /// In this order:
@@ -193,25 +195,49 @@ impl<S: Store> Opened<S> {
     pub(crate) fn write(
         &mut self,
         number: u64,
+        place: Option<u64>,
         bytes: &[u8],
-        time: impl FnOnce() -> u64,
+        time: impl FnOnce() -> Moment,
     ) -> Result<usize, Error> {
         let stream = self.streams.get_mut(&number).ok_or(Error::NotFound)?;
         if !stream.direction.can_write() {
             return Err(Error::NotAllowed);
         }
         let size = self.store.look(stream.file)?.size;
-        let position = if stream.appends {
-            size
-        } else {
-            stream.position
+        let start = match place {
+            Some(place) => place,
+            None if stream.appends => size,
+            None => stream.position,
         };
-        if position.saturating_sub(size) > MAX_GAP {
+        if start.saturating_sub(size) > MAX_GAP {
             return Err(TOO_FAR);
         }
-        let count = self.store.write(stream.file, position, bytes, time())?;
-        stream.position = behind(position, count);
+        let count = self.store.write(stream.file, start, bytes, time())?;
+        if place.is_none() {
+            stream.position = behind(start, count);
+        }
         Ok(count)
+    }
+
+    /// Makes a file shorter or longer.
+    ///
+    /// # Errors
+    /// As for [`write`](Self::write).
+    pub(crate) fn set_size(
+        &mut self,
+        number: u64,
+        size: u64,
+        time: impl FnOnce() -> Moment,
+    ) -> Result<(), Error> {
+        let stream = self.stream(number)?;
+        if !stream.direction.can_write() {
+            return Err(Error::NotAllowed);
+        }
+        let now = self.store.look(stream.file)?.size;
+        if size.saturating_sub(now) > MAX_GAP {
+            return Err(TOO_FAR);
+        }
+        self.store.set_size(stream.file, size, time())
     }
 }
 

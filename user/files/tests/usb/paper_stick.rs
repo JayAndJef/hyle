@@ -177,9 +177,7 @@ impl Paper {
 
     /// Opens a file. Returns its path.
     fn open(&mut self, path: &str, how: How) -> Result<String, Error> {
-        let How::Write { create, empty, .. } = how else {
-            return self.file(path);
-        };
+        let (create, empty) = (how.create(), how.empties());
         let found = match self.find(path) {
             Err(Error::NotFound) if create != Create::Never => {
                 let place = self.place(path)?;
@@ -190,7 +188,9 @@ impl Paper {
             Ok(_) if create == Create::MustBeNew => return Err(Error::AlreadyExists),
             _ => self.file(path)?,
         };
-        self.check_name(&found)?;
+        if how.can_write() {
+            self.check_name(&found)?;
+        }
         if empty {
             self.items.insert(found.clone(), file_at(b"", NOW));
         }

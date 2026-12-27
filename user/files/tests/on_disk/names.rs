@@ -77,7 +77,10 @@ fn fill(before: &[String], make: impl Fn(&Program<'_, '_>, &str) -> Result<(), E
                 names.push(name);
             }
             names.sort();
-            assert_eq!(init.names("/d").unwrap(), names, "{number}");
+            let found = init.entries("/d").unwrap();
+            let found = found.into_iter().map(|member| member.name);
+            let found: Vec<_> = found.map(|name| String::from_utf8(name).unwrap()).collect();
+            assert_eq!(found, names, "{number}");
             answer.err()
         });
         // Names on both sides leave no room for a block with the others alone.
@@ -111,6 +114,13 @@ fn a_new_file_never_removes_another_one() {
             let (stream, _) = init.open(path, FOR_WRITING | MAKE)?;
             init.close(stream)
         });
+    }
+}
+
+#[test]
+fn a_new_link_never_removes_anything() {
+    for before in folders() {
+        fill(&before, |init, path| init.make_link("x", path));
     }
 }
 

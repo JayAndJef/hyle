@@ -527,10 +527,7 @@ impl<'f, 'v, L: Line> Files<'f, 'v, L> {
     /// Carries out [`Job::Open`].
     fn open(&self, path: &str, how: How, now: DateTime) -> Result<Finding, Error> {
         let place = self.place(path)?.ok_or(IS_A_FOLDER)?;
-        let (create, empty) = match how {
-            How::Read => (Create::Never, false),
-            How::Write { create, empty, .. } => (create, empty),
-        };
+        let (create, empty) = (how.create(), how.empties());
         match find(&place.folder, place.name).map_err(error)? {
             Match::Several => return Err(Error::NotFound),
             Match::One(found) => {

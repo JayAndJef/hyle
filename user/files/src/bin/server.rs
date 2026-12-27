@@ -12,7 +12,7 @@
 
 use files::{CACHE, Clock, DiskFiles, DiskService, FileServer, Mistake, REPLIES, Settings};
 use protocol::clock::{self, Answer, Request};
-use protocol::files::SERVICE;
+use protocol::files::{Moment, SERVICE};
 use protocol::start_page::Words;
 use protocol::{Error, Failure, Name};
 use runtime::calls::SystemCalls;
@@ -38,10 +38,16 @@ struct ClockService(&'static Link);
 
 impl Clock for ClockService {
     fn seconds(&mut self) -> u64 {
+        self.now().seconds()
+    }
+
+    fn now(&mut self) -> Moment {
         // The link connects by itself, also to a new clock after the end of the first one.
         match self.0.ask(&Request::Now) {
-            Ok(Answer::Now(moment)) => moment.seconds(),
-            _ => 0,
+            Ok(Answer::Now(now)) => {
+                Moment::new(now.seconds(), now.nanoseconds()).unwrap_or_default()
+            }
+            _ => Moment::default(),
         }
     }
 }
@@ -104,7 +110,9 @@ fn serve(
     };
     let stick = slots.take().ok_or(Error::LimitReached)?;
     // This asks nobody yet. The first request that needs a stick connects.
+    let arrived = slots.take().ok_or(Error::LimitReached)?;
     let mut server = FileServer::with_disk(root, notification, clock, settings.limit, disk)?
+        .with_tmp(settings.tmp)
         .with_stick(stick, notification);
 
     // From here on, clients can send requests. So this comes last.
@@ -114,8 +122,8 @@ fn serve(
         endpoint,
         replies,
         notification: Some(notification),
-        // None of its requests brings a capability.
-        target: None,
+        // For the Notification of a `listen`.
+        target: Some(arrived),
     };
     Loop::new(slots).run(&mut server, &mut SystemCalls);
     // The Endpoint is gone, which happens only if the root program takes it back.

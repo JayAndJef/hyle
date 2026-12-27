@@ -11,7 +11,7 @@ use runtime::stand_in::StandIn;
 
 use crate::check;
 use crate::common::*;
-use crate::cuts::read_tree;
+use crate::cuts::{What, read_tree};
 use crate::paper::{Dice, Paper, format, format_with};
 use crate::place::Files;
 
@@ -64,15 +64,21 @@ fn newest(disk: &Paper) -> u64 {
 fn a_new_disk_gets_a_folder_for_the_user() {
     let disk = Paper::new(600);
     with_disk(&disk, |_, init| {
-        assert_eq!(init.names("/").unwrap(), ["bin", "home"]);
+        assert_eq!(init.names("/").unwrap(), ["bin", "home", "tmp"]);
         init.fill("/home/a", b"text");
+        init.make_folder("/usr").unwrap();
+        init.fill("/usr/b", b"gone soon");
+        init.fill("/tmp/b", b"gone soon");
         init.fill("/bin/b", b"gone soon");
     });
     assert_eq!(check::check(&disk), 0);
     // After a new start, only the disk is as before.
     with_disk(&disk, |_, init| {
         assert_eq!(init.contents("/home/a"), b"text");
-        assert_eq!(init.names("/bin").unwrap(), Vec::<String>::new());
+        assert_eq!(init.names("/").unwrap(), ["bin", "home", "tmp"]);
+        for folder in ["/bin", "/tmp"] {
+            assert_eq!(init.names(folder).unwrap(), Vec::<String>::new());
+        }
     });
 }
 
@@ -229,19 +235,20 @@ fn the_folder_for_the_user_can_be_missing() {
     let disk = Paper::new(600);
     disk.set_writable(false);
     with_disk(&disk, |_, init| {
-        assert_eq!(init.names("/").unwrap(), ["bin"]);
+        assert_eq!(init.names("/").unwrap(), ["bin", "tmp"]);
         assert_eq!(init.set_folder("/home"), Err(Error::NotFound));
     });
     let disk = Paper::new(300);
     with_disk(&disk, |_, init| {
-        assert_eq!(init.names("/").unwrap(), ["bin"]);
+        assert_eq!(init.names("/").unwrap(), ["bin", "tmp"]);
         assert_eq!(init.make_folder("/home"), Err(FULL));
     });
 }
 
-/// What else can be on a disk from Linux, and what nobody sees.
+/// What else can be on a disk from Linux. "What is no file, folder or symbolic link does not appear
+/// in a list, and a path that leads to it gets `NotFound`."
 #[test]
-fn links_do_not_appear() {
+fn a_disk_from_linux_can_hold_other_things() {
     let disk = Paper::new(700);
     let mut fs = check::open(&disk);
     fs.tx(|step| {
@@ -253,23 +260,49 @@ fn links_do_not_appear() {
         let file = step.create_node(top, "file", Node::MODE_FILE | 0o644, 1, 0)?;
         step.write_node(file.ptr(), 0, b"two names", 1, 0)?;
         step.link_node(top, "same file", file.ptr())?;
-        // Nobody can see this one either, because `/bin` is in RAM.
-        let bin = step.create_node(top, "bin", Node::MODE_DIR | 0o755, 1, 0)?;
-        step.create_node(bin.ptr(), "hidden", Node::MODE_DIR | 0o755, 1, 0)?;
+        // A socket.
+        step.create_node(top, "socket", 0o14_0000 | 0o755, 1, 0)?;
+        // Nobody can see these either, because the server has such folders in RAM.
+        for name in ["bin", "tmp", "usr"] {
+            let folder = step.create_node(top, name, Node::MODE_DIR | 0o755, 1, 0)?;
+            step.create_node(folder.ptr(), "hidden", Node::MODE_DIR | 0o755, 1, 0)?;
+        }
         Ok(())
     })
     .unwrap();
     drop(fs);
     with_disk(&disk, |_, init| {
         let names = init.names("/").unwrap();
-        assert_eq!(names, ["bin", "file", "home", "only links", "same file"]);
-        assert_eq!(init.names("/bin").unwrap(), Vec::<String>::new());
+        let expected = ["bin", "file", "home", "only links", "same file", "tmp"];
+        assert_eq!(names, expected);
+        for folder in ["/bin", "/tmp"] {
+            assert_eq!(init.names(folder).unwrap(), Vec::<String>::new());
+        }
+        assert_eq!(init.look_up("/usr"), Err(Error::NotFound));
+        assert_eq!(init.look_up("/usr/hidden"), Err(Error::NotFound));
+        init.make_folder("/usr").unwrap();
+        assert_eq!(init.names("/usr").unwrap(), Vec::<String>::new());
+        assert_eq!(init.remove("/usr", FOLDER_KIND), Ok(()));
+
+        // A link without a target is a link, but leads nowhere, because it is no path.
+        assert_eq!(init.look_at("/link", true).unwrap().kind, LINK);
         assert_eq!(init.look_up("/link"), Err(Error::NotFound));
         assert_eq!(init.open("/link", FOR_READING), Err(Error::NotFound));
         assert_eq!(init.make_folder("/link"), Err(Error::AlreadyExists));
-        assert_eq!(init.rename("/file", "/link"), Err(Error::AlreadyExists));
         assert_eq!(init.names("/only links").unwrap(), Vec::<String>::new());
+        let links = init.entries("/only links").unwrap();
+        assert_eq!((links.len(), links[0].kind, links[0].size), (1, LINK, 0));
         assert_eq!(init.remove("/only links", FOLDER_KIND), Err(NOT_EMPTY));
+        assert_eq!(init.remove("/link", FILE), Ok(()));
+        assert_eq!(init.remove("/only links/link", FILE), Ok(()));
+        assert_eq!(init.remove("/only links", FOLDER_KIND), Ok(()));
+
+        assert_eq!(init.look_up("/socket"), Err(Error::NotFound));
+        assert_eq!(init.look_at("/socket", true), Err(Error::NotFound));
+        assert_eq!(init.look_up("/socket/x"), Err(Error::NotFound));
+        assert_eq!(init.read_link("/socket"), Err(Error::NotFound));
+        let entries = init.entries("/").unwrap();
+        assert!(entries.iter().all(|member| member.name != b"socket"));
 
         // One file with two names.
         assert_eq!(init.number_of("/file"), init.number_of("/same file"));
@@ -301,7 +334,7 @@ fn usb_on_the_disk_does_not_appear() {
             .unwrap();
         drop(fs);
         with_disk(&disk, |_, init| {
-            assert_eq!(init.names("/").unwrap(), ["bin", "home"]);
+            assert_eq!(init.names("/").unwrap(), ["bin", "home", "tmp"]);
             assert_eq!(init.look_up("/usb"), Err(Error::NotFound));
             assert_eq!(init.open("/usb", FOR_READING), Err(Error::NotFound));
             assert_eq!(init.remove("/usb", FILE), Err(Error::NotFound));
@@ -395,7 +428,7 @@ fn damage_is_noticed() {
         let world = World::with(&root, 100, Some(files));
         let init = world.init();
         for (path, (contents, _)) in &tree {
-            let Some(contents) = contents else {
+            let What::File(contents) = contents else {
                 continue;
             };
             match init.open(path, FOR_READING) {

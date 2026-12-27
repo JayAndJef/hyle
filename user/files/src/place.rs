@@ -7,7 +7,10 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use protocol::files::{EntryKind, FULL, MAX_FROM_TOP, NOT_A_FOLDER, PATH_TOO_LONG, Rights};
+use protocol::files::{
+    FULL, MAX_FROM_TOP, MAX_LINKS, MAX_PATH, NOT_A_FOLDER, PATH_TOO_LONG, Place as Part, Rights,
+    TOO_MANY_LINKS, Thing, check_path,
+};
 use protocol::{Error, ProgramNumber};
 
 use crate::stick::Stick;
@@ -16,6 +19,12 @@ use crate::usb::{self, USB, is_usb};
 
 /// The folder with the programs. Only `init` can change anything there.
 pub(crate) const PROGRAMS: &str = "/bin";
+
+/// The folder with the files of Unix programs. Only `init` can change anything there.
+pub(crate) const UNIX: &str = "/usr";
+
+/// The folder with files for a while. Nobody can remove it.
+pub(crate) const TEMPORARY: &str = "/tmp";
 
 /// The folder with the files of the user. Nobody can remove it.
 pub(crate) const HOME: &str = "/home";
@@ -85,14 +94,19 @@ impl View {
 
     /// Returns whether the program with this view may change something at this place.
     pub(crate) fn may_change(&self, program: ProgramNumber, place: &Place) -> bool {
-        let is_open = program == ProgramNumber::INIT || !place.is_programs();
+        self.may_change_in(program, place.part())
+    }
+
+    /// Returns the same for everything in a part of the tree.
+    pub(crate) fn may_change_in(&self, program: ProgramNumber, part: Part) -> bool {
+        let is_open = program == ProgramNumber::INIT || !matches!(part, Part::Bin | Part::Usr);
         self.rights == Rights::ReadWrite && is_open
     }
 
     /// Returns whether this is a folder that this program can neither remove nor rename: its top
-    /// folder, `/home` or `/usb`.
+    /// folder, `/home`, `/tmp` or `/usb`.
     pub(crate) fn is_fixed(&self, place: &Place) -> bool {
-        place.path == self.top() || place.path == HOME || place.path == USB
+        place.path == self.top() || [HOME, TEMPORARY, USB].contains(&place.path.as_str())
     }
 }
 
@@ -155,9 +169,17 @@ impl Place {
         is_usb(&self.path)
     }
 
-    /// Returns whether it is `/bin`, or lies in it.
-    pub(crate) fn is_programs(&self) -> bool {
-        self.path == PROGRAMS || is_in(&self.path, PROGRAMS)
+    /// Returns the part of the tree in which it lies. A folder such as `/bin` belongs to its own.
+    pub(crate) fn part(&self) -> Part {
+        let parts = [
+            (PROGRAMS, Part::Bin),
+            (UNIX, Part::Usr),
+            (TEMPORARY, Part::Tmp),
+            (USB, Part::Stick),
+        ];
+        let mut parts = parts.into_iter();
+        let part = parts.find(|(folder, _)| self.path == *folder || is_in(&self.path, folder));
+        part.map_or(Part::Main, |(_, part)| part)
     }
 
     /// Returns what is there.
@@ -177,10 +199,20 @@ impl Place {
         as_folder(self.node)
     }
 
-    /// Returns whether the path ends with `/` and leads to a file.
+    /// Returns whether the path ends with `/` and leads to a file or a link.
     pub(crate) fn is_file_with_slash(&self) -> bool {
-        let is_file = self.node.is_some_and(|node| node.kind == EntryKind::File);
-        is_file && self.ends_with_slash
+        self.node.is_some_and(|node| node.thing != Thing::Folder) && self.ends_with_slash
+    }
+
+    /// Makes sure that the path does not end with `/` behind a link. Only the requests that mean
+    /// the link itself get such a place.
+    ///
+    /// # Errors
+    /// [`NOT_A_FOLDER`] if it does.
+    pub(crate) fn check_link(&self) -> Result<(), Error> {
+        let is_link = self.node.is_some_and(|node| node.thing == Thing::Link);
+        let is_wrong = is_link && self.ends_with_slash;
+        (!is_wrong).then_some(()).ok_or(NOT_A_FOLDER)
     }
 
     /// Returns the folder in which it lies, and its name there.
@@ -196,52 +228,102 @@ impl Place {
 /// Returns the node if it is a folder. Otherwise nothing can lie in it.
 fn as_folder(node: Option<Node>) -> Result<Node, Error> {
     let node = node.ok_or(Error::NotFound)?;
-    match node.kind {
-        EntryKind::Folder => Ok(node),
-        EntryKind::File => Err(NOT_A_FOLDER),
+    match node.thing {
+        Thing::Folder => Ok(node),
+        Thing::File => Err(NOT_A_FOLDER),
+        // Nobody follows it here, so the path leads nowhere.
+        Thing::Link => Err(Error::NotFound),
     }
 }
 
-/// Follows a valid path of a program with this view. It does not lead through `/usb`, or
-/// [`through_usb`](usb::through_usb) has removed every `.` and `..`.
+/// What a request does with a link at the end of its path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AtEnd {
+    /// It goes on at the target.
+    Follow,
+    /// It means the link, but the target if the path ends with `/`.
+    Choose,
+    /// It means the link.
+    Stay,
+}
+
+/// Follows a valid path of a program with this view.
+///
+/// From `/usb` on, nothing here looks whether anything exists. Then the place has no node and no
+/// folder, and its path has no `.` and no `..`.
 ///
 /// # Errors
 /// In this order:
-/// - [`Error::NotFound`] if a folder on the way does not exist, or [`NOT_A_FOLDER`] if it is a
-///   file. The first one on the way counts. The way leads through the top folder of the program,
-///   and for a path without a `/` at the start also through its current one.
-/// - [`PATH_TOO_LONG`] if the whole path is too long.
-pub(crate) fn follow<S: Store>(store: &mut S, view: &View, path: &str) -> Result<Place, Error> {
-    let start = view.start(path);
-    let mut way = Way {
-        node: Some(store.top()?),
-        store,
-        path: String::new(),
-        folders: Vec::new(),
-    };
-    for name in parts(start) {
+/// - The first of these on the way: [`Error::NotFound`] if a folder does not exist,
+///   [`NOT_A_FOLDER`] if it is a file, and [`TOO_MANY_LINKS`]. The way leads through the top
+///   folder of the program, and for a path without a `/` at the start also through its current
+///   one.
+/// - [`PATH_TOO_LONG`] if the whole path is too long. That of something in `/usb` is not checked.
+pub(crate) fn follow<S: Store>(
+    store: &mut S,
+    view: &View,
+    path: &str,
+    at_end: AtEnd,
+) -> Result<Place, Error> {
+    let mut way = Way::new(store, view.top())?;
+    for name in parts(view.start(path)) {
         way.enter(name)?;
     }
     way.stay()?;
-    // `..` stops here.
-    let top = parts(view.top()).count();
-    for part in parts(path) {
-        match part {
-            "." => way.stay()?,
-            ".." => way.leave(top)?,
+    let mut rest = Rest::default();
+    rest.add(path)?;
+    let mut ends_with_slash = path.ends_with('/');
+    let mut links = 0_usize;
+    while let Some(part) = rest.next() {
+        match part.as_str() {
+            "." => {
+                way.stay()?;
+            }
+            ".." => way.leave()?,
             name => way.enter(name)?,
         }
+        let Some(link) = way.node.filter(|node| node.thing == Thing::Link) else {
+            continue;
+        };
+        let is_end = rest.is_empty();
+        let stays = match at_end {
+            AtEnd::Follow => false,
+            AtEnd::Choose => !ends_with_slash,
+            AtEnd::Stay => true,
+        };
+        if is_end && stays {
+            break;
+        }
+        links = links.saturating_add(1);
+        if links > MAX_LINKS {
+            return Err(TOO_MANY_LINKS);
+        }
+        let target = way.target(link)?;
+        // It starts in the folder of the link, or at the top of what the program sees.
+        way.go_up()?;
+        if target.starts_with('/') {
+            way.go_to_top()?;
+        }
+        ends_with_slash |= is_end && target.ends_with('/');
+        rest.add(&target)?;
     }
-    if way.path.len() > MAX_FROM_TOP {
+    if !way.is_text && way.path.len() > MAX_FROM_TOP {
         return Err(PATH_TOO_LONG);
     }
-    Ok(Place {
-        path: way.path,
-        folder: way.folders.last().copied(),
-        node: way.node,
-        ends_with_slash: path.ends_with('/'),
-        on_stick: None,
-    })
+    Ok(way.arrive(ends_with_slash))
+}
+
+/// Follows a path that [`follow`] has found before. It has no `.`, no `..` and no `/` at the end.
+///
+/// # Errors
+/// [`Error::NotFound`] or [`NOT_A_FOLDER`] if somebody has changed a folder on the way meanwhile,
+/// also to a link.
+pub(crate) fn follow_again<S: Store>(store: &mut S, path: &str) -> Result<Place, Error> {
+    let mut way = Way::new(store, "")?;
+    for name in parts(path) {
+        way.enter(name)?;
+    }
+    Ok(way.arrive(false))
 }
 
 /// Checks that everything in a folder can still be reached if the folder gets the path `path`.
@@ -267,7 +349,7 @@ pub(crate) fn check_inside<S: Store>(
                 result = Err(PATH_TOO_LONG);
                 return false;
             };
-            if node.kind == EntryKind::Folder {
+            if node.thing == Thing::Folder {
                 if rest.try_reserve(1).is_err() {
                     result = Err(FULL);
                     return false;
@@ -286,49 +368,167 @@ pub(crate) fn parts(path: &str) -> impl Iterator<Item = &str> {
     path.split('/').filter(|part| !part.is_empty())
 }
 
+/// The parts of a path that are still to come: those of the path itself, and those of the targets
+/// of links on the way.
+#[derive(Default)]
+struct Rest {
+    /// The texts, each with the byte from which on it is still to come. The last one comes first.
+    /// Each has something other than `/` left.
+    texts: Vec<(String, usize)>,
+}
+
+impl Rest {
+    /// Lets this text come before all others.
+    fn add(&mut self, text: &str) -> Result<(), Error> {
+        if parts(text).next().is_none() {
+            return Ok(());
+        }
+        self.texts.try_reserve(1).map_err(|_| FULL)?;
+        let mut copy = String::new();
+        copy.try_reserve_exact(text.len()).map_err(|_| FULL)?;
+        copy.push_str(text);
+        self.texts.push((copy, 0));
+        Ok(())
+    }
+
+    /// Returns whether nothing is to come.
+    const fn is_empty(&self) -> bool {
+        self.texts.is_empty()
+    }
+
+    /// Takes the next part.
+    fn next(&mut self) -> Option<String> {
+        let (text, start) = self.texts.last_mut()?;
+        let rest = text.get(*start..).unwrap_or_default();
+        let before = rest
+            .len()
+            .saturating_sub(rest.trim_start_matches('/').len());
+        let part = String::from(parts(rest).next()?);
+        *start = start.saturating_add(before).saturating_add(part.len());
+        if parts(text.get(*start..).unwrap_or_default())
+            .next()
+            .is_none()
+        {
+            self.texts.pop();
+        }
+        Some(part)
+    }
+}
+
 /// How far a path has been followed.
 struct Way<'a, S> {
     /// Where the files are.
     store: &'a mut S,
-    /// The path so far.
+    /// How many bytes the path of the top folder of the program has. `..` stops there.
+    top: usize,
+    /// The path so far. It always begins with that of the top folder.
     path: String,
     /// The folders from the top of the tree on, one for each name in `path`: the one in which it
     /// lies.
     folders: Vec<Number>,
     /// What is there.
     node: Option<Node>,
+    /// Whether it is `/usb` or in it. Then `path` is only text, and the two above are empty.
+    is_text: bool,
 }
 
-impl<S: Store> Way<'_, S> {
+impl<'a, S: Store> Way<'a, S> {
+    /// Starts at the top of the tree, for a program with this top folder.
+    fn new(store: &'a mut S, top: &str) -> Result<Self, Error> {
+        Ok(Self {
+            node: Some(store.top()?),
+            store,
+            top: top.len(),
+            path: String::new(),
+            folders: Vec::new(),
+            is_text: false,
+        })
+    }
+
     /// Goes to something in the folder where it is.
     fn enter(&mut self, name: &str) -> Result<(), Error> {
-        let folder = as_folder(self.node)?.number;
-        self.folders.try_reserve(1).map_err(|_| FULL)?;
+        let folder = self.stay()?;
         let more = name.len().saturating_add(1);
         self.path.try_reserve(more).map_err(|_| FULL)?;
-        self.folders.push(folder);
         self.path.push('/');
         self.path.push_str(name);
+        let Some(folder) = folder else {
+            return Ok(());
+        };
+        if self.path == USB {
+            self.is_text = true;
+            self.node = None;
+            return Ok(());
+        }
+        self.folders.try_reserve(1).map_err(|_| FULL)?;
+        self.folders.push(folder);
         self.node = self.store.find(folder, name)?;
         Ok(())
     }
 
-    /// Does nothing, but only in a folder.
-    fn stay(&self) -> Result<(), Error> {
-        as_folder(self.node).map(drop)
+    /// Makes sure that it is in a folder. Returns its number, or `None` in `/usb`.
+    fn stay(&self) -> Result<Option<Number>, Error> {
+        if self.is_text {
+            return Ok(None);
+        }
+        as_folder(self.node).map(|folder| Some(folder.number))
     }
 
-    /// Goes to the folder above, but not above the one with `top` names in its path.
-    fn leave(&mut self, top: usize) -> Result<(), Error> {
+    /// Goes to the folder above, but only from a folder.
+    fn leave(&mut self) -> Result<(), Error> {
         self.stay()?;
-        if self.folders.len() > top
-            && let Some(folder) = self.folders.pop()
-        {
-            let end = self.path.rfind('/').unwrap_or(0);
-            self.path.truncate(end);
+        self.go_up()
+    }
+
+    /// Goes to the folder above, but not above the top folder of the program.
+    fn go_up(&mut self) -> Result<(), Error> {
+        if self.path.len() <= self.top {
+            return Ok(());
+        }
+        self.path.truncate(self.path.rfind('/').unwrap_or(0));
+        if self.is_text {
+            if self.path.is_empty() {
+                self.is_text = false;
+                self.node = Some(self.store.top()?);
+            }
+        } else if let Some(folder) = self.folders.pop() {
             self.node = Some(self.store.look(folder)?);
         }
         Ok(())
+    }
+
+    /// Goes to the top folder of the program.
+    fn go_to_top(&mut self) -> Result<(), Error> {
+        while self.path.len() > self.top {
+            self.go_up()?;
+        }
+        Ok(())
+    }
+
+    /// Returns the target of a link.
+    ///
+    /// # Errors
+    /// [`Error::NotFound`] if it is no path. A disk from Linux can hold such a link.
+    fn target(&mut self, link: Node) -> Result<String, Error> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(MAX_PATH).map_err(|_| FULL)?;
+        bytes.resize(MAX_PATH, 0);
+        let count = self.store.read(link.number, 0, &mut bytes)?;
+        let is_whole = u64::try_from(count) == Ok(link.size);
+        let target = bytes.get(..count).filter(|_| is_whole);
+        let target = target.and_then(check_path).ok_or(Error::NotFound)?;
+        Ok(String::from(target))
+    }
+
+    /// Returns where the way has led.
+    fn arrive(self, ends_with_slash: bool) -> Place {
+        Place {
+            path: self.path,
+            folder: self.folders.last().copied(),
+            node: self.node,
+            ends_with_slash,
+            on_stick: None,
+        }
     }
 }
 
@@ -336,22 +536,44 @@ impl<S: Store> Way<'_, S> {
 mod tests {
     use std::string::ToString;
 
+    use protocol::files::Moment;
+
     use super::*;
-    use crate::ram::Ram;
+    use crate::joined::Joined;
+    use crate::ram::{IN_RAM, Ram};
+    use crate::store::{New, NoDisk};
+
+    /// Returns an empty tree.
+    fn empty() -> Ram {
+        Ram::new(IN_RAM, 1000, Moment::default())
+    }
+
+    /// Follows a path, also through a link at its end.
+    fn follow(store: &mut impl Store, view: &View, path: &str) -> Result<Place, Error> {
+        super::follow(store, view, path, AtEnd::Follow)
+    }
+
+    /// Adds a link.
+    fn link(ram: &mut Ram, path: &str, target: &str) {
+        let place = follow(ram, &View::everything(), path).unwrap();
+        let (folder, name) = place.entry().unwrap();
+        let time = Moment::default();
+        ram.make(folder, name, New::Link(target), time).unwrap();
+    }
 
     /// Makes a tree with these paths. One with a `/` at the end is a folder.
     fn tree(paths: &[&str]) -> Ram {
-        let mut ram = Ram::new(1000, 0);
+        let mut ram = empty();
         for path in paths {
             let place = follow(&mut ram, &View::everything(), path).unwrap();
             assert_eq!(place.node, None, "{path} exists already");
             let kind = if place.ends_with_slash {
-                EntryKind::Folder
+                New::Folder
             } else {
-                EntryKind::File
+                New::File
             };
             let (folder, name) = place.entry().unwrap();
-            ram.make(folder, name, kind, 0).unwrap();
+            ram.make(folder, name, kind, Moment::default()).unwrap();
         }
         ram
     }
@@ -437,7 +659,8 @@ mod tests {
         for _ in 0..16 {
             let place = follow(&mut ram, &view, &"n".repeat(251)).unwrap();
             let (folder, name) = place.entry().unwrap();
-            ram.make(folder, name, EntryKind::Folder, 0).unwrap();
+            ram.make(folder, name, New::Folder, Moment::default())
+                .unwrap();
             view.set_folder(place);
         }
         let longest = whole(&mut ram, &view, &"x".repeat(63));
@@ -469,5 +692,160 @@ mod tests {
             assert!(!only_read.may_change(ProgramNumber::INIT, &place));
         }
         assert!(!only_read.has(Rights::ReadWrite) && only_read.has(Rights::Read));
+    }
+
+    #[test]
+    fn a_link_leads_on_from_its_folder_or_from_the_top() {
+        let mut ram = tree(&["/a/", "/a/b/", "/a/b/x", "/c/", "/file"]);
+        for (path, target) in [
+            ("/c/up", "../a/b"),
+            ("/c/top", "/a/b"),
+            ("/c/slash", "../file/"),
+            ("/c/chain", "top/"),
+            ("/c/new", "../a/new"),
+            ("/c/wrong", "a:b"),
+        ] {
+            link(&mut ram, path, target);
+        }
+        let everything = View::everything();
+        for (path, expected) in [
+            ("/c/up/x", Ok("/a/b/x")),
+            ("/c/up/..", Ok("/a")),
+            ("/c/top", Ok("/a/b")),
+            ("/c/top/../b/x", Ok("/a/b/x")),
+            ("/c/chain/x", Ok("/a/b/x")),
+            ("/c/new", Ok("/a/new")),
+            ("/c/new/x", Err(Error::NotFound)),
+            ("/c/wrong", Err(Error::NotFound)),
+            ("/c/slash/x", Err(NOT_A_FOLDER)),
+        ] {
+            let found = whole(&mut ram, &everything, path);
+            assert_eq!(found.as_deref(), expected.as_deref(), "{path}");
+        }
+        let place = follow(&mut ram, &everything, "/c/slash").unwrap();
+        assert!(place.is_file_with_slash());
+        // For this program, `/a/b` is `/c/a/b`, which does not exist, and `..` stops at `/c`.
+        let inside = view("/c", "/c");
+        for path in ["top", "up", "chain"] {
+            assert_eq!(whole(&mut ram, &inside, path), Err(Error::NotFound));
+        }
+    }
+
+    #[test]
+    fn a_link_at_the_end_can_be_meant_itself() {
+        let mut ram = tree(&["/a/"]);
+        link(&mut ram, "/l", "a");
+        let everything = View::everything();
+        for (at_end, path, expected) in [
+            (AtEnd::Follow, "l", "/a"),
+            (AtEnd::Choose, "l", "/l"),
+            (AtEnd::Choose, "l/", "/a"),
+            (AtEnd::Stay, "l", "/l"),
+            (AtEnd::Stay, "l/", "/l"),
+            (AtEnd::Stay, "l/.", "/a"),
+        ] {
+            let place = super::follow(&mut ram, &everything, path, at_end).unwrap();
+            assert_eq!(place.path, expected, "{at_end:?} {path}");
+            let is_wrong = at_end == AtEnd::Stay && path == "l/";
+            assert_eq!(place.check_link().is_err(), is_wrong);
+        }
+    }
+
+    #[test]
+    fn a_path_leads_through_40_links() {
+        let mut ram = tree(&["/end"]);
+        link(&mut ram, "/1", "end");
+        for number in 2..=41 {
+            let path = std::format!("/{number}");
+            let target = std::format!("{}", number - 1);
+            let place = super::follow(&mut ram, &View::everything(), &path, AtEnd::Stay);
+            let (folder, name) = place.as_ref().unwrap().entry().unwrap();
+            ram.make(folder, name, New::Link(&target), Moment::default())
+                .unwrap();
+        }
+        link(&mut ram, "/loop", "./loop");
+        let everything = View::everything();
+        assert_eq!(whole(&mut ram, &everything, "/40").as_deref(), Ok("/end"));
+        for path in ["/41", "/loop", "/loop/x"] {
+            assert_eq!(whole(&mut ram, &everything, path), Err(TOO_MANY_LINKS));
+        }
+    }
+
+    #[test]
+    fn a_folder_that_became_a_link_is_gone() {
+        let mut ram = tree(&["/a/", "/a/x"]);
+        link(&mut ram, "/l", "a");
+        assert_eq!(
+            whole(&mut ram, &view("/l", "/l"), "x"),
+            Err(Error::NotFound)
+        );
+        assert_eq!(whole(&mut ram, &view("", "/l"), "."), Err(Error::NotFound));
+        let again = follow_again(&mut ram, "/l/x").map(drop);
+        assert_eq!(again, Err(Error::NotFound));
+        assert_eq!(follow_again(&mut ram, "/a/x").unwrap().path, "/a/x");
+    }
+
+    #[test]
+    fn a_path_through_usb_is_followed_as_text() {
+        let mut ram = tree(&["/bin/", "/home/", "/home/usb/", "/usb2/"]);
+        link(&mut ram, "/home/stick", "/usb/x/");
+        link(&mut ram, "/home/away", "/usb/../home/usb");
+        for (current, path, expected) in [
+            ("", "/usb", "/usb"),
+            ("", "usb//./a/", "/usb/a"),
+            ("/home", "../usb/a/../b", "/usb/b"),
+            ("/home", "/usb/../bin", "/bin"),
+            ("/home", "/usb/x/../../home/./b", "/home/b"),
+            ("/home", "/usb/..", ""),
+            ("/usb/a", ".", "/usb/a"),
+            ("/usb/a", "../../../b", "/b"),
+            ("/usb/a", "/home", "/home"),
+            ("/home", "/usb2/a", "/usb2/a"),
+            ("/home", "usb", "/home/usb"),
+            ("", "/USB", "/USB"),
+            // Through a link.
+            ("/home", "stick", "/usb/x"),
+            ("/home", "stick/../y", "/usb/y"),
+            ("/home", "stick/../../home/away/z", "/home/usb/z"),
+        ] {
+            let found = whole(&mut ram, &view("", current), path);
+            assert_eq!(found.as_deref(), Ok(expected), "{current} {path}");
+        }
+        for (path, expected) in [
+            ("..", "/usb/a"),
+            ("../../c", "/usb/a/c"),
+            ("/../../home", "/usb/a/home"),
+            ("x/../../../../y/..", "/usb/a"),
+        ] {
+            let found = whole(&mut ram, &view("/usb/a", "/usb/a/b"), path);
+            assert_eq!(found.as_deref(), Ok(expected), "{path}");
+        }
+        let found = whole(&mut ram, &view("/usb", "/usb"), "/../x");
+        assert_eq!(found.as_deref(), Ok("/usb/x"));
+    }
+
+    #[test]
+    fn each_part_has_its_folder() {
+        let mut tree = Joined::<NoDisk>::new(9, None, Moment::default());
+        let everything = View::everything();
+        let place = follow(&mut tree, &everything, "/usr").unwrap();
+        assert_eq!((place.node, place.part()), (None, Part::Usr));
+        let (folder, name) = place.entry().unwrap();
+        tree.make(folder, name, New::Folder, Moment::default())
+            .unwrap();
+        for (path, part) in [
+            ("/", Part::Main),
+            ("/usr", Part::Usr),
+            ("/usr/..", Part::Main),
+            ("/tmp/x", Part::Tmp),
+            ("/bin/../usr/x", Part::Usr),
+            ("/binary", Part::Main),
+        ] {
+            let place = follow(&mut tree, &everything, path).unwrap();
+            assert_eq!(place.part(), part, "{path}");
+            if let Some(node) = place.node {
+                assert_eq!(tree.part_of(node.number), part, "{path}");
+            }
+        }
     }
 }

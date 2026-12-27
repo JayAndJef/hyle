@@ -7,7 +7,7 @@
 //! | `src/place.rs` | What a program sees, and where its paths lead |
 //! | `src/opened.rs` | The streams, with their positions |
 //! | `src/store.rs` | The trait `Store`: what the server needs from the part that keeps the files |
-//! | `src/joined.rs` | The `Store` that the server uses: `/bin` in RAM, and all others on the disk if there is one |
+//! | `src/joined.rs` | The `Store` that the server uses: `/bin`, `/usr` and `/tmp` in RAM, and all others on the disk if there is one |
 //! | `src/ram.rs` | A `Store` in RAM |
 //! | `src/bytes.rs` | The bytes of one file in RAM |
 //! | `src/redox.rs` | A `Store` on a disk with RedoxFS |
@@ -18,7 +18,7 @@
 //! | `src/bin/redox_disk.rs` | The trait `Disk` of RedoxFS, which passes each call to `src/cached.rs` |
 //! | `src/blocks.rs` | The trait `Blocks`: what the server needs from a disk |
 //! | `src/service.rs` | The disk behind the server `disk` |
-//! | `src/usb.rs` | Paths that lead through `/usb`, as text |
+//! | `src/usb.rs` | Paths on a stick, as text |
 //! | `src/queue.rs` | The requests that wait for the stick, and the results of their jobs |
 //! | `src/stick.rs` | The way to the server `stick`, which has the files of the stick |
 //! | `src/memory.rs` | Making sure that memory is left before the server keeps something |
@@ -61,8 +61,14 @@
 //! | `..` | `/home/work` | Folder 5. Another `..` would stay here |
 //! | `x` | `/home/work/x` | A file, a folder, or nothing yet |
 //!
-//! There are no links, so two paths are the same place exactly if their texts from the top of
-//! the tree are equal. All comparisons use that, such as whether something lies in `/bin`.
+//! **A link on the way is replaced by its target.** The parts of the target come next, and then what
+//! is left of the path. For one that begins with `/`, the walk first goes back to the top folder of
+//! the program. So the text from the top of the tree has no links in it, and two paths are the same
+//! place exactly if these texts are equal. All comparisons use that, such as whether something lies
+//! in `/bin`.
+//!
+//! The two folders of a program are such texts too. So a link on the way to them can only be a new
+//! one, and the walk ends there.
 //!
 //! # `/usb`, and requests that wait
 //!
@@ -79,7 +85,8 @@
 //!
 //! - A request changes nothing in the server before it has its last result.
 //! - The program waits, so its folders stay as they are. `turn` holds the texts from its buffer
-//!   too, because another Thread of the program could change them.
+//!   too, because another Thread of the program could change them. It also holds where each path has
+//!   led, because somebody could change a link.
 //! - No other request uses the stick before this one has its answer.
 //!
 //! **Example:** the stick has a folder `Work`, and a program asks for `rename` from `/usb/a` to
@@ -103,8 +110,9 @@
 //! # Memory
 //!
 //! - **`limit` counts Pages for files,** by the rule of the section `space`. The names, streams
-//!   and admissions come on top, and so do the buffers of the clients, with 64 Pages for
-//!   each of the first 16 and 16 for each of the others.
+//!   and admissions come on top. So do `/tmp`, which has a limit of its own, and `/bin` and `/usr`,
+//!   which only `init` fills. The buffers of the clients come on top too: 64 Pages for each of 16, 16
+//!   for the next 112, and 4 for all others.
 //! - **Only the bytes of a file can be large.** They are asked for with `try_reserve`, 4,096 at a
 //!   time.
 //! - **Everything else is small.** Before the server adds to it, it checks that 256 KiB are free.
@@ -155,9 +163,11 @@ use alloc::vec::Vec;
 use abi::SlotName;
 use protocol::common::Buffer;
 use protocol::files::{
-    self, BUFFER_PAGES, Create, DISK_FAILED, Entry, EntryKind, How, IS_A_FOLDER,
-    LARGE_BUFFER_PAGES, LARGE_BUFFERS, MAX_CLIENTS, MAX_FROM_TOP, MAX_NAME, MAX_PATH, NOT_A_FOLDER,
-    NOT_EMPTY, OTHER_PLACE, PATH_TOO_LONG, Rights, check_name, check_path,
+    self, BUFFER_PAGES, Create, DISK_FAILED, Details, Entries, Entry, EntryKind, FULL_BUFFERS, How,
+    IS_A_FOLDER, LARGE_BUFFER_PAGES, LARGE_BUFFERS, LongEntry, MAX_CLIENTS, MAX_FROM_TOP, MAX_NAME,
+    MAX_PATH, Moment, NOT_A_FOLDER, NOT_A_LINK, NOT_EMPTY, OTHER_PLACE, Origin, PATH_TOO_LONG,
+    Place as Part, Position, Rights, SMALL_BUFFER_PAGES, TOO_MANY_LINKS, Thing, What, check_name,
+    check_path,
 };
 use protocol::memory::Pages;
 use protocol::stick::{END, Outcome as Values};
@@ -166,23 +176,26 @@ use protocol::{Argument, Error, Failure, ProgramNumber};
 use runtime::calls::SystemCalls;
 use runtime::clients::Clients;
 use runtime::either::Either;
+use runtime::questions::split;
 use runtime::root::{Root, RootCalls};
 use runtime::server::{AnswerTo, Call, Context, Outcome, Server};
 use runtime::users::Users;
 
 use joined::Joined;
 use opened::{OpenOnStick, Opened, behind};
-use place::{HOME, PROGRAMS, Place, View, follow, is_in};
-use queue::{MAX_WAITING, Queue, Stop, Turn, Waiting};
-use ram::Ram;
-use stick::{Done, Found, Job, Stick, StickId, StickService};
-use store::Store;
+use place::{AtEnd, HOME, Place, View, follow, follow_again, is_in};
+use queue::{Led, MAX_WAITING, Queue, Stop, Turn, Waiting};
+use stick::{Done, Found, Job, Stick, StickId, StickService, whole_seconds};
+use store::{New, Node, Store};
 
 /// The size of a buffer.
 const PAGES: Pages = Pages::new(BUFFER_PAGES).unwrap();
 
 /// The size of a large one.
 const LARGE: Pages = Pages::new(LARGE_BUFFER_PAGES).unwrap();
+
+/// The size of a small one, for late clients.
+const SMALL: Pages = Pages::new(SMALL_BUFFER_PAGES).unwrap();
 
 /// The size of a Page in bytes.
 const PAGE: usize = 4096;
@@ -201,6 +214,12 @@ type Request = Either<files::Request, streams::Request>;
 pub trait Clock {
     /// Returns how many whole seconds have passed since the start of 1970, or 0 if nobody knows.
     fn seconds(&mut self) -> u64;
+
+    /// Returns the same to a billionth of a second. A clock that has only whole seconds need not
+    /// implement this.
+    fn now(&mut self) -> Moment {
+        Moment::new(self.seconds(), 0).unwrap_or_default()
+    }
 }
 
 /// What the server keeps for a program, apart from its buffer.
@@ -235,7 +254,7 @@ pub struct FileServer<K, C = SystemCalls, S: Store = NoDisk> {
 }
 
 impl<K: Clock, C: RootCalls> FileServer<K, C> {
-    /// Starts with `/bin` and `/home` in RAM. `limit` is how many Pages there are for files. The
+    /// Starts with everything in RAM. `limit` is how many Pages there are for files. The
     /// root program signals `notification` when a client ends.
     ///
     /// # Errors
@@ -251,8 +270,9 @@ impl<K: Clock, C: RootCalls> FileServer<K, C> {
 }
 
 impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
-    /// Does the same, but keeps everything outside of `/bin` on this disk, if there is one. If
-    /// the disk has no `/home`, it makes that folder. Then `limit` counts only for `/bin`.
+    /// Does the same, but keeps everything on this disk, if there is one, apart from `/bin`,
+    /// `/usr` and `/tmp`. If the disk has no `/home`, it makes that folder. Then `limit` does not
+    /// count.
     ///
     /// Without room for `/home`, or on a disk that can only be read, the server starts without
     /// this folder.
@@ -267,21 +287,13 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
         disk: Option<S>,
     ) -> Result<Self, Failure> {
         let clients = Clients::new(root, notification)?;
-        let time = clock.seconds();
-        let has_disk = disk.is_some();
-        // The top folder counts where it is. With a disk, that in RAM is only for `/bin`.
-        let hidden = u64::from(has_disk);
-        let mut ram = Ram::new(limit.saturating_add(hidden), time);
-        // Both count, but exist also if `limit` leaves no room for them.
-        ram.add(ram::TOP, name_at_top(PROGRAMS), EntryKind::Folder, time)?;
-        if !has_disk {
-            ram.add(ram::TOP, name_at_top(HOME), EntryKind::Folder, time)?;
-        }
-        let mut store = Joined::new(ram, disk);
-        if has_disk && store.is_writable() {
+        let time = clock.now();
+        let mut store = Joined::new(limit, disk, time);
+        if store.is_writable() {
             let top = store.top()?.number;
-            if store.find(top, name_at_top(HOME)) == Ok(None) {
-                let _ = store.make(top, name_at_top(HOME), EntryKind::Folder, time);
+            let name = HOME.trim_start_matches('/');
+            if store.find(top, name) == Ok(None) {
+                let _ = store.make(top, name, New::Folder, time);
             }
         }
         let size = usize::try_from(LARGE.get()).unwrap_or(0);
@@ -298,6 +310,14 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
         })
     }
 
+    /// Changes how many Pages `/tmp` has. Without this, there are
+    /// [`DEFAULT_LIMIT`](protocol::files::DEFAULT_LIMIT).
+    #[must_use]
+    pub fn with_tmp(mut self, pages: u64) -> Self {
+        self.opened.store.set_tmp(pages);
+        self
+    }
+
     /// Lets the server show a stick as `/usb`, which it gets from the service `stick`. `slot` is an
     /// empty slot for the capability. `stick` signals `notification`, which can be the same one
     /// as above. Nothing is asked before the first request that needs it.
@@ -308,11 +328,6 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
         self.sticks = Some(StickService::new(self.root, slot, notification));
         self
     }
-}
-
-/// Returns the name of a folder at the top of the tree.
-fn name_at_top(path: &str) -> &str {
-    path.trim_start_matches('/')
 }
 
 /// Returns what a program sees.
@@ -380,9 +395,10 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
         start: u64,
         length: u64,
         word: Argument,
+        at_end: AtEnd,
     ) -> Result<Place, Stop> {
         let path = self.path(client, start, length, word)?;
-        self.follow(client, &path)
+        self.follow(client, &path, at_end)
     }
 
     /// Reads a path, and checks only whether it is valid.
@@ -403,6 +419,20 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
         Ok(path)
     }
 
+    /// Reads the target of a new link, which is at the start of the buffer.
+    fn target(&mut self, client: ProgramNumber, length: u64) -> Result<String, Error> {
+        if let Some(target) = self.turn.text() {
+            return Ok(target);
+        }
+        let text = self.text(client, 0, length, MAX_PATH)?;
+        let text = text.and_then(|text| str::from_utf8(text).ok());
+        let target = text.filter(|text| !text.is_empty() && !text.contains('\0'));
+        let target = target.map(String::from);
+        let target = target.ok_or(Error::InvalidArgument(Argument::Word1))?;
+        self.turn.add_text(&target);
+        Ok(target)
+    }
+
     /// Reads the name in a `list` in the same way.
     fn name(&mut self, client: ProgramNumber, start: u64, length: u64) -> Result<String, Error> {
         if let Some(name) = self.turn.text() {
@@ -416,27 +446,40 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
     }
 
     /// Follows a valid path.
-    fn follow(&mut self, client: ProgramNumber, path: &str) -> Result<Place, Stop> {
+    fn follow(&mut self, client: ProgramNumber, path: &str, at_end: AtEnd) -> Result<Place, Stop> {
         let view = view_of(&mut self.clients, client)?;
-        let Some(whole) = usb::through_usb(view, path)? else {
-            return Ok(follow(&mut self.opened.store, view, path)?);
-        };
-        let is_top = whole == view.top();
-        let stick = if usb::is_usb(&whole) {
-            self.stick()
+        let store = &mut self.opened.store;
+        let mut place = if let Some(led) = self.turn.led(path) {
+            let mut place = follow_again(store, &led.path)?;
+            place.ends_with_slash = led.ends_with_slash;
+            place
         } else {
-            None
+            let place = follow(store, view, path, at_end)?;
+            self.turn.add_led(Led {
+                text: path.into(),
+                path: place.path.clone(),
+                ends_with_slash: place.ends_with_slash,
+            });
+            place
         };
-        let mut place = match stick {
-            Some(stick) => self.place_on_stick(stick, &whole)?,
-            // Without a stick, this finds no `/usb`.
-            None => follow(&mut self.opened.store, &View::everything(), &whole)?,
-        };
+        if !place.is_usb() {
+            return Ok(place);
+        }
+        let is_top = place.path == view.top();
+        match self.stick() {
+            Some(stick) => {
+                let ends_with_slash = place.ends_with_slash;
+                place = self.place_on_stick(stick, &place.path)?;
+                place.ends_with_slash = ends_with_slash;
+            }
+            // Without a stick, there is no `/usb`.
+            None if place.path != usb::USB => return Err(Error::NotFound.into()),
+            None => {}
+        }
         if is_top && place.node.is_none() {
             // It is a folder on the way of every path, so nobody can make it from inside.
             return Err(Error::NotFound.into());
         }
-        place.ends_with_slash = path.ends_with('/');
         Ok(place)
     }
 
@@ -519,13 +562,17 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
                 let buffer = self.open_buffer(client)?;
                 Ok(Answer::Buffer(buffer))
             }
-            Request::Open { path, how } => {
-                let (stream, size) = self.open(client, path, how)?;
+            Request::Open { path, how, follow } => {
+                let (stream, size) = self.open(client, path, how, follow)?;
                 Ok(Answer::Open { stream, size })
             }
             Request::List { path, after } => {
-                let (bytes, more) = self.list(client, path, after)?;
+                let (bytes, more) = self.list(client, path, after, Form::Short)?;
                 Ok(Answer::List { bytes, more })
+            }
+            Request::Entries { path, after } => {
+                let (bytes, more) = self.list(client, path, after, Form::Long)?;
+                Ok(Answer::Entries { bytes, more })
             }
             Request::MakeFolder { path } => {
                 self.make_folder(client, path)?;
@@ -540,29 +587,77 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
                 Ok(Answer::Rename)
             }
             Request::LookUp { path } => {
-                let place = self.place(client, 0, path, Argument::Word1)?;
-                let node = place.existing()?;
-                if place.is_file_with_slash() {
-                    return Err(NOT_A_FOLDER.into());
-                }
+                let (_, node) = self.existing(client, path, AtEnd::Follow)?;
                 Ok(Answer::LookUp {
-                    kind: node.kind,
+                    kind: node.kind(),
                     size: node.size,
-                    time: node.time,
+                    time: node.time.seconds(),
                     number: node.number,
                 })
             }
             Request::MoveTo { stream, position } => {
                 self.check_use(client, stream)?;
-                let file = self.opened.stream(stream)?;
-                let size = if let Some(file) = file.on_stick() {
-                    let size = self.size_on_stick(file)?;
-                    self.opened.set_position(stream, position.get());
-                    size
-                } else {
-                    self.opened.move_to(stream, position.get())?
-                };
+                let size = self.size(stream)?;
+                self.opened.set_position(stream, position.get());
                 Ok(Answer::MoveTo { size })
+            }
+            Request::Seek { stream, by, from } => {
+                self.check_use(client, stream)?;
+                let size = self.size(stream)?;
+                let start = match from {
+                    Origin::Start => 0,
+                    Origin::Position => self.opened.stream(stream)?.position(),
+                    Origin::End => size,
+                };
+                let position = start.checked_add_signed(by).and_then(Position::new);
+                let position = position.ok_or(Error::InvalidArgument(Argument::Word2))?;
+                self.opened.set_position(stream, position.get());
+                Ok(Answer::Seek {
+                    position: position.get(),
+                    size,
+                })
+            }
+            Request::ReadAt {
+                stream,
+                most,
+                place,
+            } => {
+                let count = self.read(client, stream, most, Some(place))?;
+                Ok(Answer::ReadAt { count })
+            }
+            Request::WriteAt {
+                stream,
+                count,
+                place,
+            } => {
+                let count = self.write(client, stream, count, Some(place))?;
+                Ok(Answer::WriteAt { count })
+            }
+            Request::SetSize { stream, size } => {
+                self.check_use(client, stream)?;
+                if self.opened.stream(stream)?.on_stick().is_some() {
+                    return Err(Error::NotAllowed.into());
+                }
+                let clock = &mut self.clock;
+                self.opened.set_size(stream, size.get(), || clock.now())?;
+                Ok(Answer::SetSize)
+            }
+            Request::LookAt { what } => {
+                let bytes = self.look_at(client, what)?.to_bytes();
+                self.answer_with(client, &bytes)?;
+                Ok(Answer::LookAt)
+            }
+            Request::SetTime { what, time } => {
+                self.set_time(client, what, time)?;
+                Ok(Answer::SetTime)
+            }
+            Request::MakeLink { target, path } => {
+                self.make_link(client, target, path)?;
+                Ok(Answer::MakeLink)
+            }
+            Request::ReadLink { path } => {
+                let target = self.read_link(client, path)?;
+                Ok(Answer::ReadLink { target })
             }
             Request::AdmitTo {
                 program,
@@ -574,7 +669,7 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
                 Ok(Answer::AdmitTo)
             }
             Request::SetFolder { path } => {
-                let place = self.place(client, 0, path, Argument::Word1)?;
+                let place = self.place(client, 0, path, Argument::Word1, AtEnd::Follow)?;
                 place.existing_folder()?;
                 memory::check()?;
                 view_of(&mut self.clients, client)?.set_folder(place);
@@ -594,7 +689,144 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
                     free: space.free,
                 })
             }
+            Request::SpaceAt { path } => {
+                let (place, _) = self.existing(client, path, AtEnd::Follow)?;
+                let space = self.opened.store.space_of(place.part())?;
+                Ok(Answer::SpaceAt {
+                    pages: space.pages,
+                    free: space.free,
+                    place: place.part(),
+                })
+            }
         }
+    }
+
+    /// Follows the only path of a request to something that must exist.
+    ///
+    /// # Errors
+    /// Those of every path, and then those of `look_up`.
+    fn existing(
+        &mut self,
+        client: ProgramNumber,
+        path: u64,
+        at_end: AtEnd,
+    ) -> Result<(Place, Node), Stop> {
+        let place = self.place(client, 0, path, Argument::Word1, at_end)?;
+        let node = place.existing()?;
+        if place.is_file_with_slash() {
+            return Err(NOT_A_FOLDER.into());
+        }
+        Ok((place, node))
+    }
+
+    /// Returns all about a file, folder or link.
+    fn look_at(&mut self, client: ProgramNumber, what: What) -> Result<Details, Stop> {
+        let (node, part, is_writable) = match what {
+            What::Path { length, follow } => {
+                let at_end = at_end(follow);
+                let (place, node) = self.existing(client, length.get(), at_end)?;
+                (node, place.part(), self.is_writable(&place))
+            }
+            What::Stream(stream) => {
+                self.clients.buffer(client)?;
+                self.check_use(client, stream.get())?;
+                let stream = self.opened.stream(stream.get())?;
+                if let Some(file) = stream.on_stick() {
+                    let node = self.look_on_stick(file)?;
+                    let is_writable = self.stick().is_some_and(|stick| stick.is_writable);
+                    (node, Part::Stick, is_writable)
+                } else {
+                    let store = &mut self.opened.store;
+                    let part = store.part_of(stream.file());
+                    let is_writable = part != Part::Main || store.is_writable();
+                    (store.look(stream.file())?, part, is_writable)
+                }
+            }
+        };
+        // Without a view, a program can still use a stream.
+        let view = view_of(&mut self.clients, client);
+        let may_change = view.is_ok_and(|view| view.may_change_in(client, part));
+        Ok(Details {
+            thing: node.thing,
+            size: node.size,
+            time: node.time,
+            number: node.number.get(),
+            place: part,
+            may_change: may_change && is_writable,
+        })
+    }
+
+    /// Changes the time of a file, folder or link.
+    fn set_time(&mut self, client: ProgramNumber, what: What, time: Moment) -> Result<(), Stop> {
+        let number = match what {
+            What::Path { length, follow } => {
+                let at_end = at_end(follow);
+                let (place, node) = self.existing(client, length.get(), at_end)?;
+                self.check_change(client, &place)?;
+                if place.on_stick.is_some() {
+                    return Err(Error::NotAllowed.into());
+                }
+                node.number
+            }
+            What::Stream(stream) => {
+                self.check_use(client, stream.get())?;
+                let stream = self.opened.stream(stream.get())?;
+                if !stream.direction().can_write() || stream.on_stick().is_some() {
+                    return Err(Error::NotAllowed.into());
+                }
+                stream.file()
+            }
+        };
+        self.opened.store.set_time(number, time)?;
+        Ok(())
+    }
+
+    /// Makes a link.
+    fn make_link(&mut self, client: ProgramNumber, target: u64, path: u64) -> Result<(), Stop> {
+        let text = self.target(client, target)?;
+        let place = self.place(client, target, path, Argument::Word2, AtEnd::Stay)?;
+        place.check_link()?;
+        if place.node.is_some() {
+            return Err(Error::AlreadyExists.into());
+        }
+        if place.ends_with_slash {
+            return Err(NOT_A_FOLDER.into());
+        }
+        self.check_change(client, &place)?;
+        if place.on_stick.is_some() {
+            return Err(Error::NotAllowed.into());
+        }
+        let (folder, name) = place.entry()?;
+        let time = self.clock.now();
+        let store = &mut self.opened.store;
+        store.make(folder, name, New::Link(&text), time)?;
+        Ok(())
+    }
+
+    /// Puts the target of a link into the buffer. Returns its length. Of one that is too long for
+    /// programs, only the start is there.
+    fn read_link(&mut self, client: ProgramNumber, path: u64) -> Result<u64, Stop> {
+        let place = self.place(client, 0, path, Argument::Word1, AtEnd::Stay)?;
+        let node = place.existing()?;
+        place.check_link()?;
+        if node.thing != Thing::Link {
+            return Err(NOT_A_LINK.into());
+        }
+        let bytes = self.copy.get_mut(..MAX_PATH).unwrap_or_default();
+        let count = self.opened.store.read(node.number, 0, bytes)?;
+        let target = bytes.get(..count).unwrap_or_default();
+        let written = self.clients.buffer(client)?.write(0, target);
+        written.map_err(|_| Error::Gone)?;
+        Ok(in_64_bits(count))
+    }
+
+    /// Returns how many bytes an open file has.
+    fn size(&mut self, stream: u64) -> Result<u64, Stop> {
+        let stream = self.opened.stream(stream)?;
+        if let Some(file) = stream.on_stick() {
+            return Ok(self.look_on_stick(file)?.size);
+        }
+        Ok(self.opened.store.look(stream.file())?.size)
     }
 
     /// Puts bytes at the start of the buffer of a client. Returns how many.
@@ -608,27 +840,33 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
     }
 
     /// Opens a file. Returns the number of the stream, and the size of the file.
-    fn open(&mut self, client: ProgramNumber, path: u64, how: How) -> Result<(u64, u64), Stop> {
-        let place = self.place(client, 0, path, Argument::Word1)?;
-        if place
-            .node
-            .is_some_and(|node| node.kind == EntryKind::Folder)
-        {
+    fn open(
+        &mut self,
+        client: ProgramNumber,
+        path: u64,
+        how: How,
+        follow: bool,
+    ) -> Result<(u64, u64), Stop> {
+        let (create, empty) = (how.create(), how.empties());
+        // A link counts as something that exists already.
+        let at_end = at_end(follow && create != Create::MustBeNew);
+        let place = self.place(client, 0, path, Argument::Word1, at_end)?;
+        let thing = place.node.map(|node| node.thing);
+        if thing == Some(Thing::Folder) {
             return Err(IS_A_FOLDER.into());
         }
         if place.ends_with_slash {
             return Err(NOT_A_FOLDER.into());
         }
-        let (create, empty) = match how {
-            How::Read => (Create::Never, false),
-            How::Write { create, empty, .. } => (create, empty),
-        };
+        if thing == Some(Thing::Link) && create != Create::MustBeNew {
+            return Err(TOO_MANY_LINKS.into());
+        }
         match (place.node, create) {
             (None, Create::Never) => return Err(Error::NotFound.into()),
             (Some(_), Create::MustBeNew) => return Err(Error::AlreadyExists.into()),
             _ => {}
         }
-        if how.can_write() {
+        if how.can_write() || place.node.is_none() {
             self.check_change(client, &place)?;
         }
         self.users.check_room(client)?;
@@ -650,11 +888,11 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
         }
         let store = &mut self.opened.store;
         let file = match place.node {
-            Some(file) if empty => store.clear(file.number, self.clock.seconds())?,
+            Some(file) if empty => store.clear(file.number, self.clock.now())?,
             Some(file) => file,
             None => {
                 let (folder, name) = place.entry()?;
-                store.make(folder, name, EntryKind::File, self.clock.seconds())?
+                store.make(folder, name, New::File, self.clock.now())?
             }
         };
         let stream = self.opened.open(file, how)?;
@@ -666,14 +904,19 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
     /// Makes sure that a client may change something at this place.
     fn check_change(&mut self, client: ProgramNumber, place: &Place) -> Result<(), Error> {
         let may_change = view_of(&mut self.clients, client)?.may_change(client, place);
-        let is_writable = match &place.on_stick {
-            Some(on_stick) => on_stick.stick.is_writable,
-            // Without a stick, nobody can make `/usb`.
-            None if place.is_usb() => false,
-            None => place.is_programs() || self.opened.store.is_writable(),
-        };
-        let can_change = may_change && is_writable;
+        let can_change = may_change && self.is_writable(place);
         can_change.then_some(()).ok_or(Error::NotAllowed)
+    }
+
+    /// Returns whether anybody can change something at this place.
+    fn is_writable(&self, place: &Place) -> bool {
+        match (&place.on_stick, place.part()) {
+            (Some(on_stick), _) => on_stick.stick.is_writable,
+            // Without a stick, nobody can make `/usb`.
+            (None, Part::Stick) => false,
+            (None, Part::Main) => self.opened.store.is_writable(),
+            (None, Part::Bin | Part::Usr | Part::Tmp) => true,
+        }
     }
 
     /// Makes sure that a client may remove or rename what is at this place.
@@ -698,7 +941,13 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
 
     /// Puts the entries of a folder into the buffer, as many as fit. Returns how many bytes they
     /// have, and whether more follow.
-    fn list(&mut self, client: ProgramNumber, path: u64, after: u64) -> Result<(u64, bool), Stop> {
+    fn list(
+        &mut self,
+        client: ProgramNumber,
+        path: u64,
+        after: u64,
+        form: Form,
+    ) -> Result<(u64, bool), Stop> {
         let folder = self.path(client, 0, path, Argument::Word1)?;
         // A wrong name counts before everything that depends on the path.
         let name = if after == 0 {
@@ -706,56 +955,39 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
         } else {
             self.name(client, path, after)?
         };
-        let place = self.follow(client, &folder)?;
+        let place = self.follow(client, &folder, AtEnd::Follow)?;
         let folder = place.existing_folder()?;
-        if let Some(path) = place.inside() {
-            let path = path.into();
-            let list = self.do_on_stick(Job::List { path, after: name })?;
-            let bytes = self.take_from_stick(client, list.first, MOST_ON_STICK)?;
-            return Ok((in_64_bits(bytes), list.second != 0));
+        if let Some((on_stick, path)) = place.on_stick.as_ref().zip(place.inside()) {
+            let job = Job::List {
+                path: path.into(),
+                after: name,
+            };
+            let list = self.do_on_stick(job)?;
+            return self.list_from_stick(client, on_stick.stick.id, path, list, form);
         }
         // `/usb` comes at its place among the names in `/`.
-        let has_usb = place.path.is_empty() && name.as_str() < usb::NAME && self.stick().is_some();
-        let mut stick = has_usb.then_some(store::Node {
-            number: folder.number,
-            kind: EntryKind::Folder,
+        let has_place = place.path.is_empty() && name.as_str() < usb::NAME;
+        let stick = if has_place { self.stick() } else { None };
+        let mut stick = stick.map(|stick| Node {
+            number: usb::number_of(stick.id.number, ""),
+            thing: Thing::Folder,
             size: 0,
-            time: 0,
+            time: Moment::default(),
         });
 
-        // The buffer of this client can be smaller than the copy.
         let size = self.clients.buffer(client)?.size();
-        let mut rest = self.copy.get_mut(..size).unwrap_or_default();
-        let mut bytes = 0_usize;
-        let mut more = false;
-        let mut add = |name: &str, node: store::Node| {
-            let entry = Entry {
-                name,
-                kind: node.kind,
-                size: node.size,
-                time: node.time,
-            };
-            match entry.write_to(rest) {
-                Some(length) => {
-                    bytes = bytes.saturating_add(length);
-                    let whole = core::mem::take(&mut rest);
-                    rest = whole.get_mut(length..).unwrap_or_default();
-                }
-                None => more = true,
-            }
-            !more
-        };
-        let mut goes_on = true;
+        let rest = self.copy.get_mut(..size).unwrap_or_default();
+        let mut listing = Listing::new(rest, form);
         self.opened.store.list(folder.number, &name, |name, node| {
             if let Some(stick) = stick.take_if(|_| usb::NAME < name) {
-                goes_on = add(usb::NAME, stick);
+                listing.add(usb::NAME, stick);
             }
-            goes_on = goes_on && add(name, node);
-            goes_on
+            listing.add(name, node)
         })?;
-        if let Some(stick) = stick.filter(|_| goes_on) {
-            add(usb::NAME, stick);
+        if let Some(stick) = stick {
+            listing.add(usb::NAME, stick);
         }
+        let (bytes, more) = listing.end();
         let entries = self.copy.get(..bytes).unwrap_or_default();
         let written = self.clients.buffer(client)?.write(0, entries);
         // It always fits. If it did not, the client must not hear that something is there.
@@ -763,9 +995,53 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
         Ok((in_64_bits(bytes), more))
     }
 
+    /// Does the same with what a job has listed in the folder `path` on the stick. They can need
+    /// more room in the buffer of the client than in that of the stick.
+    fn list_from_stick(
+        &mut self,
+        client: ProgramNumber,
+        stick: StickId,
+        path: &str,
+        list: Values,
+        form: Form,
+    ) -> Result<(u64, bool), Stop> {
+        let count = usize::try_from(list.first).ok();
+        let count = count.filter(|count| *count <= MOST_ON_STICK);
+        let count = count.ok_or(DISK_FAILED)?;
+        let buffer = self.clients.buffer(client)?;
+        let (entries, rest) = self
+            .copy
+            .split_at_mut_checked(MOST_ON_STICK)
+            .ok_or(DISK_FAILED)?;
+        let entries = entries.get_mut(..count).unwrap_or_default();
+        self.sticks.as_ref().ok_or(DISK_FAILED)?.copy(entries)?;
+        let size = buffer.size().min(rest.len());
+        let mut listing = Listing::new(rest.get_mut(..size).unwrap_or_default(), form);
+        for entry in Entries::new(entries) {
+            let entry = entry.ok_or(DISK_FAILED)?;
+            let node = Node {
+                number: usb::number_of(stick.number, &usb::join(path, entry.name)),
+                thing: match entry.kind {
+                    EntryKind::File => Thing::File,
+                    EntryKind::Folder => Thing::Folder,
+                },
+                size: entry.size,
+                time: whole_seconds(entry.time),
+            };
+            if !listing.add(entry.name, node) {
+                break;
+            }
+        }
+        let (bytes, more) = listing.end();
+        let written = buffer.write(0, rest.get(..bytes).unwrap_or_default());
+        written.map_err(|_| Error::Gone)?;
+        Ok((in_64_bits(bytes), more || list.second != 0))
+    }
+
     /// Makes a folder.
     fn make_folder(&mut self, client: ProgramNumber, path: u64) -> Result<(), Stop> {
-        let place = self.place(client, 0, path, Argument::Word1)?;
+        let place = self.place(client, 0, path, Argument::Word1, AtEnd::Stay)?;
+        place.check_link()?;
         if place.node.is_some() {
             return Err(Error::AlreadyExists.into());
         }
@@ -775,17 +1051,17 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
             return self.do_on_stick(Job::MakeFolder { path }).map(drop);
         }
         let (folder, name) = place.entry()?;
-        let time = self.clock.seconds();
+        let time = self.clock.now();
         let store = &mut self.opened.store;
-        store.make(folder, name, EntryKind::Folder, time)?;
+        store.make(folder, name, New::Folder, time)?;
         Ok(())
     }
 
-    /// Removes a file or an empty folder.
+    /// Removes a file, a link or an empty folder.
     fn remove(&mut self, client: ProgramNumber, path: u64, kind: EntryKind) -> Result<(), Stop> {
-        let place = self.place(client, 0, path, Argument::Word1)?;
+        let place = self.place(client, 0, path, Argument::Word1, AtEnd::Stay)?;
         let node = place.existing()?;
-        match (kind, node.kind) {
+        match (kind, node.kind()) {
             (EntryKind::File, EntryKind::Folder) => return Err(IS_A_FOLDER.into()),
             (EntryKind::Folder, EntryKind::File) => return Err(NOT_A_FOLDER.into()),
             _ if place.is_file_with_slash() => return Err(NOT_A_FOLDER.into()),
@@ -801,22 +1077,23 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
             return Err(NOT_EMPTY.into());
         }
         let (folder, name) = place.entry()?;
-        store.remove(folder, name, self.clock.seconds())?;
+        store.remove(folder, name, self.clock.now())?;
         Ok(())
     }
 
     /// Gives a file or folder another path.
     fn rename(&mut self, client: ProgramNumber, old: u64, new: u64) -> Result<(), Stop> {
-        let from = self.place(client, 0, old, Argument::Word1)?;
-        let to = self.place(client, old, new, Argument::Word2)?;
+        let from = self.place(client, 0, old, Argument::Word1, AtEnd::Stay)?;
+        let to = self.place(client, old, new, Argument::Word2, AtEnd::Stay)?;
         let moved = from.existing()?;
+        to.check_link()?;
         if from.is_file_with_slash() {
             return Err(NOT_A_FOLDER.into());
         }
         self.check_removal(client, &from)?;
         self.check_change(client, &to)?;
         self.check_closed(&to)?;
-        // Without links, only the same path leads to the same file.
+        // No link is left in these paths, so only the same one leads to the same file.
         if from.path == to.path {
             return self.change_case(&to);
         }
@@ -824,13 +1101,20 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
         if from.on_stick.is_some() != to.on_stick.is_some() {
             return Err(OTHER_PLACE.into());
         }
-        if from.is_programs() != to.is_programs() {
-            return Err(Error::NotAllowed.into());
+        let parts = [from.part(), to.part()];
+        if from.part() != to.part() {
+            let is_kept = parts.contains(&Part::Bin) || parts.contains(&Part::Usr);
+            let error = if is_kept {
+                Error::NotAllowed
+            } else {
+                OTHER_PLACE
+            };
+            return Err(error.into());
         }
         if is_in(&to.path, &from.path) {
             return Err(Error::InvalidArgument(Argument::Word2).into());
         }
-        match (moved.kind, to.node.map(|node| node.kind)) {
+        match (moved.kind(), to.node.map(|node| node.kind())) {
             (EntryKind::File, Some(EntryKind::Folder)) => return Err(IS_A_FOLDER.into()),
             (EntryKind::Folder, Some(EntryKind::File)) => return Err(NOT_A_FOLDER.into()),
             (EntryKind::File, _) if to.ends_with_slash => return Err(NOT_A_FOLDER.into()),
@@ -844,15 +1128,15 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
         }
         let store = &mut self.opened.store;
         if let Some(replaced) = to.node
-            && replaced.kind == EntryKind::Folder
+            && replaced.thing == Thing::Folder
             && !store.is_empty(replaced.number)?
         {
             return Err(NOT_EMPTY.into());
         }
-        if moved.kind == EntryKind::Folder && to.path.len() > from.path.len() {
+        if moved.thing == Thing::Folder && to.path.len() > from.path.len() {
             place::check_inside(store, moved.number, &to.path)?;
         }
-        store.rename(from.entry()?, to.entry()?, self.clock.seconds())?;
+        store.rename(from.entry()?, to.entry()?, self.clock.now())?;
         Ok(())
     }
 
@@ -881,8 +1165,8 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
             return Err(Error::InvalidArgument(Argument::Word1).into());
         }
         let (top, current) = lengths;
-        let place = self.place(client, 0, top, Argument::Word2)?;
-        let current = self.place(client, top, current, Argument::Word3)?;
+        let place = self.place(client, 0, top, Argument::Word2, AtEnd::Follow)?;
+        let current = self.place(client, top, current, Argument::Word3, AtEnd::Follow)?;
         let top = place;
         // If the second one is missing, that counts before a file at the first one.
         current.existing()?;
@@ -894,8 +1178,21 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
             return Err(Error::NotAllowed.into());
         }
         memory::check()?;
-        self.users.let_into(client, program, view)?;
+        let clients = &self.clients;
+        let watch = |program| clients.expect(program);
+        self.users.let_into(client, program, view, watch)?;
         Ok(())
+    }
+
+    /// Ends the watch over programs for which no admission waits any more. The server of the stick
+    /// is watched for another reason.
+    fn stop_expecting(&mut self, idle: Vec<ProgramNumber>) {
+        let sticks = self.sticks.as_ref();
+        for program in idle {
+            if !sticks.is_some_and(|sticks| sticks.is_server(program)) {
+                self.clients.stop_expecting(program);
+            }
+        }
     }
 
     /// Copies the first `count` bytes that a job has read to a client. Returns how many.
@@ -924,14 +1221,14 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
         is_there.then_some(()).ok_or(DISK_FAILED)
     }
 
-    /// Returns the size of an open file on the stick.
-    fn size_on_stick(&mut self, file: &OpenOnStick) -> Result<u64, Stop> {
+    /// Returns what is known about an open file on the stick.
+    fn look_on_stick(&mut self, file: &OpenOnStick) -> Result<Node, Stop> {
         self.check_stick(file)?;
         let path = file.path.clone();
         let found = self.find_on_stick(Job::LookUp { path });
         let found = found.map_err(for_stream)?;
         match found.kind {
-            EntryKind::File => Ok(found.size),
+            EntryKind::File => Ok(found.node(file.stick)),
             EntryKind::Folder => Err(DISK_FAILED.into()),
         }
     }
@@ -943,6 +1240,7 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
         number: u64,
         file: &OpenOnStick,
         most: usize,
+        place: Option<u64>,
     ) -> Result<usize, Stop> {
         let stream = self.opened.stream(number)?;
         if !stream.direction().can_read() {
@@ -950,7 +1248,7 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
         }
         self.check_stick(file)?;
         let most = most.min(MOST_ON_STICK);
-        let position = stream.position();
+        let position = place.unwrap_or(stream.position());
         let read = self.do_on_stick(Job::Read {
             path: file.path.clone(),
             position,
@@ -958,7 +1256,9 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
         });
         let count = read.map_err(for_stream)?.first;
         let count = self.take_from_stick(client, count, most)?;
-        self.opened.set_position(number, behind(position, count));
+        if place.is_none() {
+            self.opened.set_position(number, behind(position, count));
+        }
         Ok(count)
     }
 
@@ -968,6 +1268,7 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
         number: u64,
         file: &OpenOnStick,
         count: usize,
+        place: Option<u64>,
     ) -> Result<usize, Stop> {
         let stream = self.opened.stream(number)?;
         if !stream.direction().can_write() {
@@ -976,23 +1277,26 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
         self.check_stick(file)?;
         // The client sends the rest again.
         let count = count.min(MOST_ON_STICK);
-        let position = stream.position();
+        let position = place.unwrap_or(stream.position());
+        let goes_to_end = place.is_none() && stream.appends();
         // The bytes stay in the buffer of the client until the job begins.
         let written = self.do_on_stick(Job::Write {
             path: file.path.clone(),
-            position: if stream.appends() { END } else { position },
+            position: if goes_to_end { END } else { position },
             count,
         });
         let written = written.map_err(for_stream)?;
         let taken = usize::try_from(written.first).ok();
         let taken = taken.filter(|taken| (1..=count).contains(taken));
         let taken = taken.ok_or(DISK_FAILED)?;
-        let end = if stream.appends() {
-            written.second
-        } else {
-            behind(position, taken)
-        };
-        self.opened.set_position(number, end);
+        if place.is_none() {
+            let end = if goes_to_end {
+                written.second
+            } else {
+                behind(position, taken)
+            };
+            self.opened.set_position(number, end);
+        }
         Ok(taken)
     }
 
@@ -1003,11 +1307,14 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
     }
 
     /// Returns the answer to a client that asks for its buffer. The first ones get a large one, so
-    /// that they can write much at once. It never changes afterwards.
+    /// that they can write much at once, and late ones a small one. It never changes afterwards.
     fn open_buffer(&mut self, client: ProgramNumber) -> Result<Buffer, Error> {
+        if self.clients.count_buffers(SMALL) >= FULL_BUFFERS {
+            return self.clients.open_buffer(client, SMALL);
+        }
         if self.clients.count_buffers(LARGE) < LARGE_BUFFERS {
             match self.clients.open_buffer(client, LARGE) {
-                // A small one can still fit.
+                // A smaller one can still fit.
                 Err(Error::LimitReached | Error::OutOfMemory) => {}
                 answer => return answer,
             }
@@ -1022,13 +1329,59 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
         client: ProgramNumber,
         stream: u64,
         count: u64,
+        place: Option<u64>,
     ) -> Result<usize, Error> {
         let size = self.clients.buffer(client)?.size();
         let count = usize::try_from(count).ok();
         let count = count.filter(|count| (1..=size).contains(count));
         let count = count.ok_or(Error::InvalidArgument(Argument::Word2))?;
+        if place.is_some_and(|place| Position::new(place).is_none()) {
+            return Err(Error::InvalidArgument(Argument::Word3));
+        }
         self.check_use(client, stream)?;
         Ok(count)
+    }
+
+    /// Reads from an open file, at `place` or at the position. Returns how many bytes there are.
+    fn read(
+        &mut self,
+        client: ProgramNumber,
+        stream: u64,
+        most: u64,
+        place: Option<u64>,
+    ) -> Result<u64, Stop> {
+        let most = self.check_count(client, stream, most, place)?;
+        if let Some(file) = self.opened.stream(stream)?.on_stick() {
+            let count = self.read_on_stick(client, stream, file, most, place)?;
+            return Ok(in_64_bits(count));
+        }
+        let bytes = self.copy.get_mut(..most).unwrap_or_default();
+        let count = self.opened.read(stream, place, bytes)?;
+        let bytes = bytes.get(..count).unwrap_or_default();
+        let written = self.clients.buffer(client)?.write(0, bytes);
+        written.map_err(|_| Error::InvalidArgument(Argument::Word2))?;
+        Ok(in_64_bits(count))
+    }
+
+    /// Writes to an open file in the same way. Returns how many bytes it has taken.
+    fn write(
+        &mut self,
+        client: ProgramNumber,
+        stream: u64,
+        count: u64,
+        place: Option<u64>,
+    ) -> Result<u64, Stop> {
+        let count = self.check_count(client, stream, count, place)?;
+        if let Some(file) = self.opened.stream(stream)?.on_stick() {
+            let count = self.write_on_stick(stream, file, count, place)?;
+            return Ok(in_64_bits(count));
+        }
+        let bytes = self.copy.get_mut(..count).unwrap_or_default();
+        let read = self.clients.buffer(client)?.read(0, bytes);
+        read.map_err(|_| Error::InvalidArgument(Argument::Word2))?;
+        let clock = &mut self.clock;
+        let count = self.opened.write(stream, place, bytes, || clock.now())?;
+        Ok(in_64_bits(count))
     }
 
     /// Carries out a request for streams.
@@ -1038,7 +1391,6 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
         request: streams::Request,
     ) -> Result<streams::Answer, Stop> {
         use streams::{Answer, Request};
-        let outside = |_| Error::InvalidArgument(Argument::Word2);
         match request {
             Request::Describe => Ok(Answer::Describe {
                 version: streams::VERSION,
@@ -1049,39 +1401,33 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
                 Ok(Answer::Buffer(buffer))
             }
             Request::Read { stream, most } => {
-                let most = self.check_count(client, stream, most)?;
-                if let Some(file) = self.opened.stream(stream)?.on_stick() {
-                    let count = self.read_on_stick(client, stream, file, most)?;
-                    return Ok(Answer::Read {
-                        count: in_64_bits(count),
-                    });
-                }
-                let bytes = self.copy.get_mut(..most).unwrap_or_default();
-                let count = self.opened.read(stream, bytes)?;
-                let bytes = bytes.get(..count).unwrap_or_default();
-                let buffer = self.clients.buffer(client)?;
-                buffer.write(0, bytes).map_err(outside)?;
-                Ok(Answer::Read {
-                    count: in_64_bits(count),
-                })
+                let count = self.read(client, stream, most, None)?;
+                Ok(Answer::Read { count })
             }
             Request::Write { stream, count } => {
-                let count = self.check_count(client, stream, count)?;
-                if let Some(file) = self.opened.stream(stream)?.on_stick() {
-                    let count = self.write_on_stick(stream, file, count)?;
-                    return Ok(Answer::Write {
-                        count: in_64_bits(count),
-                    });
-                }
-                let bytes = self.copy.get_mut(..count).unwrap_or_default();
-                let buffer = self.clients.buffer(client)?;
-                buffer.read(0, bytes).map_err(outside)?;
-                let clock = &mut self.clock;
-                let count = self.opened.write(stream, bytes, || clock.seconds())?;
-                Ok(Answer::Write {
-                    count: in_64_bits(count),
+                let count = self.write(client, stream, count, None)?;
+                Ok(Answer::Write { count })
+            }
+            // A file never lets anybody wait.
+            Request::ReadNow { stream, most } => {
+                let count = self.read(client, stream, most, None)?;
+                Ok(Answer::ReadNow { count })
+            }
+            Request::WriteNow { stream, count } => {
+                let count = self.write(client, stream, count, None)?;
+                Ok(Answer::WriteNow { count })
+            }
+            Request::Ready { stream, direction } => {
+                self.check_use(client, stream)?;
+                let made_for = self.opened.stream(stream)?.direction();
+                let (ready, _) = split(direction, made_for, |_| true);
+                Ok(Answer::Ready {
+                    ready,
+                    is_gone: false,
                 })
             }
+            // `request` has done what this needs.
+            Request::Listen { .. } => Ok(Answer::Listen),
             Request::Close { stream } => {
                 let opened = &mut self.opened;
                 self.users
@@ -1090,13 +1436,17 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
             }
             Request::Admit { stream, program } => {
                 memory::check()?;
-                self.users.let_in(client, program, stream)?;
+                let clients = &self.clients;
+                let watch = |program| clients.expect(program);
+                self.users.let_in(client, program, stream, watch)?;
                 Ok(Answer::Admit)
             }
             Request::TakeBack { program } => {
                 let opened = &mut self.opened;
-                self.users
+                let idle = self
+                    .users
                     .take_back(client, program, |stream| opened.end(stream));
+                self.stop_expecting(idle);
                 Ok(Answer::TakeBack)
             }
             Request::Kind { stream } => {
@@ -1108,6 +1458,81 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
                 })
             }
         }
+    }
+}
+
+/// Returns what to do with a link at the end of a path, for the requests that can choose.
+const fn at_end(follow: bool) -> AtEnd {
+    if follow { AtEnd::Follow } else { AtEnd::Choose }
+}
+
+/// How entries are written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Form {
+    /// As for `list`, without links.
+    Short,
+    /// As for `entries`.
+    Long,
+}
+
+/// Entries that are put into a buffer.
+struct Listing<'a> {
+    /// The room that is left.
+    rest: &'a mut [u8],
+    /// How they are written.
+    form: Form,
+    /// How many bytes they have so far.
+    bytes: usize,
+    /// Whether one has not fitted. Then none is added any more.
+    is_full: bool,
+}
+
+impl<'a> Listing<'a> {
+    /// Has no entry yet.
+    const fn new(rest: &'a mut [u8], form: Form) -> Self {
+        Self {
+            rest,
+            form,
+            bytes: 0,
+            is_full: false,
+        }
+    }
+
+    /// Adds an entry. Returns whether another one can follow.
+    fn add(&mut self, name: &str, node: Node) -> bool {
+        if self.is_full || (self.form == Form::Short && node.thing == Thing::Link) {
+            return !self.is_full;
+        }
+        let length = match self.form {
+            Form::Short => Entry {
+                name,
+                kind: node.kind(),
+                size: node.size,
+                time: node.time.seconds(),
+            }
+            .write_to(self.rest),
+            Form::Long => LongEntry {
+                name,
+                thing: node.thing,
+                size: node.size,
+                time: node.time,
+                number: node.number.get(),
+            }
+            .write_to(self.rest),
+        };
+        if let Some(length) = length {
+            self.bytes = self.bytes.saturating_add(length);
+            let whole = core::mem::take(&mut self.rest);
+            self.rest = whole.get_mut(length..).unwrap_or_default();
+        } else {
+            self.is_full = true;
+        }
+        !self.is_full
+    }
+
+    /// Returns how many bytes the entries have, and whether one has not fitted.
+    const fn end(self) -> (usize, bool) {
+        (self.bytes, self.is_full)
     }
 }
 
@@ -1168,7 +1593,7 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
             request,
             stick,
             kept: Some(call.keep()?),
-            turn: Turn::default(),
+            turn: core::mem::take(&mut self.turn).wait(),
         });
         if !self.is_busy() {
             self.go_on(call);
@@ -1243,6 +1668,10 @@ impl<K: Clock, C: RootCalls, S: Store> Server for FileServer<K, C, S> {
     ) -> Result<Outcome<AnswerTo<Self::Request>>, Error> {
         let client = call.client();
         self.arrive(client)?;
+        if let Either::Second(streams::Request::Listen { .. }) = request {
+            // There will never be anything to say, so the Notification need not stay.
+            call.try_notification()?;
+        }
         self.turn = Turn::default();
         match self.carry_out(client, request) {
             Ok(answer) => Ok(Outcome::Answer(answer)),
@@ -1259,11 +1688,11 @@ impl<K: Clock, C: RootCalls, S: Store> Server for FileServer<K, C, S> {
             if let Some(sticks) = &mut self.sticks {
                 sticks.hear_of_end(ended);
             }
-            if self.clients.forget_one(ended).is_none() {
-                continue;
-            }
+            // It can also be one that has only been admitted.
+            self.clients.forget_one(ended);
             let opened = &mut self.opened;
-            self.users.forget(ended, |stream| opened.end(stream));
+            let idle = self.users.forget(ended, |stream| opened.end(stream));
+            self.stop_expecting(idle);
             let is_busy = self.is_busy();
             if let Some(kept) = self.queue.leave(ended, is_busy) {
                 // Nobody gets it, but it frees the Reply.

@@ -46,7 +46,10 @@ fn without_a_stick() {
         assert_eq!(init.rename("/home/x", "/usb"), Err(Error::NotAllowed));
         assert_eq!(init.make_folder("/usb/a"), Err(Error::NotFound));
         assert_eq!(init.open("/usb/a", 2 | 8), Err(Error::NotFound));
-        assert_eq!(init.names("/"), Ok(vec!["bin".into(), "home".into()]));
+        assert_eq!(
+            init.names("/"),
+            Ok(["bin", "home", "tmp"].map(String::from).into())
+        );
         // Other names are ordinary ones, also in other places.
         init.make_folder("/USB").unwrap();
         init.make_folder("/home/usb").unwrap();
@@ -61,9 +64,9 @@ fn without_a_stick() {
 fn a_stick_comes_and_goes() {
     let world = World::new();
     let init = world.init();
-    assert_eq!(init.names("/").unwrap().len(), 2);
+    assert_eq!(init.names("/").unwrap().len(), 3);
     world.stick.get().plug(1, usual());
-    assert_eq!(init.names("/").unwrap(), ["bin", "home", "usb"]);
+    assert_eq!(init.names("/").unwrap(), ["bin", "home", "tmp", "usb"]);
     assert_eq!(init.names("/usb").unwrap(), ["Photos", "Readme"]);
     assert_eq!(init.names("/usb/").unwrap(), ["Photos", "Readme"]);
     assert_eq!(init.contents("/usb/Readme").unwrap(), b"read me");
@@ -72,13 +75,13 @@ fn a_stick_comes_and_goes() {
     assert_eq!((kind, size), (2, 0));
     assert_ne!(number, 0);
     // The entry in `/` is a folder like the others.
-    let (items, more) = init.list_once("/", "home").unwrap();
+    let (items, more) = init.list_once("/", "tmp").unwrap();
     assert!(!more);
     assert_eq!((items.len(), items[0].kind, items[0].size), (1, 2, 0));
-    assert_eq!(init.names("/").unwrap(), ["bin", "home", "usb"]);
+    assert_eq!(init.names("/").unwrap(), ["bin", "home", "tmp", "usb"]);
     assert_eq!(init.list_once("/", "usb").unwrap().0, []);
     world.stick.get().pull();
-    assert_eq!(init.names("/").unwrap(), ["bin", "home"]);
+    assert_eq!(init.names("/").unwrap(), ["bin", "home", "tmp"]);
     assert_eq!(init.names("/usb"), Err(Error::NotFound));
     world.stick.get().plug(2, Tree::default());
     assert_eq!(init.names("/usb").unwrap(), Vec::<String>::new());
@@ -132,7 +135,7 @@ fn a_server_that_comes_late() {
     world.offer();
     for _ in 0..3 {
         assert_eq!(init.look_up("/usb"), Err(Error::NotFound));
-        assert_eq!(init.names("/").unwrap(), ["bin", "home"]);
+        assert_eq!(init.names("/").unwrap(), ["bin", "home", "tmp"]);
     }
     world.stick.get().is_full.set(false);
     let requests = world.stick.get().requests.get();
@@ -143,7 +146,7 @@ fn a_server_that_comes_late() {
         requests,
         "nobody has named `/usb`"
     );
-    assert_eq!(init.names("/").unwrap(), ["bin", "home", "usb"]);
+    assert_eq!(init.names("/").unwrap(), ["bin", "home", "tmp", "usb"]);
     assert_eq!(init.contents("/usb/Readme").unwrap(), b"read me");
 }
 

@@ -7,7 +7,7 @@ A disk can lose its power at any moment. This page says how [the file server](..
 ## The parts
 
 ```text
- requests ──► FileServer ──► Joined ──┬─► RamFiles      /bin
+ requests ──► FileServer ──► Joined ──┬─► Ram           /bin, /usr and /tmp, each by itself
                                       └─► DiskFiles     everything else
                                               │
                                           RedoxFS       which blocks make a file
@@ -19,7 +19,7 @@ A disk can lose its power at any moment. This page says how [the file server](..
 
 | Part | Decides |
 |---|---|
-| `Joined` | Whether a file is in RAM or on the disk. Bit 63 of its number says it |
+| `Joined` | In which part a file is: on the disk, or in one of the three in RAM. Its number says it: bit 63 for RAM, and bits 60 and 61 for the part |
 | `DiskFiles` | What is one change, and what happens after a failure |
 | `CachedDisk` | When to flush, and what is begun at the same time. It keeps blocks that it has read or written |
 | `DiskService` | Which requests go to [`disk`](../spec/disk.md), and connects again after its end |
@@ -96,6 +96,13 @@ For the same reason, the first `flush` of a new `files` can fail: the old one ca
 If such a read fails, nobody hears of it. When a program wants these blocks, the server reads them once more.
 
 **What is on its way must not mix with writes.** The disk carries out requests in any order. So before the server writes a block, it finishes every read of the same block, and the other way round. A read that was begun before a write is therefore in the cache before it, and never replaces the new bytes there.
+
+## Links, times and sizes
+
+- **RedoxFS knows links,** and Linux can read those that Hyle makes. The target lies in the block with the time, where a file has its contents if it is short. So a link costs one block. `DiskFiles` never follows one: the server does that for all parts in the same way, because a link on the disk can lead to `/tmp`.
+- **Making a link is one change,** with its name and its target. So nobody finds a link without a target after a power cut.
+- **A file that gets longer** has zeros written only up to the end of its last record. The records behind that do not exist, and are read as zeros.
+- **A file that gets shorter** gives back its records behind the new end. Old bytes can stay in the last record. They are never read, and if the file gets longer again, they are overwritten with zeros first.
 
 ## What else can go wrong
 

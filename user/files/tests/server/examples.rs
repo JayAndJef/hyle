@@ -33,13 +33,16 @@ fn the_example_of_the_page_about_files_works() {
     assert_eq!((kind, size, time), (1, 6, START));
     assert_eq!(program.kind(stream), Ok((FOR_WRITING, number)));
     program.put(b"/");
-    assert_eq!(program.ask(LIST, &[1, 0]), Ok([43, 0, 0, 0]));
-    let items = items(&program.get(43));
+    assert_eq!(program.ask(LIST, &[1, 0]), Ok([64, 0, 0, 0]));
+    let items = items(&program.get(64));
     let found: Vec<_> = items
         .iter()
         .map(|item| (&item.name[..], item.kind))
         .collect();
-    assert_eq!(found, [(&b"bin"[..], 2), (&b"home"[..], 2)]);
+    assert_eq!(
+        found,
+        [(&b"bin"[..], 2), (&b"home"[..], 2), (&b"tmp"[..], 2)]
+    );
 }
 
 /// The table in "What a program sees".

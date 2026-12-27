@@ -4,7 +4,8 @@ use alloc::string::String;
 
 use abi::SlotName;
 use protocol::files::{
-    self, DISK_FAILED, EntryKind, FULL, How, IS_A_FOLDER, NOT_A_FOLDER, NOT_EMPTY, TOO_FAR,
+    self, DISK_FAILED, EntryKind, FULL, How, IS_A_FOLDER, Moment, NOT_A_FOLDER, NOT_EMPTY, TOO_FAR,
+    Thing,
 };
 use protocol::stick::{self, Answer, BUFFER_PAGES, DATA, Outcome, Request, SECOND};
 use protocol::{Argument, Error, Failure, Name, ProgramNumber, programs};
@@ -162,14 +163,23 @@ pub(crate) struct Found {
     pub(crate) time: u64,
 }
 
+/// Returns the time of something on a stick, which has only whole seconds. Later than programs can
+/// know counts as 0.
+pub(crate) fn whole_seconds(seconds: u64) -> Moment {
+    Moment::new(seconds, 0).unwrap_or_default()
+}
+
 impl Found {
     /// Returns what the server needs to know about it.
     pub(crate) fn node(&self, stick: StickId) -> Node {
         Node {
             number: number_of(stick.number, &self.path),
-            kind: self.kind,
+            thing: match self.kind {
+                EntryKind::File => Thing::File,
+                EntryKind::Folder => Thing::Folder,
+            },
             size: self.size,
-            time: self.time,
+            time: whole_seconds(self.time),
         }
     }
 }
@@ -333,13 +343,15 @@ impl<C: RootCalls> StickService<C> {
 
     /// Says that a program has ended. If it is the server, its stick is gone.
     pub(crate) fn hear_of_end(&mut self, ended: ProgramNumber) {
-        if self
-            .server
-            .as_ref()
-            .is_some_and(|server| server.number == ended)
-        {
+        if self.is_server(ended) {
             self.disconnect();
         }
+    }
+
+    /// Returns whether this program is the server to which there is a connection.
+    pub(crate) fn is_server(&self, program: ProgramNumber) -> bool {
+        let server = self.server.as_ref();
+        server.is_some_and(|server| server.number == program)
     }
 
     /// Understands what a job says that has looked for a path.

@@ -142,7 +142,7 @@ fn errors_of_open() {
     let world = World::with(usual());
     let init = world.init();
     let reader = world.child(2, &init, "/", "/usb", 1);
-    for how in [0, 4, 8, 1 | 4, 1 | 8, 1 | 16, 2 | 32, 64 | 1] {
+    for how in [0, 4, 8, 64, 1 | 4, 1 | 16, 2 | 32, 1 | 4 | 8, 128 | 1] {
         // "`how` has an unknown bit, […]" counts before the path.
         assert_eq!(
             init.ask_now(OPEN, &[init.put(b"/usb/no/x"), how]),
@@ -150,6 +150,9 @@ fn errors_of_open() {
             "{how}"
         );
     }
+    // There are no links here, so 64 changes nothing.
+    assert_eq!(init.open("/usb/no/x", 1 | 64), Err(Error::NotFound));
+    assert_eq!(init.open("/usb/photos", 1 | 64), Err(IS_A_FOLDER));
     assert_eq!(init.open("/usb/no/x", 3 | 8), Err(Error::NotFound));
     assert_eq!(init.open("/usb/Readme/x", 3 | 8), Err(NOT_A_FOLDER));
     assert_eq!(init.open("/usb/photos", 1), Err(IS_A_FOLDER));
@@ -177,12 +180,32 @@ fn errors_of_open() {
     );
 }
 
-/// "The caller is a user of 32 streams: `LimitReached`." Then no file was made or emptied.
+/// 8 in `how` needs no 2. "The caller may not change something here, and `how` has 2, or the file
+/// would have to be made: `NotAllowed`."
+#[test]
+fn a_file_can_be_made_only_to_be_read() {
+    let world = World::with(usual());
+    let init = world.init();
+    let reader = world.child(2, &init, "/", "/usb", 1);
+    let (stream, size) = init.open("/usb/new", 1 | 8).unwrap();
+    assert_eq!((size, init.read(stream, 1).unwrap()), (0, Vec::new()));
+    assert_eq!(init.write(stream, b"x"), Err(Error::NotAllowed));
+    assert_eq!(init.look_up("/usb/new").unwrap()[..2], [1, 0]);
+    let (stream, _) = init.open("/usb/README", 1 | 8).unwrap();
+    assert_eq!(init.read(stream, 9).unwrap(), b"read me");
+    let again = init.open("/usb/new", 1 | 8 | 32);
+    assert_eq!(again, Err(Error::AlreadyExists));
+    assert_eq!(reader.open("newer", 1 | 8), Err(Error::NotAllowed));
+    assert_eq!(reader.open("new", 1 | 8 | 32), Err(Error::AlreadyExists));
+    assert!(reader.open("readme", 1 | 8).is_ok());
+}
+
+/// "The caller is a user of 64 streams: `LimitReached`." Then no file was made or emptied.
 #[test]
 fn too_many_streams() {
     let world = World::with(usual());
     let init = world.init();
-    let streams: Vec<_> = (0..32)
+    let streams: Vec<_> = (0..64)
         .map(|_| init.open("/usb/Readme", 1).unwrap().0)
         .collect();
     assert_eq!(init.open("/usb/new", 3 | 8), Err(Error::LimitReached));

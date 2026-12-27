@@ -5,6 +5,7 @@
 //! |---|---|
 //! | `clients` to `views` | The whole suite in `tests/server` once more. See there |
 //! | `opening` | Which disks the server uses, and what it says about others |
+//! | `kept` | What a disk keeps of links, times and sizes, and links that Linux has made |
 //! | `names` | Names that the library would lose, and how it stores them |
 //! | `failures` | A disk that fails, ends and comes back, and one that is full |
 //! | `cuts` | Power cuts at any moment, also after failures |
@@ -20,22 +21,32 @@
 mod clients;
 #[path = "../server/common.rs"]
 mod common;
+#[path = "../server/details.rs"]
+mod details;
 #[path = "../server/examples.rs"]
 mod examples;
 #[path = "../server/folders.rs"]
 mod folders;
 #[path = "../server/junk.rs"]
 mod junk;
+#[path = "../server/links.rs"]
+mod links;
 #[path = "../server/model.rs"]
 mod model;
 #[path = "../server/open.rs"]
 mod open;
 #[path = "../server/paths.rs"]
 mod paths;
+#[path = "../server/places.rs"]
+mod places;
+#[path = "../server/positions.rs"]
+mod positions;
 #[path = "../server/programs.rs"]
 mod programs;
 #[path = "../server/random.rs"]
 mod random;
+#[path = "../server/ready.rs"]
+mod ready;
 #[path = "../../src/bin/redox_disk.rs"]
 mod redox_disk;
 #[path = "../server/streams.rs"]
@@ -46,6 +57,7 @@ mod views;
 mod check;
 mod cuts;
 mod failures;
+mod kept;
 mod names;
 mod opening;
 mod paper;

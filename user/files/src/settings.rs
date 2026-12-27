@@ -2,14 +2,16 @@
 
 use protocol::files::DEFAULT_LIMIT;
 
-/// How many Pages the folders take that always exist: the top of the tree, `/bin` and `/home`.
-const FIRST_FOLDERS: u64 = 3;
+/// How many Pages the folders take that always exist and count: the top of the tree and `/home`.
+const FIRST_FOLDERS: u64 = 2;
 
 /// The settings of the server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// How many Pages there are for files in RAM.
     pub limit: u64,
+    /// How many Pages `/tmp` has.
+    pub tmp: u64,
     /// Whether the server uses the disk.
     pub disk: bool,
 }
@@ -18,6 +20,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             limit: DEFAULT_LIMIT,
+            tmp: DEFAULT_LIMIT,
             disk: false,
         }
     }
@@ -61,6 +64,11 @@ impl Settings {
                     Some(limit) if limit >= FIRST_FOLDERS => settings.limit = limit,
                     _ => report(word, Mistake::WrongValue),
                 },
+                Some(("tmp", value)) => match number(value) {
+                    // The folder itself takes one.
+                    Some(tmp) if tmp > 0 => settings.tmp = tmp,
+                    _ => report(word, Mistake::WrongValue),
+                },
                 Some(("disk", "yes")) => settings.disk = true,
                 Some(("disk", "no")) => settings.disk = false,
                 Some(("disk", _)) => report(word, Mistake::WrongValue),
@@ -85,10 +93,11 @@ mod tests {
 
     #[test]
     fn a_wrong_value_changes_nothing() {
-        let limits = ["", "-1", "+9", "9 ", "0x10", "2", "18446744073709551616"];
+        let limits = ["", "-1", "+9", "9 ", "0x10", "1", "18446744073709551616"];
         let limits = limits.map(|value| std::format!("limit={value}"));
+        let rooms = ["", "0", "-1", "9 "].map(|value| std::format!("tmp={value}"));
         let disks = ["", "Yes", "1", "yes "].map(|value| std::format!("disk={value}"));
-        for word in limits.into_iter().chain(disks) {
+        for word in limits.into_iter().chain(disks).chain(rooms) {
             let mut mistakes = Vec::new();
             let settings = Settings::read([&*word], |_, mistake| mistakes.push(mistake));
             assert_eq!(settings, Settings::default(), "{word}");
@@ -104,8 +113,9 @@ mod tests {
             assert_eq!(settings, Settings::default(), "{word}");
             assert_eq!(mistakes, [Mistake::Unknown], "{word}");
         }
-        let settings = Settings::read(["limit=3", "limit=9"], |word, _| panic!("{word}"));
-        assert_eq!(settings.limit, 9);
+        let words = ["limit=2", "limit=9", "tmp=1"];
+        let settings = Settings::read(words, |word, _| panic!("{word}"));
+        assert_eq!((settings.limit, settings.tmp), (9, 1));
         let settings = Settings::read(["disk=yes", "disk=no"], |word, _| panic!("{word}"));
         assert!(!settings.disk);
     }

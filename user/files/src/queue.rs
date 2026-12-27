@@ -28,6 +28,17 @@ impl From<Error> for Stop {
     }
 }
 
+/// Where a path of a request has led.
+#[derive(Clone, Debug)]
+pub(crate) struct Led {
+    /// The path in the request.
+    pub(crate) text: String,
+    /// The path from the top of the tree on.
+    pub(crate) path: String,
+    /// Whether the way has ended with `/`.
+    pub(crate) ends_with_slash: bool,
+}
+
 /// What the server knows while it carries out a request.
 ///
 /// A request that needs the stick is carried out from its start again after each job. It goes on
@@ -45,6 +56,12 @@ pub(crate) struct Turn {
     texts: Vec<String>,
     /// How many of them it has used since its last start.
     used_texts: usize,
+    /// Where its paths have led, in the same order.
+    led: Vec<Led>,
+    /// How many of them it has used since its last start.
+    used_led: usize,
+    /// The same from before it had to wait for its turn.
+    earlier: Vec<Led>,
 }
 
 impl Turn {
@@ -52,6 +69,7 @@ impl Turn {
     pub(crate) const fn start(&mut self) {
         self.used = 0;
         self.used_texts = 0;
+        self.used_led = 0;
     }
 
     /// Returns whether no job of the request has a result yet.
@@ -75,8 +93,38 @@ impl Turn {
         self.used_texts = self.used_texts.saturating_add(1);
     }
 
+    /// Returns where the next path has led, if the request has followed it before. `text` is the path
+    /// in the request.
+    ///
+    /// Each path is followed only once. Somebody could change a link on the way meanwhile, and the
+    /// request would ask for other jobs. From before its turn, a path counts only if the program
+    /// has not put another one into its buffer.
+    pub(crate) fn led(&mut self, text: &str) -> Option<Led> {
+        let index = self.used_led;
+        if index == self.led.len() {
+            let earlier = self.earlier.get(index).filter(|led| led.text == text)?;
+            self.led.push(earlier.clone());
+        }
+        self.used_led = index.saturating_add(1);
+        self.led.get(index).cloned()
+    }
+
+    /// Notes where a path has led.
+    pub(crate) fn add_led(&mut self, led: Led) {
+        self.led.push(led);
+        self.used_led = self.used_led.saturating_add(1);
+    }
+
+    /// Returns what stays while the request waits for its turn: only where its paths have led.
+    pub(crate) fn wait(self) -> Self {
+        Self {
+            earlier: self.led,
+            ..Self::default()
+        }
+    }
+
     /// Returns the result of the next job. A request always asks for the same jobs in the same
-    /// order: its texts stay the same, and no other request can change the stick meanwhile.
+    /// order: its paths stay the same, and no other request can change the stick meanwhile.
     ///
     /// # Errors
     /// - [`Stop::Job`] if this job has not been done yet.
