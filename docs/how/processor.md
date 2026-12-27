@@ -2,7 +2,7 @@
 
 Hyle uses one processor, so only one program runs at a time. The kernel divides the time into **periods** of 100 ms. Each server and each shell has a **share:** a part of every period on which it can count.
 
-In the picture, the upper bar shows the shares that are built in, on a computer without USB. With a USB controller, each shell has 11.7 ms, the drivers for USB have 2 together, and `stick` has 1.2. The lower one shows an example, worked out from the rules and not measured: three programs compute without end in terminal 1, and one in terminal 2. Look at the first 25 ms of it. The "7 others" are `log`, `clock`, `keyboard`, `pipes`, `init`, `pci` and `power`.
+In the picture, the upper bar shows the shares that are built in, on a computer without USB and without a network card. With a USB controller, the drivers for USB have 2 ms together, and `stick` has 1.2. With a network card, `random`, `net` and `virtio-net` have 3.2 together. Either of the two leaves 11.7 ms for each shell, and both leave 10.9. The lower one shows an example, worked out from the rules and not measured: three programs compute without end in terminal 1, and one in terminal 2. Look at the first 25 ms of it. The "7 others" are `log`, `clock`, `keyboard`, `pipes`, `init`, `pci` and `power`.
 
 ![The upper bar divides 100 ms: each shell has 12.5 ms, each terminal 2.5 ms, files 7, disk 6, screen 6, the root program 5, seven others together 15, and 1 is free. In the lower bar, the two terminals use up their 12.5 ms each in the first 25 ms, and take turns in the other 75 ms.](../pictures/processor.svg)
 

@@ -10,6 +10,7 @@
 mod disk;
 mod home_stick;
 mod kernel;
+mod network;
 mod nvme;
 mod search;
 mod settings;
@@ -19,6 +20,7 @@ mod usb;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::sync::Mutex;
 
 use archive::Archive;
 use files::FileServer;
@@ -113,6 +115,17 @@ struct Notes {
     /// Programs that end while `stick-disk` runs: after how many thousandths of a second, which
     /// one, and with which code.
     ends_in_search: Vec<(u64, String, u64)>,
+    /// What the driver of the network card does.
+    card: network::Behaviour,
+    /// Each run of it.
+    card_runs: Vec<network::Run>,
+    /// Programs that end as soon as they run: which one, and with which code.
+    ends_at_once: Vec<(String, u64)>,
+    /// Programs that end while the network card is reset: after how many thousandths of a second,
+    /// which one, and with which code.
+    ends_in_reset: Vec<(u64, String, u64)>,
+    /// When each program was there for the first time.
+    seen: BTreeMap<ProgramNumber, u64>,
     /// The time zone of the present clock server.
     zone: Option<i16>,
     /// The file with the settings of the user, for each new file server.
@@ -346,7 +359,9 @@ impl Server for PciOnPaper {
             pci::Request::Area { place, number } => {
                 assert!(notes.devices.iter().any(|device| device.place == place));
                 assert!(!notes.drivers.contains_key(&place), "a driver uses it");
-                if let Some((address, size)) = usb::area(&notes.devices, place, number) {
+                let own = usb::area(&notes.devices, place, number)
+                    .or_else(|| network::area(&notes.devices, place, number));
+                if let Some((address, size)) = own {
                     return Ok(Outcome::Answer(pci::Answer::Area { address, size }));
                 }
                 // Areas 0 and 2 lie in one Page, and area 4 ends in the middle of one.
@@ -639,6 +654,14 @@ impl World {
         if is_broken {
             return self.end(name, PANICKED);
         }
+        let code = {
+            let mut notes = self.notes.borrow_mut();
+            let index = notes.ends_at_once.iter().position(|(one, _)| one == name);
+            index.map(|index| notes.ends_at_once.remove(index).1)
+        };
+        if let Some(code) = code {
+            return self.end(name, code);
+        }
         let notes = self.notes.clone();
         if name == "disk" && self.words("disk").0.contains(&"reset=yes".to_owned()) {
             if notes.borrow().reset_hangs {
@@ -697,6 +720,7 @@ impl World {
                 Box::new(StandIn::new(CheckedFiles(server.unwrap(), self.clone())))
             }
             _ if name.starts_with("usb/") => return self.run_usb(name, number),
+            "virtio-net" => return self.run_card(number),
             _ if name.starts_with("terminal/") => {
                 Box::new(StandIn::new(TerminalOnPaper(notes, number.get())))
             }
@@ -789,6 +813,7 @@ impl World {
         }
         self.check_time();
         self.check_usb();
+        self.check_card();
         // Whoever draws a terminal or controls it is the right one.
         self.clone().settle(1);
         let notes = self.notes.borrow();
@@ -825,6 +850,7 @@ impl System for World {
 
     fn settle(&mut self, priority: u64) {
         let running = self.running();
+        self.note_new(&running);
         // The network does not notice when the root program stops somebody.
         let mut awake = self.awake.borrow().clone();
         for number in &awake {
@@ -859,6 +885,9 @@ impl System for World {
         *self.awake.borrow_mut() = awake;
         if priority_of(Program::Stick) >= priority {
             self.go_on_with_stick_disk();
+        }
+        if priority_of(Program::VirtioNet) >= priority {
+            self.go_on_with_card();
         }
     }
 
@@ -912,8 +941,21 @@ fn archive(missing: &str) -> Archive<'static> {
     archive_with(missing, None)
 }
 
-/// Does the same, with a file `system.conf`.
+/// Does the same, with a file `system.conf`. Each archive stays in memory until all tests have ended,
+/// so there is only one of each kind.
 fn archive_with(missing: &str, system: Option<&str>) -> Archive<'static> {
+    /// The missing file, and the contents of `system.conf`.
+    type Kind = (String, Option<String>);
+    static KNOWN: Mutex<BTreeMap<Kind, &[u8]>> = Mutex::new(BTreeMap::new());
+    let kind = (missing.to_owned(), system.map(str::to_owned));
+    let mut known = KNOWN.lock().unwrap();
+    let bytes = known
+        .entry(kind)
+        .or_insert_with(|| archive_bytes(missing, system));
+    Archive::new(bytes).unwrap()
+}
+
+fn archive_bytes(missing: &str, system: Option<&str>) -> &'static [u8] {
     let program = elf();
     let mut files: Vec<(String, &[u8])> = Vec::new();
     for name in [
@@ -932,6 +974,9 @@ fn archive_with(missing: &str, system: Option<&str>) -> Archive<'static> {
         "usb",
         "stick",
         "stick-disk",
+        "random",
+        "net",
+        "virtio-net",
     ] {
         if name != missing {
             files.push((name.to_owned(), &program));
@@ -945,7 +990,7 @@ fn archive_with(missing: &str, system: Option<&str>) -> Archive<'static> {
     let start = room.as_ptr().align_offset(PAGE);
     let room = &mut room[start..start + size];
     archive::write(&files, room).unwrap();
-    Archive::new(room).unwrap()
+    room
 }
 
 fn screen() -> Screen {

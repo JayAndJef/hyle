@@ -120,7 +120,7 @@ fn another_share_of_the_time() {
         ("usb.time = 0", 1, 20),
         // More than 920 together, so no amount of the file counts.
         ("usb.time = 21", 1, 20),
-        ("usb.time = 60\nshell.time = 107", 3, 20),
+        ("usb.time = 60\nshell.time = 99", 3, 20),
     ] {
         let started = Setup::good(count).conf(conf).start();
         for name in names(count) {
