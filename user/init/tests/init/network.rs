@@ -123,7 +123,12 @@ impl World {
                 let (_, name, code) = self.notes.borrow_mut().ends_in_reset.remove(index);
                 self.end(&name, code);
             } else if is_over {
-                return self.end_card(code);
+                self.end_card(code);
+                let other = self.notes.borrow_mut().ends_after_card_reset.take();
+                if let Some(other) = other {
+                    self.end(other, PANICKED);
+                }
+                return;
             } else {
                 return;
             }
@@ -648,6 +653,71 @@ fn a_failed_reset_is_the_last_one() {
             assert_eq!(network(&world), ["net", "random"]);
             assert_eq!(story(&world), "serve, back, reset, back");
         }
+    }
+}
+
+/// "That stays so if `pci` ends at the same moment", also if there never is another one.
+#[test]
+fn a_failed_reset_is_the_last_one_also_without_pci() {
+    for is_limited in [false, true] {
+        for broken in [0, u32::MAX] {
+            let world = computer(1, is_limited);
+            let mut init = usb::start_with(&world, archive(""));
+            {
+                let mut notes = world.notes.borrow_mut();
+                notes.may_lack_disk = broken > 0;
+                notes.broken = BTreeMap::from([("pci".to_owned(), broken)]);
+                notes.card.reset = Some(1);
+                notes.ends_after_card_reset = Some("pci");
+            }
+            end(&world, &mut init, "virtio-net", 1);
+            assert_eq!(network(&world), ["net", "random"]);
+            let had = log(&world).matches("cannot be reset").count();
+            assert_eq!(had, 1, "{}", log(&world));
+            world.notes.borrow_mut().card.reset = None;
+            if broken == 0 {
+                // The next `pci` has switched it off.
+                assert_eq!(story(&world), "serve, back, reset, back");
+                end(&world, &mut init, "pci", PANICKED);
+                assert_eq!(story(&world), "serve, back, reset, back");
+            }
+            assert_eq!(network(&world), ["net", "random"]);
+        }
+    }
+
+    // After a reset that has worked, the driver starts again.
+    let (world, mut init) = start(1);
+    world.notes.borrow_mut().ends_after_card_reset = Some("pci");
+    end(&world, &mut init, "virtio-net", 1);
+    assert_eq!(network(&world), NAMES);
+    assert!(!log(&world).contains("cannot be reset"));
+}
+
+/// "After the last crash of `virtio-net`, there is no further reset […], and the RAM of the driver
+/// stays unused." For the three, every end but the code 2 of two of them is a crash.
+#[test]
+fn after_the_last_crash_there_is_no_reset() {
+    for is_limited in [false, true] {
+        let world = computer(1, is_limited);
+        let mut init = usb::start_with(&world, archive(""));
+        for code in [0, 1, 3, PANICKED, 0] {
+            end_now(&world, "virtio-net", code);
+            react(&world, &mut init);
+        }
+        assert_eq!(network(&world), ["net", "random"]);
+        let again = ", back, reset, back, serve".repeat(4);
+        assert_eq!(story(&world), format!("serve{again}"));
+        let all = drivers(&world);
+        assert_eq!(freed(&world), all[..all.len() - 1]);
+    }
+    for (name, codes) in [("net", [0, 1, 2, 3, 2]), ("random", [0, 1, 3, PANICKED, 0])] {
+        let (world, mut init) = start(1);
+        for code in codes {
+            assert_eq!(network(&world), NAMES, "{name}");
+            end_now(&world, name, code);
+            react(&world, &mut init);
+        }
+        assert_eq!(usb::count(&world, &format!("ERROR {name} {TOO_OFTEN}")), 1);
     }
 }
 

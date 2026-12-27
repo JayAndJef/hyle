@@ -354,12 +354,16 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
     pub fn step(&mut self) {
         loop {
             self.look_who_has_ended();
+            self.end_card();
             self.interrupt_reset();
             self.has_lost = false;
             // `init` itself asks the last two. This also fails if anybody else has ended meanwhile.
             let has_failed = self.start_all() || !self.await_all(&[Program::Log, Program::Clock]);
             self.set_zone();
             self.write_messages();
+            if !has_failed {
+                self.take_back_rest();
+            }
             // Everything else runs, so nobody has to wait for this.
             if !has_failed && !self.wait_for_network() {
                 return;

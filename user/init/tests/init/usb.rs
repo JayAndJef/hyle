@@ -736,6 +736,40 @@ fn a_failed_reset_is_the_last_one_also_without_the_disk() {
     assert!(world.running().contains_key("disk"));
 }
 
+/// "That stays so if `pci` ends at the same moment", but the next `pci` still switches it off.
+#[test]
+fn a_failed_reset_is_the_last_one_also_without_pci() {
+    for is_limited in [false, true] {
+        let world = computer(2, is_limited);
+        let mut init = start_with(&world, archive(""));
+        let reset = Act::Exit(1);
+        behave(&world, 1, Behaviour { reset, ..GOOD });
+        world.notes.borrow_mut().ends_with_usb_reset = Some("pci");
+        end_driver(&world, &mut init, "usb/1", 1);
+        assert_eq!(drivers(&world), ["usb/2"]);
+        assert_eq!(story(&world, 1), "serve, back, reset, back");
+        let log = world.notes.borrow().log.clone();
+        assert_eq!(log.matches("cannot be reset").count(), 1, "{log}");
+        behave(&world, 1, GOOD);
+        for name in ["pci", "disk"] {
+            world.time.set(world.time.get() + 60_000);
+            world.end(name, PANICKED);
+            init.step();
+            world.check(&init);
+            assert_eq!(drivers(&world), ["usb/2"]);
+            assert_eq!(story(&world, 1), "serve, back, reset, back");
+        }
+    }
+
+    // A reset that has worked is no end. It is tried again, because nobody has taken the controller
+    // back.
+    let (world, mut init) = start(2);
+    world.notes.borrow_mut().ends_with_usb_reset = Some("pci");
+    end_driver(&world, &mut init, "usb/1", 1);
+    assert_eq!(drivers(&world), ["usb/1", "usb/2"]);
+    assert!(!world.notes.borrow().log.contains("cannot be reset"));
+}
+
 /// Without a disk, there is nothing to wait for.
 #[test]
 fn a_reset_works_also_without_a_disk() {

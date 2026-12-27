@@ -334,8 +334,7 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
                  again{ram}"
             ));
             self.give_up(program);
-            // Only so that it is off. Nothing else can be done if this fails.
-            let _ = self.take_back(place);
+            self.take_back_for_good(place);
             return Ok(false);
         }
         self.take_back(place)?;

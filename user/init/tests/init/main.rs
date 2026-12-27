@@ -125,6 +125,8 @@ struct Notes {
     /// Programs that end while the network card is reset: after how many thousandths of a second,
     /// which one, and with which code.
     ends_in_reset: Vec<(u64, String, u64)>,
+    /// This one ends right after the next reset of the network card.
+    ends_after_card_reset: Option<&'static str>,
     /// When each program was there for the first time.
     seen: BTreeMap<ProgramNumber, u64>,
     /// The time zone of the present clock server.
