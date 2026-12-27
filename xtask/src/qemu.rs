@@ -8,6 +8,8 @@ use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use archive::Contents;
+
 use crate::Result;
 use crate::real_disk::PARTITION;
 use crate::run::{
@@ -125,6 +127,10 @@ pub enum Image {
     /// The same with [`PROBE`] in `/bin`, with ways to make a terminal and the driver of the disk
     /// crash, and with one to let a terminal compute without end.
     SystemWithProbe,
+    /// The whole system with the Unix programs in `/usr`, which `cargo xtask unix` has built.
+    SystemWithUnix,
+    /// The same with the tests of the C library in `/usr/bin`, which begin with `posix-`.
+    SystemWithUnixTests,
 }
 
 impl Image {
@@ -138,6 +144,8 @@ impl Image {
             Self::SystemTest => "hyle-system-test",
             Self::System => "hyle",
             Self::SystemWithProbe => "hyle-probe",
+            Self::SystemWithUnix => "hyle-unix",
+            Self::SystemWithUnixTests => "hyle-unix-tests",
         }
     }
 
@@ -145,7 +153,11 @@ impl Image {
     const fn first_program(self) -> (&'static str, &'static str) {
         match self {
             Self::Ktest(program) => (KTEST, program),
-            Self::SystemTest | Self::System | Self::SystemWithProbe => (ROOT, ROOT),
+            Self::SystemTest
+            | Self::System
+            | Self::SystemWithProbe
+            | Self::SystemWithUnix
+            | Self::SystemWithUnixTests => (ROOT, ROOT),
         }
     }
 
@@ -166,6 +178,8 @@ impl Image {
             // needs, so that this does not take too long.
             (Self::SystemTest, _) => "160M",
             (Self::System | Self::SystemWithProbe, _) => "512M",
+            // The files of `/usr` are in RAM twice.
+            (Self::SystemWithUnix | Self::SystemWithUnixTests, _) => "1G",
         }
     }
 
@@ -185,7 +199,11 @@ impl Image {
                 registers,
                 has_log_server: false,
             },
-            Self::SystemTest | Self::System | Self::SystemWithProbe => Expected {
+            Self::SystemTest
+            | Self::System
+            | Self::SystemWithProbe
+            | Self::SystemWithUnix
+            | Self::SystemWithUnixTests => Expected {
                 code: None,
                 start: INIT_PASSED,
                 end: INIT_PASSED.to_owned(),
@@ -959,21 +977,31 @@ fn serial_log() -> Result<PathBuf> {
 ///
 /// # Errors
 /// Fails if something cannot be built or started, or if another VM of ours is running.
-pub fn open_window(firmware: Firmware, build: Build, iommu: Iommu, devices: Devices) -> Result {
+pub fn open_window(
+    image: Image,
+    firmware: Firmware,
+    build: Build,
+    iommu: Iommu,
+    devices: Devices,
+) -> Result {
     let _lock = lock()?;
     let iso = if devices.is_nvme {
         let line = format!("disk.partition = {PARTITION}\n");
-        let files = build_files_with(Image::System, build, &line)?;
-        make_iso(&format!("hyle-nvme-{}", build.name()), &files, "")?
+        let files = build_files_with(image, build, &line)?;
+        make_iso(
+            &format!("{}-nvme-{}", image.name(), build.name()),
+            &files,
+            "",
+        )?
     } else {
-        build_iso(Image::System, build)?
+        build_iso(image, build)?
     };
     let cpu = if has_kvm() { Cpu::Host } else { Cpu::Max };
     let mut qemu = memory_limited(QEMU);
     qemu.args(["-M", &iommu.machine(PC, cpu)])
         .args(cpu.arguments())
         .args(iommu.arguments())
-        .args(["-m", Image::System.ram(cpu)])
+        .args(["-m", image.ram(cpu)])
         .args(["-name", "Hyle"])
         .args(["-serial", "stdio"])
         .arg("-cdrom")
@@ -1492,7 +1520,8 @@ fn memory_limited(program: &str) -> Command {
 fn files_for_ktest() -> Result<Vec<u8>> {
     // 251 does not divide 4,096, so no two Pages of this file are the same.
     let numbers: Vec<u8> = (0..251).cycle().take(10_000).collect();
-    write_archive(&[("hello", b"Hello, Hyle!"), ("numbers", &numbers)])
+    let hello: &[u8] = b"Hello, Hyle!";
+    write_archive(&[("hello", hello), ("numbers", &numbers)])
 }
 
 /// The files in the archive of the system test: their names there, and those of the programs.
@@ -1568,15 +1597,23 @@ fn files_for_system(image: Image, built: &Path, more_settings: &str) -> Result<V
         file.extend_from_slice(more_settings.as_bytes());
         files.push(("system.conf", file));
     }
-    let files: Vec<(&str, &[u8])> = files
+    let unix = match image {
+        Image::SystemWithUnix => crate::unix::files(false)?,
+        Image::SystemWithUnixTests => crate::unix::files(true)?,
+        _ => Vec::new(),
+    };
+    let unix = unix
         .iter()
-        .map(|(name, file)| (*name, &file[..]))
-        .collect();
+        .map(|(name, one)| (name.as_str(), one.contents()));
+    let files = files
+        .iter()
+        .map(|(name, file)| (*name, Contents::File(file)));
+    let files: Vec<(&str, Contents<'_>)> = files.chain(unix).collect();
     write_archive(&files)
 }
 
 /// Puts files into an archive.
-fn write_archive(files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
+fn write_archive<'a, C: Copy + Into<Contents<'a>>>(files: &[(&'a str, C)]) -> Result<Vec<u8>> {
     let fail = |e| format!("cannot write the archive: {e:?}");
     let mut archive = vec![0; archive::size(files).map_err(fail)?];
     archive::write(files, &mut archive).map_err(fail)?;
@@ -1671,7 +1708,7 @@ impl Built {
     /// # Errors
     /// Fails if the archive cannot be written.
     pub fn without_init(mut self) -> Result<Self> {
-        self.archive = write_archive(&[])?;
+        self.archive = write_archive::<Contents<'_>>(&[])?;
         Ok(self)
     }
 

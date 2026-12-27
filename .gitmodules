@@ -1,0 +1,4 @@
+[submodule "ports/musl/src"]
+	path = ports/musl/src
+	url = https://git.musl-libc.org/git/musl
+	shallow = true
