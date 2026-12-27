@@ -347,8 +347,8 @@ fn thirty_programs_wait() {
         for (stream, flow) in open_many(owner, count) {
             let child = world.program(100 + programs.len() as u64);
             world.set_creator(child.number, owner.number);
-            let admit = [stream, child.number, 0, 0];
-            owner.ask(crate::world::ADMIT, admit).unwrap();
+            let words = [stream, child.number, 0, 0];
+            owner.ask(crate::world::ADMIT, words).unwrap();
             child.buffer();
             programs.push((child, stream, flow));
         }
