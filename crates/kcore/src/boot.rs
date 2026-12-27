@@ -9,9 +9,9 @@ use crate::mem::Window;
 
 /// Why the kernel cannot boot into the first program.
 ///
-/// The first group is about the list of memory that the bootloader gives the kernel,
-/// the second about the file of the first program, and the third about the tables of
-/// the firmware.
+/// The first group is about the list of memory that the bootloader gives the kernel, and
+/// the second about the tables of the firmware. What is wrong with the file of the first
+/// program says the crate `elf`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootError {
     /// A block of RAM or of other memory reaches past the last 64-bit address. The
@@ -33,48 +33,6 @@ pub enum BootError {
     /// The addresses that belong to devices would have more than 128 gaps between
     /// them. The bootloader's list of memory has too many entries.
     TooManyGaps,
-
-    /// The file does not start with the four bytes that mark an ELF file. It is
-    /// not a program, or it is damaged.
-    NotElf,
-    /// The file ends before its headers or one of its segments do. It was
-    /// probably cut short, so build or copy it again.
-    CutShort,
-    /// The program is for a 32-bit processor. Build it for `x86_64`.
-    Not64Bit,
-    /// The program is for a processor that stores the highest byte of a number
-    /// first. Build it for `x86_64`.
-    NotLittleEndian,
-    /// The program is for another kind of processor. Build it for `x86_64`.
-    WrongProcessor,
-    /// The file has a version of the ELF format other than 1, the only one there
-    /// is. It is damaged.
-    UnknownVersion,
-    /// The program has no fixed addresses: it is a library, an unlinked object
-    /// file, or a program that can run anywhere. Link it with fixed addresses,
-    /// for example with `-C relocation-model=static`.
-    NotFixedAddress,
-    /// The entries of the segment table do not have 56 bytes. The file is
-    /// damaged.
-    WrongEntrySize,
-    /// A segment has more bytes in the file than it has in RAM. The file is
-    /// damaged.
-    SegmentTooSmall,
-    /// A segment does not start at a multiple of 4,096. Align the sections in the
-    /// program's linker script.
-    SegmentNotAligned,
-    /// A segment does not lie between `0x1000` and `0x7fff_0000_0000`. Change the
-    /// start address in the program's linker script.
-    SegmentOutOfRange,
-    /// Two segments have bytes in the same 4 KiB, which can have only one kind of
-    /// access. Align the sections in the program's linker script.
-    SegmentsOverlap,
-    /// A segment is both writable and executable. Separate code and variables in
-    /// the program's linker script.
-    WritableAndExecutable,
-    /// The first instruction does not lie in an executable segment. Check the
-    /// entry point in the program's linker script.
-    EntryNotExecutable,
 
     /// A table of the firmware does not start with the letters for its kind. The
     /// address that led to it is wrong, or the table is damaged.

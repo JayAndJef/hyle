@@ -1,7 +1,7 @@
 //! Starts `init`, the only program that the root program reads from the archive itself.
 
 use archive::Archive;
-use kcore::elf::{Program, Segment};
+use elf::{Program, Segment};
 use protocol::memory::Place as Target;
 use protocol::memory::{
     ARCHIVE_START, Access, Address, DeviceRange, Limit, MAX_PAGES, Pages, Range, Request,

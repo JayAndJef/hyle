@@ -2,7 +2,8 @@
 name = "abi"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+# It becomes a part of every C program, so it must not ask anything of their authors.
+license = "MIT"
 publish.workspace = true
 
 [lints]

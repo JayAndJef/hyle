@@ -1,0 +1,13 @@
+[package]
+name = "elf"
+version.workspace = true
+edition.workspace = true
+# It becomes a part of every C program, so it must not ask anything of their authors.
+license = "MIT"
+publish.workspace = true
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

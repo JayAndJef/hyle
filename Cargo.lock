@@ -377,6 +377,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "elf"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "endian-num"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -580,6 +587,7 @@ name = "kernel"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "elf",
  "kcore",
  "limine",
 ]
@@ -981,7 +989,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "archive",
- "kcore",
+ "elf",
  "proptest",
  "protocol",
  "root",
@@ -993,7 +1001,7 @@ name = "runtime"
 version = "0.1.0"
 dependencies = [
  "abi",
- "kcore",
+ "elf",
  "proptest",
  "protocol",
  "runtime",

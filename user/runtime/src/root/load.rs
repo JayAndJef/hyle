@@ -1,7 +1,6 @@
 //! Starting a program from its file.
 
-use kcore::boot::BootError;
-use kcore::elf::{Program, Segment};
+use elf::{Damage, Program, Segment};
 use protocol::memory::{Access, Address, Limit, MAP_END, MAP_START, PAGE_SIZE, PROGRAM_PAGES};
 use protocol::programs::{Permission, Priority, StartAddress};
 use protocol::start_page::{self, Descriptor, Streams, UnixStart, write_unix};
@@ -62,7 +61,7 @@ pub struct Loaded {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartError {
     /// The file is not a complete ELF file for this computer, or breaks a rule for programs.
-    Damaged(BootError),
+    Damaged(Damage),
     /// Its segment table has more than [`MAX_ENTRIES`] entries.
     TooManyEntries,
     /// It wants memory where a program cannot have any.
