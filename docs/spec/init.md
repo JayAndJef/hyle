@@ -135,7 +135,7 @@ In all other cases, `usb` gets `disks=no`, or no such word, which means the same
 
 `init` asks `pci` for a device of the maker `0x1af4` with the model `0x1041` or `0x1000`, which is a network card of a virtual computer. It uses the first one, and the log says if there are others. If `system.conf` has `network = no`, or the archive lacks one of the files `random`, `net` and `virtio-net`, it uses none.
 
-**If there is no network, the log says why,** in one line at the start:
+**If `init` starts no network, the log says why,** in one line at the start. If `pci` or the screen is missing, only the log lines about those say it:
 
 | Why | The line of `init` |
 |---|---|
