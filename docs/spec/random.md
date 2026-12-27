@@ -15,7 +15,7 @@ What holds for all servers is in [The protocol for servers](protocol.md).
 3. The source is **good** if it has delivered all 64, no two are equal, and none is 0 or has all bits set. In real noise, two equal ones are so rare that nobody will ever see it.
 4. The first state is the SHA-256 of these numbers and the counter of the processor.
 
-**Without a good source, `random` writes the reason to the log and ends with the code 2.** Then `init` [leaves the network off](init.md#network-cards). That also goes for a later start after a crash. The counter never counts as a source of its own: an attacker could guess it.
+**Without a good source, `random` writes the reason to the log and ends with the code 2.** Then `init` [leaves the network off](init.md#network-cards), and Unix programs [run without random numbers](unix.md#what-a-program-finds). That also goes for a later start after a crash. The counter never counts as a source of its own: an attacker could guess it.
 
 For each request:
 
@@ -40,7 +40,7 @@ There is no `buffer`, no operation waits, and the protocol has no errors of its 
 
 Nobody else gets the same bytes. On [some processors of Intel](untrusted-programs.md), another program could see what the generator has delivered last. The answers stay secret even then, unless it sees all of the first 64 numbers. If a word of the request is not 0, the answer is `InvalidArgument` with 0.
 
-**Who may use it:** whoever may connect to the name `random`. Today that is `net` alone. Asking tells nobody anything about others, so later every program can have it.
+**Who may use it:** whoever may connect to the name `random`. That is `net`, the shells, and the [Unix programs](unix.md) that a shell starts. Asking tells nobody anything about others.
 
 ## Example
 

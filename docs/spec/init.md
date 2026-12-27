@@ -25,8 +25,8 @@ In this order, each with the [ports, interrupts and memory](process-server.md#gi
 | [`keyboard`](keyboard.md) | 56 | 30 | `log` | Ports 0x60 to 0x64, interrupt 1 |
 | [`screen`](screen.md) | 54 | 60 | `log`, `keyboard` | The memory of the screen |
 | [`terminal`](terminal.md), four times | 50 | 25 each | `log`, `screen` | |
-| [`shell`](shell.md), four times | 40 | 109 each | `log`, `files`, `clock`, `pipes`, `power`, `network`, `network-listen`, its terminal | |
-| [`random`](random.md), if there is a [network card](#network-cards) | 57 | 2 | `log` | |
+| [`shell`](shell.md), four times | 40 | 109 each | `log`, `files`, `clock`, `pipes`, `power`, `random`, `network`, `network-listen`, its terminal | |
+| [`random`](random.md), if there is a [network card](#network-cards) or the archive has `usr/` | 57 | 2 | `log` | |
 | [`net`](network.md), the same | 53 | 20 | `log`, `clock`, `random` | |
 | [`virtio-net`](network-cards.md#virtio-net), if there is a network card | 52 | 10 | `log`, `clock`, `pci`, `network-cards` | The registers of the card, interrupt 137, the card itself |
 
@@ -36,8 +36,8 @@ In this order, each with the [ports, interrupts and memory](process-server.md#gi
 - **As soon as `log` offers its service,** and before it starts anything else, `init` writes [the lines of the kernel](process-server.md#kernel_text) there. Each one begins with `kernel: ` instead of `hyle: `, or in front of any other beginning. A line with more than 100 characters goes on in a new one, with `kernel: ` too. After a crash of `log`, `init` does the same for the new one.
 - **If nothing limits a device,** `init` writes to the log that its driver must be trusted like the kernel.
 - **Before a terminal runs,** `init` calls [`give`](screen.md#give) for it.
-- **Before a shell runs,** `init` calls [`control`](terminal.md#control) at its terminal, and [`admit_to`](files.md#admit_to) for the whole tree with the current folder `/home`. It also gives it [`inspect`](process-server.md#looking-at-other-programs).
-- `/bin` holds every file of the archive whose name starts with `bin/`. If there is no folder `/home`, `init` makes one. If that fails, because the disk is full or can only be read, the shells begin in `/`.
+- **Before a shell runs,** `init` calls [`control`](terminal.md#control) at its terminal, and [`admit_to`](files.md#admit_to) for the whole tree with the current folder `/home`. It also gives it [`inspect`](process-server.md#looking-at-other-programs) and [`copies`](copies.md#the-permission).
+- `/bin` holds every file of the archive whose name starts with `bin/`, and `/usr` every one with `usr/`. If the archive has none of the second kind, `init` makes no `/usr`. If there is not enough RAM for all files of `/usr`, `init` makes none of them, and says so in the log. If there is no folder `/home`, `init` makes one. If that fails, because the disk is full or can only be read, the shells begin in `/`.
 - A program gets the name in the table for lists. The terminals and shells have their number behind it, such as `shell/1`.
 - **Without a screen,** `init` writes that to the log. It then starts neither `keyboard`, `stick`, `usb` nor `screen`, terminals or shells, and nothing for the network.
 

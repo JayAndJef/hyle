@@ -15,14 +15,15 @@ This page lists every function, macro and variable that POSIX describes in its i
 | Functions | | |
 |---|---|---|
 | `fork`, `_Fork` | Different | [Memory counts at once](unix.md#programs) |
-| `execl`, `execle`, `execlp`, `execv`, `execve`, `execvp`, `fexecve` | Different | [The mark for untrusted files](unix.md#programs) |
-| `posix_spawn`, `posix_spawnp`, `posix_spawnattr_destroy`, `posix_spawnattr_getflags`, `posix_spawnattr_getpgroup`, `posix_spawnattr_getsigdefault`, `posix_spawnattr_getsigmask`, `posix_spawnattr_init`, `posix_spawnattr_setflags`, `posix_spawnattr_setpgroup`, `posix_spawnattr_setsigdefault`, `posix_spawnattr_setsigmask`, `posix_spawn_file_actions_addclose`, `posix_spawn_file_actions_adddup2`, `posix_spawn_file_actions_addopen`, `posix_spawn_file_actions_destroy`, `posix_spawn_file_actions_init`, `posix_spawn_file_actions_addchdir`, `posix_spawn_file_actions_addfchdir` | As in POSIX | `POSIX_SPAWN_SETSID` fails with `EPERM` |
+| `execl`, `execle`, `execlp`, `execv`, `execve`, `execvp`, `fexecve` | Different | [The mark for untrusted files](unix.md#programs). `execlp`, `execvp` and `posix_spawnp` start `/bin/sh` for a file that is no program, as POSIX wants. `musl` alone does not |
+| `posix_spawn`, `posix_spawnp`, `posix_spawnattr_destroy`, `posix_spawnattr_getflags`, `posix_spawnattr_getpgroup`, `posix_spawnattr_getsigdefault`, `posix_spawnattr_getsigmask`, `posix_spawnattr_init`, `posix_spawnattr_setflags`, `posix_spawnattr_setpgroup`, `posix_spawnattr_setsigdefault`, `posix_spawnattr_setsigmask`, `posix_spawn_file_actions_addclose`, `posix_spawn_file_actions_adddup2`, `posix_spawn_file_actions_addopen`, `posix_spawn_file_actions_destroy`, `posix_spawn_file_actions_init`, `posix_spawn_file_actions_addchdir`, `posix_spawn_file_actions_addfchdir` | As in POSIX | `POSIX_SPAWN_SETSID` fails with `EPERM`. Hyle replaces `posix_spawn` of `musl`, and adds the last two names |
 | `posix_spawnattr_getschedparam`, `posix_spawnattr_getschedpolicy`, `posix_spawnattr_setschedparam`, `posix_spawnattr_setschedpolicy` | Missing | `ENOSYS` |
 | `wait`, `waitid`, `waitpid` | Different | Nothing stops or goes on |
 | `_exit`, `_Exit`, `exit`, `quick_exit` | Different | All that the program has started ends too |
 | `abort`, `assert`, `at_quick_exit`, `atexit` | As in POSIX |  |
 | `system`, `popen`, `pclose` | As in POSIX | With `/bin/sh` |
-| `getpid`, `getppid`, `getpgid`, `getpgrp`, `getsid`, `setpgid` | As in POSIX | The number of the session is that of the first program in the pot |
+| `getpid`, `getppid`, `getpgid`, `getpgrp`, `getsid` | As in POSIX | The number of the session is that of the first program in the pot. For programs of other sessions, `ESRCH` |
+| `setpgid` | Different | Works also for a child that has called `exec` already, where POSIX has `EACCES` |
 | `setsid` | Missing | `EPERM` |
 | `nice`, `getpriority`, `setpriority` | Different | The value is always 0. Setting 0 works, everything else fails with `EPERM` |
 | `getrlimit` | Different | Fixed: 256 descriptors, the size of the stack, the limit of the pot for `RLIMIT_AS`, and otherwise no limit |
@@ -37,7 +38,7 @@ This page lists every function, macro and variable that POSIX describes in its i
 
 | Functions | | |
 |---|---|---|
-| `kill`, `killpg`, `raise` | Different | Not for signals that stop or continue. `ESRCH` outside of the session |
+| `kill`, `killpg`, `raise` | Different | Not for signals that stop. `ESRCH` outside of the session |
 | `sigaction`, `signal` | Different | [When a handler runs](unix.md#signals) |
 | `sigprocmask`, `sigpending`, `sigsuspend`, `pause`, `siglongjmp`, `sigsetjmp` | As in POSIX |  |
 | `sigtimedwait`, `sigwait`, `sigwaitinfo` | Different | `si_pid` is 0, apart from `SIGCHLD` |
@@ -45,7 +46,7 @@ This page lists every function, macro and variable that POSIX describes in its i
 | `sigqueue` | Missing | `ENOSYS` |
 | `sigaddset`, `sigdelset`, `sigemptyset`, `sigfillset`, `sigismember`, `psiginfo`, `psignal` | As in POSIX | They ask nobody |
 | `sig2str`, `str2sig` | As in POSIX | `musl` lacks them, so Hyle adds them |
-| `alarm` | As in POSIX |  |
+| `alarm` | Different | [`SIGALRM` comes only in certain functions](unix.md#signals) |
 | `timer_create`, `timer_delete`, `timer_getoverrun`, `timer_gettime`, `timer_settime` | Missing | `ENOSYS`. Later with Threads |
 
 ## Descriptors
@@ -60,16 +61,16 @@ This page lists every function, macro and variable that POSIX describes in its i
 | `lockf` | Missing | `ENOLCK` |
 | `read`, `readv`, `write`, `writev` | As in POSIX |  |
 | `pread`, `pwrite` | As in POSIX |  |
-| `lseek` | As in POSIX | `SEEK_HOLE` and `SEEK_DATA` treat the whole file as data |
+| `lseek` | As in POSIX | A `write` far behind the end fills the gap, as for `ftruncate`. `SEEK_HOLE` and `SEEK_DATA` treat the whole file as data |
 | `pipe`, `pipe2` | As in POSIX | `ENFILE` if there are 128 pipes in Hyle |
 | `poll`, `ppoll`, `pselect`, `select` | As in POSIX | Files are always ready. `FD_SETSIZE` is 1,024 |
 | `FD_CLR`, `FD_ISSET`, `FD_SET`, `FD_ZERO` | As in POSIX | They ask nobody |
 | `fsync`, `fdatasync`, `sync` | As in POSIX | There is nothing left to do |
 | `posix_fadvise` | As in POSIX | Success without effect, which POSIX allows |
-| `posix_fallocate` | Missing | `EOPNOTSUPP` |
-| `ftruncate`, `truncate` | As in POSIX | A file grows by at most 1 MiB at once: otherwise `EFBIG` |
+| `posix_fallocate` | Missing | `ENOTSUP` |
+| `ftruncate`, `truncate` | As in POSIX | A long gap is written in steps of 1 MiB, so it takes time and room |
 | `isatty`, `ttyname`, `ttyname_r`, `ctermid` | As in POSIX | The name is `/dev/tty` |
-| `posix_devctl` | Missing | `ENOSYS` |
+| `posix_devctl` | Missing | Not declared |
 
 ## Files and folders
 
@@ -77,8 +78,8 @@ This page lists every function, macro and variable that POSIX describes in its i
 
 | Functions | | |
 |---|---|---|
-| `stat`, `lstat`, `fstat`, `fstatat` | Different | [Fixed owner and rights](unix.md#users-and-rights). Only one time. `st_nlink` is 1, and 2 for a folder |
-| `access`, `faccessat` | Different | Looks whether the program may change the place |
+| `stat`, `lstat`, `fstat`, `fstatat` | Different | [Fixed owner and rights](unix.md#users-and-rights). Only one time. `st_nlink` is always 1. [Things that are no files](unix.md#descriptors-and-files) |
+| `access`, `faccessat` | Different | Looks whether the program may change the place. `EROFS` in `/bin` and `/usr` |
 | `chmod`, `fchmod`, `fchmodat` | Different | [See there](unix.md#users-and-rights) |
 | `chown`, `fchown`, `fchownat`, `lchown` | Different | [See there](unix.md#users-and-rights) |
 | `umask` | Different | Has no effect |
@@ -103,8 +104,8 @@ This page lists every function, macro and variable that POSIX describes in its i
 | `getuid`, `geteuid`, `getgid`, `getegid`, `getresuid`, `getresgid`, `getgroups` | Different | Always 1000. There are no further groups |
 | `setuid`, `seteuid`, `setgid`, `setegid`, `setreuid`, `setregid`, `setresuid`, `setresgid` | Different | Success with 1000, otherwise `EPERM` |
 | `getpwnam`, `getpwnam_r`, `getpwuid`, `getpwuid_r`, `getpwent`, `setpwent`, `endpwent`, `getgrnam`, `getgrnam_r`, `getgrgid`, `getgrgid_r`, `getgrent`, `setgrent`, `endgrent` | As in POSIX | From `/usr/etc/passwd` and `/usr/etc/group` |
-| `getlogin`, `getlogin_r` | Different | `user` |
-| `getutxent`, `getutxid`, `getutxline`, `pututxline`, `setutxent`, `endutxent` | Missing | There are no entries. `pututxline` fails with `EPERM` |
+| `getlogin`, `getlogin_r` | Different | What `LOGNAME` says |
+| `getutxent`, `getutxid`, `getutxline`, `pututxline`, `setutxent`, `endutxent` | Missing | There are no entries, and all of them return a null pointer |
 
 ## Memory
 
@@ -113,7 +114,7 @@ This page lists every function, macro and variable that POSIX describes in its i
 | Functions | | |
 |---|---|---|
 | `mmap`, `munmap` | Different | [See there](unix.md#memory) |
-| `mprotect` | Different | Only from `PROT_NONE` to something else |
+| `mprotect` | Different | Only from `PROT_NONE` to something else. `ENOMEM` at the limit, otherwise `ENOTSUP` |
 | `msync` | As in POSIX | There is nothing left to do |
 | `mlock`, `mlockall`, `munlock`, `munlockall` | As in POSIX | All memory is always in RAM. `MCL_ONFAULT` and similar change nothing |
 | `posix_madvise` | As in POSIX | Success without effect |
@@ -133,7 +134,7 @@ This page lists every function, macro and variable that POSIX describes in its i
 | `tcdrain`, `tcflush` | As in POSIX |  |
 | `tcflow`, `tcsendbreak` | Different | Success without effect |
 | `cfgetispeed`, `cfgetospeed`, `cfsetispeed`, `cfsetospeed` | As in POSIX | They ask nobody |
-| `posix_openpt`, `grantpt`, `unlockpt`, `ptsname`, `ptsname_r` | Missing | `posix_openpt` fails with `ENOSYS`, and the others with `EBADF` |
+| `posix_openpt`, `grantpt`, `unlockpt`, `ptsname`, `ptsname_r` | Missing | `posix_openpt` fails with `ENOSYS`, so nobody can have a descriptor for the others |
 
 ## Time
 
@@ -173,7 +174,7 @@ This page lists every function, macro and variable that POSIX describes in its i
 
 ## Threads and the network
 
-**All of these come with M17.** Until then, they are missing. `pthread_create`, `thrd_create` and all that begin with `aio_` or `lio_` fail with `EAGAIN`, and `socket` and `socketpair` with `EAFNOSUPPORT`. What needs neither a second Thread nor a socket works already as in POSIX, such as `pthread_mutex_lock`, `pthread_once`, `pthread_self` and `htons`.
+**All of these come with M17.** Until then, they are missing. `pthread_create`, `aio_read`, `aio_write`, `aio_fsync` and `lio_listio` fail with `EAGAIN`, `thrd_create` with `thrd_nomem`, `sem_open` with `ENOSYS`, and `socket` and `socketpair` with `EAFNOSUPPORT`. What needs neither a second Thread nor a socket works already as in POSIX, such as `pthread_mutex_lock`, `pthread_once`, `pthread_self` and `htons`.
 
 **Threads:** `call_once`, `cnd_broadcast`, `cnd_destroy`, `cnd_init`, `cnd_signal`, `cnd_timedwait`, `cnd_wait`, `mtx_destroy`, `mtx_init`, `mtx_lock`, `mtx_timedlock`, `mtx_trylock`, `mtx_unlock`, `pthread_atfork`, `pthread_attr_destroy`, `pthread_attr_getdetachstate`, `pthread_attr_getguardsize`, `pthread_attr_getinheritsched`, `pthread_attr_getschedparam`, `pthread_attr_getschedpolicy`, `pthread_attr_getscope`, `pthread_attr_getstack`, `pthread_attr_getstacksize`, `pthread_attr_init`, `pthread_attr_setdetachstate`, `pthread_attr_setguardsize`, `pthread_attr_setinheritsched`, `pthread_attr_setschedparam`, `pthread_attr_setschedpolicy`, `pthread_attr_setscope`, `pthread_attr_setstack`, `pthread_attr_setstacksize`, `pthread_barrier_destroy`, `pthread_barrier_init`, `pthread_barrier_wait`, `pthread_barrierattr_destroy`, `pthread_barrierattr_getpshared`, `pthread_barrierattr_init`, `pthread_barrierattr_setpshared`, `pthread_cancel`, `pthread_cleanup_pop`, `pthread_cleanup_push`, `pthread_cond_broadcast`, `pthread_cond_clockwait`, `pthread_cond_destroy`, `pthread_cond_init`, `pthread_cond_signal`, `pthread_cond_timedwait`, `pthread_cond_wait`, `pthread_condattr_destroy`, `pthread_condattr_getclock`, `pthread_condattr_getpshared`, `pthread_condattr_init`, `pthread_condattr_setclock`, `pthread_condattr_setpshared`, `pthread_create`, `pthread_detach`, `pthread_equal`, `pthread_exit`, `pthread_getcpuclockid`, `pthread_getschedparam`, `pthread_getspecific`, `pthread_join`, `pthread_key_create`, `pthread_key_delete`, `pthread_kill`, `pthread_mutex_clocklock`, `pthread_mutex_consistent`, `pthread_mutex_destroy`, `pthread_mutex_getprioceiling`, `pthread_mutex_init`, `pthread_mutex_lock`, `pthread_mutex_setprioceiling`, `pthread_mutex_timedlock`, `pthread_mutex_trylock`, `pthread_mutex_unlock`, `pthread_mutexattr_destroy`, `pthread_mutexattr_getprioceiling`, `pthread_mutexattr_getprotocol`, `pthread_mutexattr_getpshared`, `pthread_mutexattr_getrobust`, `pthread_mutexattr_gettype`, `pthread_mutexattr_init`, `pthread_mutexattr_setprioceiling`, `pthread_mutexattr_setprotocol`, `pthread_mutexattr_setpshared`, `pthread_mutexattr_setrobust`, `pthread_mutexattr_settype`, `pthread_once`, `pthread_rwlock_clockrdlock`, `pthread_rwlock_clockwrlock`, `pthread_rwlock_destroy`, `pthread_rwlock_init`, `pthread_rwlock_rdlock`, `pthread_rwlock_timedrdlock`, `pthread_rwlock_timedwrlock`, `pthread_rwlock_tryrdlock`, `pthread_rwlock_trywrlock`, `pthread_rwlock_unlock`, `pthread_rwlock_wrlock`, `pthread_rwlockattr_destroy`, `pthread_rwlockattr_getpshared`, `pthread_rwlockattr_init`, `pthread_rwlockattr_setpshared`, `pthread_self`, `pthread_setcancelstate`, `pthread_setcanceltype`, `pthread_setschedparam`, `pthread_setschedprio`, `pthread_setspecific`, `pthread_sigmask`, `pthread_spin_destroy`, `pthread_spin_init`, `pthread_spin_lock`, `pthread_spin_trylock`, `pthread_spin_unlock`, `pthread_testcancel`, `sem_clockwait`, `sem_close`, `sem_destroy`, `sem_getvalue`, `sem_init`, `sem_open`, `sem_post`, `sem_timedwait`, `sem_trywait`, `sem_unlink`, `sem_wait`, `thrd_create`, `thrd_current`, `thrd_detach`, `thrd_equal`, `thrd_exit`, `thrd_join`, `thrd_sleep`, `thrd_yield`, `tss_create`, `tss_delete`, `tss_get`, `tss_set`
 
@@ -233,6 +234,9 @@ These ask nobody, or only through functions above. They are as in POSIX, because
 |---|---|
 | `getlocalename_l`, `wcslcat`, `wcslcpy`, and the functions with `gettext` that end in `_l` | Missing: they are not declared, so a program that uses them cannot be compiled |
 | `pthread_cond_clockwait`, `pthread_mutex_clocklock`, `pthread_rwlock_clockrdlock`, `pthread_rwlock_clockwrlock`, `sem_clockwait` | The same |
+| `O_CLOFORK`, `FD_CLOFORK`, `F_DUPFD_CLOFORK` | The same. They are new in POSIX 2024 |
+| `getentropy` for more than 256 bytes | `EIO` instead of `EINVAL` |
+| `sysconf`, `pathconf` and the constants in `unistd.h` and `limits.h` | Hyle changes them, so that what is missing here is −1, and [the limits](unix.md#limits) are right |
 | `setlocale` | Accepts every name, and always means `C.UTF-8`, apart from `C` and `POSIX` |
 | `crypt`, `encrypt` and `setkey` | Work, but the methods are old. Do not use them for new passwords |
 
@@ -244,7 +248,7 @@ What the servers answer becomes one of these numbers in `errno`. Where a functio
 |---|---|
 | `InvalidArgument` | `EINVAL`. For a path that is too long, `ENAMETOOLONG` |
 | `NotFound` | `ENOENT` for a path, `EBADF` for a stream, `ESRCH` for a program |
-| `NotAllowed` | `EACCES` for a path, `EBADF` for a stream that is not for reading or writing. `EROFS` for changes in `/bin` and `/usr` |
+| `NotAllowed` | `EACCES` for a path, `EBADF` for a stream that is not for reading or writing, `EPERM` for a program |
 | `AlreadyExists` | `EEXIST` |
 | `LimitReached` | `EMFILE` for streams, `EAGAIN` for programs, `ENOMEM` for memory. Otherwise `EAGAIN` |
 | `OutOfMemory` | `ENOMEM` |
@@ -260,5 +264,19 @@ What the servers answer becomes one of these numbers in `errno`. Where a functio
 | `DiskFailed` | `EIO` |
 | `OtherPlace` | `EXDEV` |
 | `NoReader` | `EPIPE`, after the signal `SIGPIPE` |
+
+**These come from the layer itself:**
+
+| Case | `errno` |
+|---|---|
+| A file that is no program, for `exec` | `ENOEXEC` |
+| Too many words, or too large an environment | `E2BIG` |
+| `wait` without a child | `ECHILD` |
+| A request for terminals at something else | `ENOTTY` |
+| An empty path | `ENOENT` |
+| More than 40 links on the way, or `O_NOFOLLOW` and a link | `ELOOP` |
+| `readlink` for something that is no link | `EINVAL` |
+| A change to a folder that must stay, such as `/home`, or to something open on a stick | `EBUSY` |
+| A change in `/bin`, `/usr` or `/dev` | `EROFS` |
 
 **The end of a server** shows as `EIO` for all descriptors that led to it, also if a new one runs. For `files`, a new `open` works again.

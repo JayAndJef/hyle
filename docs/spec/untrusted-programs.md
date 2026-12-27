@@ -91,6 +91,6 @@ The kernel [writes one line](kernel-text.md) at boot:
 
 ## Who is untrusted
 
-The kernel and [the root program](process-server.md#mark_untrusted) decide nothing about that. **The [shell](shell.md#commands) marks every program whose file is not in `/bin`.** What is in `/bin` comes from the same image as the kernel, and only `init` can change it. `/home` can hold anything.
+The kernel and [the root program](process-server.md#mark_untrusted) decide nothing about that. **The [shell](shell.md#commands) marks every program whose file is not in `/bin` or `/usr`,** and so does the library of [Unix programs](unix.md#programs). What is in these two comes from the same image as the kernel, and only `init` can change it. `/home` and `/tmp` can hold anything.
 
 All that an untrusted program starts is untrusted as well, also a tool from `/bin`. A program that [replaces itself](copies.md#what-become-does) by an untrusted file gets the mark too, and never loses it again. What it has started before goes on without a mark.
