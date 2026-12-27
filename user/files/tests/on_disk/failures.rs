@@ -423,11 +423,12 @@ fn a_write_never_uses_the_blocks_that_are_kept_back() {
                 } else {
                     0
                 };
-                let bytes = noise(&mut dice, 65_536);
+                let size = [65_536, BUFFER_SIZE][usize::from(dice.one_in(2))];
+                let bytes = noise(&mut dice, size);
                 init.move_to(stream, end + gap).unwrap();
                 match init.write(stream, &bytes) {
                     Ok(taken) => {
-                        partial += u64::from(taken < 65_536);
+                        partial += u64::from(taken < bytes.len() as u64);
                         end += gap + taken;
                     }
                     Err(error) => {

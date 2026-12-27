@@ -144,7 +144,7 @@ const LARGE_FILE: usize = 10 << 20;
 
 /// What somebody waits for, and the line for it.
 const WAITS: [(&str, &str); 8] = [
-    ("the shell alone", ""),
+    ("`echo` alone", ""),
     (
         "`ls`, 10 times",
         "ls; ls; ls; ls; ls; ls; ls; ls; ls; ls && ",
@@ -164,8 +164,11 @@ const WAITS: [(&str, &str); 8] = [
 ];
 
 /// Measures how long somebody at the screen waits: from power on to the prompt, from a key to its
-/// character, and for some usual lines. The last column says how often the disk had to store
-/// everything for certain meanwhile, which takes most of the time of a change. That includes the time between two pictures of the screen, a few milliseconds.
+/// character, and for some usual lines. Each time includes that between two pictures of the screen,
+/// a few milliseconds.
+///
+/// The last column says how often the disk had to store everything for certain, in the last of the
+/// runs. That takes most of the time of a change.
 ///
 /// # Errors
 /// Fails if the system does not start, or a line takes far too long.
@@ -282,6 +285,10 @@ fn wait(
             }
             continue;
         }
+        if time > LONGEST {
+            let rows = person.look()?.join("\n");
+            return Err(format!("{what} takes too long. The screen:\n{rows}"));
+        }
         let since = pictures.back().map_or(time, |(since, _)| *since);
         if is_read || time - since < STILL {
             continue;
@@ -297,10 +304,6 @@ fn wait(
         }
         if let Some(first) = first {
             return Ok(first);
-        }
-        if time > LONGEST {
-            let rows = person.look()?.join("\n");
-            return Err(format!("{what} takes too long. The screen:\n{rows}"));
         }
     }
 }

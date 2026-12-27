@@ -87,13 +87,13 @@ enum Command {
     /// Measures how long system calls take, on this computer's own processor
     Measure {
         /// Measure how much of the processor's time each program of the system uses instead
-        #[arg(long)]
+        #[arg(long, group = "whole_system")]
         programs: bool,
         /// Measure how long somebody at the screen waits for usual things instead
-        #[arg(long, conflicts_with = "programs")]
+        #[arg(long, group = "whole_system")]
         waiting: bool,
         /// What limits the devices, such as the disk
-        #[arg(long, value_enum, default_value_t = Iommu::None)]
+        #[arg(long, value_enum, default_value_t = Iommu::None, requires = "whole_system")]
         iommu: Iommu,
     },
     /// Opens Hyle in a window. What the log server prints appears in this terminal. Files are

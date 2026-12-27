@@ -57,9 +57,17 @@ fn it_waits_less_than_with_one_request_at_a_time() {
     };
     with_cache(&disk, |init| {
         check("open the file system", 40, 25);
-        init.fill("/home/large", &large);
+        let (stream, _) = init.open("/home/large", FOR_WRITING | MAKE).unwrap();
+        for piece in large.chunks(PIECE) {
+            assert_eq!(init.write(stream, piece), Ok(PIECE as u64));
+        }
+        init.close(stream).unwrap();
         check("write 8 MiB, 64 KiB at once", 1_361, 550);
+        // With 256 KiB at once, there are 32 requests, and one more makes the file. Each one
+        // stores its blocks, and then the header.
+        let flushes = disk.counts()[2];
         init.fill("/home/slow", &large);
+        assert_eq!(disk.counts()[2] - flushes, 2 * 33);
         start.set(disk.time());
         for number in 0..100 {
             init.fill(&format!("/home/{number}"), &small);
@@ -68,7 +76,10 @@ fn it_waits_less_than_with_one_request_at_a_time() {
     });
     with_cache(&disk, |init| {
         check("open it again", 55, 45);
-        assert!(init.contents("/home/large") == large);
+        let (stream, _) = init.open("/home/large", FOR_READING).unwrap();
+        for piece in large.chunks(PIECE) {
+            assert!(init.read(stream, PIECE as u64).unwrap() == piece);
+        }
         check("read 8 MiB from front to back", 164, 50);
         // The program itself needs one unit for each piece. That is no waiting.
         let (stream, _) = init.open("/home/slow", FOR_READING).unwrap();
