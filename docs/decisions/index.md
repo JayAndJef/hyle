@@ -922,14 +922,16 @@ A copied file is safe as soon as `cp` ends. Linux writes it a few seconds later,
 
 **Storing was the slowest thing that a user noticed.** Each request that changes something [flushes the disk twice](../design/disk-files.md#what-it-costs), and that takes as long for one byte as for 256 KiB. In a virtual computer on a laptop:
 
-| | Requests of 64 KiB | Requests of 256 KiB | Without waiting for the disk at all |
-|---|---|---|---|
-| `cp` of 10 MiB | 0.74 to 0.83 s | 0.17 s | 0.17 s |
-| `cp` of 10 files with 64 bytes | 0.17 s | 0.17 s | 0.07 s |
+| | 64 KiB | 256 KiB | 512 KiB | 1 MiB |
+|---|---|---|---|---|
+| `cp` of 10 MiB | 0.92 s | 0.31 s | 0.18 s | 0.13 s |
+| The same without waiting for the disk | 0.43 s | 0.15 s | | 0.07 s |
+| `cp` of 10 files with 64 bytes | 0.11 s | 0.12 s | 0.15 s | 0.15 s |
+| The same without waiting for the disk | 0.06 s | 0.06 s | | 0.08 s |
 
-- **Why not later, as on Linux:** RedoxFS uses the blocks that one change has freed again in the very next one. If the disk does not store them in order, a power cut can then damage files that nobody has touched. For large files, there is also nothing left to gain.
-- **What stays slow:** many tiny files, with about 16 ms for each. One change for several requests could solve that. It needs an answer to what happens if one of them fails, and an operation such as `fsync`.
-- **Why 256 KiB:** requests of 1 MiB were no faster.
+- **Why not later, as on Linux:** RedoxFS uses the blocks that one change has freed again in the very next one. If the disk does not store them in order, a power cut can then damage files that nobody has touched. For large files, larger requests also help more than storing later.
+- **What stays slow:** many tiny files, with about 12 ms for each. One change for several requests could solve that. It needs an answer to what happens if one of them fails, and an operation such as `fsync`.
+- **Why not 1 MiB:** it would be faster again, but every computer would have to keep about 13 MiB more RAM free for the buffers and for the work of RedoxFS. Saving 0.2 s for 10 MiB is not worth that yet.
 - **Why only 16 programs get the large buffer:** with 64 Pages for all 128 programs, the buffers would take 32 MiB. So they take at most 11 MiB instead of 8. More programs than that rarely use files at the same time, and the others work as before.
 - **The price is RAM:** `init` keeps 3 MiB more free for the file server. A computer with a disk, USB and a network card now needs 200 MiB instead of 192.
 

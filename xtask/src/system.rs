@@ -7,6 +7,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -50,9 +51,21 @@ pub struct Person {
     /// Its keyboard and its screen.
     pub control: Control,
     /// To read the screen.
-    font: Font,
+    font: Arc<Font>,
     /// The last picture.
     picture: PathBuf,
+}
+
+/// Returns the rows in a picture of the screen, without the empty ones at the end.
+///
+/// # Errors
+/// Fails if it shows something other than text.
+pub fn read(font: &Font, picture: &[u8]) -> Result<Vec<String>> {
+    let mut rows = font.read_picture(picture)?;
+    while rows.last().is_some_and(String::is_empty) {
+        rows.pop();
+    }
+    Ok(rows)
 }
 
 impl Person {
@@ -101,7 +114,7 @@ impl Person {
                 "disk"
             },
             control: Control::connect(socket)?,
-            font: Font::new()?,
+            font: Arc::new(Font::new()?),
             picture: work_dir()?.join("screen.ppm"),
         })
     }
@@ -129,11 +142,12 @@ impl Person {
     /// # Errors
     /// Fails if it shows something other than text.
     pub fn read(&self, picture: &[u8]) -> Result<Vec<String>> {
-        let mut rows = self.font.read_picture(picture)?;
-        while rows.last().is_some_and(String::is_empty) {
-            rows.pop();
-        }
-        Ok(rows)
+        read(&self.font, picture)
+    }
+
+    /// Returns what is needed to [`read`] a picture in another Thread.
+    pub fn font(&self) -> Arc<Font> {
+        Arc::clone(&self.font)
     }
 
     /// Looks again and again until `is_right`, and returns the rows on the screen.

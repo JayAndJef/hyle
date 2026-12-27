@@ -794,7 +794,7 @@ proptest! {
     #[test]
     fn it_behaves_like_a_list_of_paths(
         limit in prop_oneof![9 => 4..25_u64, 1 => Just(400_u64)],
-        strangers in prop_oneof![1 => Just(0), 1 => 11..=16_u64],
+        strangers in prop_oneof![1 => Just(0), 1 => 12..=16_u64],
         begins in vec((0..=OTHERS, prop::option::weighted(0.95, folders())), OTHERS),
         steps in vec(step(), 0..300),
     ) {

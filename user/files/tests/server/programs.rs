@@ -122,7 +122,7 @@ fn a_server_with_little_memory_gives_small_buffers() {
             .iter()
             .all(|size| *size == Err(Error::LimitReached))
     );
-    // At least 48 Pages lie between both.
+    // That is how much smaller it is.
     assert_eq!(first_none - first_small, 48);
     assert_eq!(init.contents("/a"), b"abc");
 }

@@ -85,7 +85,7 @@ pub const DISK_FAILED: Error = own_error(106);
 /// and the disk.
 pub const OTHER_PLACE: Error = own_error(107);
 
-/// How many Pages the buffer has.
+/// How many Pages the buffer has at least.
 pub const BUFFER_PAGES: u64 = 16;
 
 /// How many Pages it has if fewer than [`LARGE_BUFFERS`] programs have such a large one.

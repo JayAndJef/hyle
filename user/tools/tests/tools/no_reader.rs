@@ -70,8 +70,13 @@ fn a_tool_ends_in_the_middle_of_a_long_output() {
         ("grep -rc none", list, 20),
     ] {
         let world = World::new();
-        // 20 pieces.
-        world.write("big", &b"line\n".repeat(1 << 18));
+        // 20 pieces. `cat` reads larger ones.
+        let size = if line.starts_with("cat") {
+            1 << 20
+        } else {
+            1 << 18
+        };
+        world.write("big", &b"line\n".repeat(size));
         if operation == files::LIST {
             for folder in 0..200 {
                 world.add(&format!("{folder:03}/x"));
