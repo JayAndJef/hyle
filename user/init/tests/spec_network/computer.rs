@@ -10,9 +10,9 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
-use archive::Archive;
+use archive::{Archive, Contents};
 use files::FileServer;
 use init::{Init, System};
 use protocol::programs::{self, Colour, PciArea, ProgramState, Screen};
@@ -22,6 +22,8 @@ use protocol::{
     random, screen, stick, terminal, usb_devices,
 };
 use runtime::either::Either;
+use runtime::files::Files as FilesClient;
+use runtime::links::Links;
 use runtime::server::{Call, Context, Outcome, Server};
 use runtime::slots::FreeSlots;
 use runtime::stand_in::root::RootStandIn;
@@ -36,7 +38,9 @@ const INIT: u64 = 1;
 /// The number that these tests use to look at the programs.
 const VISITOR: u64 = 2;
 /// How many Pages `init` has.
-const LIMIT: u64 = 60_000;
+pub const LIMIT: u64 = 60_000;
+/// The files that every archive here has for `/bin`.
+pub const TOOLS: [(&str, &[u8]); 2] = [("bin/ls", b"list"), ("bin/cat", b"concatenate")];
 /// The class of a USB controller with xHCI.
 pub const XHCI: u32 = 0x0c_0330;
 /// Where the disk is.
@@ -159,6 +163,25 @@ impl Card {
     }
 }
 
+/// What is stored in the archive under a name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A file with so many [bytes](bytes_of).
+    File(usize),
+    /// A link to this path.
+    Link(String),
+}
+
+/// The bytes of a file with this name and size. No two files have the same ones, and no two
+/// Pages of a file either.
+pub fn bytes_of(name: &str, size: usize) -> Vec<u8> {
+    let start = name.bytes().fold(7_usize, |sum, byte| {
+        (sum * 31 + usize::from(byte)) % 1_000_003
+    });
+    let byte = |at: usize| ((start + at + at / 251 + at / PAGE * 13) % 256).try_into();
+    (0..size).map(|at| byte(at).unwrap()).collect()
+}
+
 /// What a computer is like.
 #[derive(Clone, Debug)]
 pub struct Setup {
@@ -189,6 +212,10 @@ pub struct Setup {
     pub refused: Option<usize>,
     /// Devices of other kinds.
     pub others: Vec<pci::Device>,
+    /// What the archive has besides the programs and [`TOOLS`], by name.
+    pub entries: BTreeMap<String, Kind>,
+    /// How many Pages `init` has.
+    pub pages: u64,
 }
 
 impl Setup {
@@ -211,6 +238,8 @@ impl Setup {
             not_handed_over: BTreeSet::new(),
             refused: None,
             others: Vec::new(),
+            entries: BTreeMap::new(),
+            pages: LIMIT,
         }
     }
 
@@ -251,6 +280,24 @@ impl Setup {
         self
     }
 
+    /// The archive also has this file, with so many bytes.
+    pub fn file(mut self, name: &str, size: usize) -> Self {
+        self.entries.insert(name.to_owned(), Kind::File(size));
+        self
+    }
+
+    /// The archive also has a link with this name to `target`.
+    pub fn link(mut self, name: &str, target: &str) -> Self {
+        self.entries
+            .insert(name.to_owned(), Kind::Link(target.to_owned()));
+        self
+    }
+
+    /// The archive has a Unix program.
+    pub fn unix(self) -> Self {
+        self.file("usr/bin/awk", 5_000)
+    }
+
     pub fn limited(mut self, is_limited: bool) -> Self {
         self.is_limited = is_limited;
         self
@@ -271,6 +318,19 @@ impl Setup {
             && !self.missing.iter().any(|file| FILES.contains(file));
         let first = self.cards.iter().map(|card| card.place).min();
         first.filter(|_| may_use)
+    }
+
+    /// Whether the archive has something for `/usr`.
+    pub fn has_unix(&self) -> bool {
+        self.entries.keys().any(|name| name.starts_with("usr/"))
+    }
+
+    /// Whether `random` has to run. "`random`, if there is a network card or the archive has
+    /// `usr/`", and "`random` also runs without a card, and with `network = no`, if the archive has
+    /// `usr/`". Without a screen there is "nothing for the network", and nobody who could ask it.
+    pub fn wants_random(&self) -> bool {
+        let is_possible = self.has_screen && !self.missing.contains(&"random");
+        is_possible && (self.used().is_some() || self.has_unix())
     }
 
     fn device(&self, place: pci::Place) -> &Device {
@@ -351,6 +411,13 @@ enum Timer {
     End(u64),
 }
 
+/// The settings `limit` and `tmp` of `files`, in Pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Room {
+    pub limit: u64,
+    pub tmp: u64,
+}
+
 type Files = FileServer<NoClock, Node<'static, 'static>>;
 
 /// A clock that stands still.
@@ -377,6 +444,8 @@ pub struct Computer {
     awake: Rc<RefCell<BTreeSet<ProgramNumber>>>,
     /// What [`Self::running`] has found, and how many requests there were then.
     known: Rc<RefCell<(usize, Running)>>,
+    /// The links of the shells that [`Started::files`] has used.
+    links: Rc<RefCell<BTreeMap<ProgramNumber, &'static Links<Node<'static, 'static>>>>>,
 }
 
 /// The servers that need no code of their own.
@@ -656,7 +725,7 @@ impl Computer {
         root.client(INIT).ask(programs::Request::Describe).unwrap();
         let mut server = root.server();
         server.set_screen(setup.has_screen.then(screen_on_paper));
-        let limit = protocol::memory::Limit::new(LIMIT).unwrap();
+        let limit = protocol::memory::Limit::new(setup.pages).unwrap();
         server.set_limit(ProgramNumber::INIT, limit);
         let area = PciArea::from_words([0xb000_0000, 0, 256]);
         server.set_pci_area(area.filter(|_| setup.has_area));
@@ -686,6 +755,7 @@ impl Computer {
             file_servers: Rc::default(),
             awake: Rc::default(),
             known: Rc::default(),
+            links: Rc::default(),
         }
     }
 
@@ -812,6 +882,23 @@ impl Computer {
         let size = StartPage::used_size(bytes.first_chunk().unwrap()).unwrap();
         let page = StartPage::read(&bytes[..size]).unwrap();
         page.words().map(str::to_owned).collect()
+    }
+
+    /// What `init` has told this file server.
+    pub fn room(&self, number: ProgramNumber) -> Room {
+        let words = self.words(number);
+        let number = |name: &str| {
+            let mut found = words.iter().filter_map(|word| word.strip_prefix(name));
+            let value = found
+                .next()
+                .unwrap_or_else(|| panic!("no {name} {words:?}"));
+            assert_eq!(found.next(), None, "{words:?}");
+            value.parse().unwrap()
+        };
+        Room {
+            limit: number("limit="),
+            tmp: number("tmp="),
+        }
     }
 
     fn add(&self, number: ProgramNumber, service: &str, kind: &Simple) {
@@ -968,7 +1055,15 @@ impl Computer {
     fn wake_files(&self, number: ProgramNumber) {
         self.note(Event::FilesRuns);
         let root = self.network.root(number.get());
-        let server = FileServer::new(root, self.root.notification(), NoClock, 1_000).unwrap();
+        let Room { limit, tmp } = self.room(number);
+        // The real one would use the disk instead.
+        let limit = if self.words(number).contains(&"disk=yes".to_owned()) {
+            1_000
+        } else {
+            limit
+        };
+        let server = FileServer::new(root, self.root.notification(), NoClock, limit).unwrap();
+        let server = server.with_tmp(tmp);
         let server = FilesOnPaper {
             server: Some(server),
             computer: self.clone(),
@@ -1102,7 +1197,7 @@ fn elf() -> Vec<u8> {
 }
 
 /// An archive with all programs, at a multiple of 4,096.
-fn build_archive(system: Option<&[u8]>, missing: &[&str]) -> &'static [u8] {
+fn build_archive(setup: &Setup) -> &'static [u8] {
     let program = elf();
     let names = [
         "log",
@@ -1123,11 +1218,25 @@ fn build_archive(system: Option<&[u8]>, missing: &[&str]) -> &'static [u8] {
         "net",
         "virtio-net",
     ];
-    let names = names.iter().filter(|name| !missing.contains(name));
-    let mut files: Vec<(&str, &[u8])> = names.map(|name| (*name, &*program)).collect();
-    files.push(("bin/ls", b"list"));
-    files.push(("bin/cat", b"concatenate"));
-    files.extend(system.map(|bytes| ("system.conf", bytes)));
+    let names = names.iter().filter(|name| !setup.missing.contains(name));
+    let mut files: Vec<(&str, Contents<'_>)> =
+        names.map(|name| (*name, (&*program).into())).collect();
+    files.extend(TOOLS.map(|(name, bytes)| (name, bytes.into())));
+    let conf = setup.conf.as_ref();
+    files.extend(conf.map(|text| ("system.conf", text.as_bytes().into())));
+    let entries = setup.entries.iter();
+    let sizes = entries.clone().map(|(name, kind)| match kind {
+        Kind::File(size) => bytes_of(name, *size),
+        Kind::Link(_) => Vec::new(),
+    });
+    let sizes: Vec<_> = sizes.collect();
+    files.extend(entries.zip(&sizes).map(|((name, kind), bytes)| {
+        let contents = match kind {
+            Kind::File(_) => Contents::File(bytes),
+            Kind::Link(target) => Contents::Link(target),
+        };
+        (&**name, contents)
+    }));
     let size = archive::size(&files).unwrap();
     let room = Box::leak(vec![0; size + PAGE].into_boxed_slice());
     let start = room.as_ptr().align_offset(PAGE);
@@ -1136,12 +1245,23 @@ fn build_archive(system: Option<&[u8]>, missing: &[&str]) -> &'static [u8] {
     room
 }
 
+/// The archive of a computer. It stays in memory until all tests have ended, so there is only
+/// one of each kind.
 fn archive(setup: &Setup) -> Archive<'static> {
-    static PLAIN: OnceLock<&'static [u8]> = OnceLock::new();
-    let bytes = match &setup.conf {
-        None if setup.missing.is_empty() => PLAIN.get_or_init(|| build_archive(None, &[])),
-        conf => build_archive(conf.as_ref().map(String::as_bytes), &setup.missing),
-    };
+    /// `system.conf`, the missing files, and the entries.
+    type Key = (
+        Option<String>,
+        Vec<&'static str>,
+        Vec<(String, Option<usize>, String)>,
+    );
+    static KNOWN: Mutex<BTreeMap<Key, &'static [u8]>> = Mutex::new(BTreeMap::new());
+    let entries = setup.entries.iter().map(|(name, kind)| match kind {
+        Kind::File(size) => (name.clone(), Some(*size), String::new()),
+        Kind::Link(target) => (name.clone(), None, target.clone()),
+    });
+    let key = (setup.conf.clone(), setup.missing.clone(), entries.collect());
+    let mut known = KNOWN.lock().unwrap();
+    let bytes = known.entry(key).or_insert_with(|| build_archive(setup));
     Archive::new(bytes).unwrap()
 }
 
@@ -1152,12 +1272,14 @@ pub struct Started {
 }
 
 /// The computer itself stays, because its parts refer to each other. But what takes most of the
-/// memory goes: the files of all programs, the list of requests, and the file servers.
+/// memory goes: the files and the memory of all programs, the list of requests, and the file
+/// servers.
 impl Drop for Started {
     fn drop(&mut self) {
         // After a failure, somebody can still be in the middle of something.
         if !std::thread::panicking() {
-            drop(std::mem::take(&mut *self.computer.root.server()));
+            // The next computer of this Thread gets the memory of the programs.
+            std::mem::take(&mut *self.computer.root.server()).give_memory_back();
             self.computer.notes.borrow_mut().events = Vec::new();
             for server in self.computer.file_servers.take() {
                 server.server().server = None;
@@ -1287,6 +1409,19 @@ impl Started {
 
     pub fn number(&self, name: &str) -> ProgramNumber {
         self.computer.running()[name]
+    }
+
+    /// The file server, as a shell sees it. A program has one buffer at each server, so each shell
+    /// keeps its link.
+    pub fn files(&self, shell: &str) -> FilesClient<'static, Node<'static, 'static>> {
+        let number = self.number(shell);
+        let mut links = self.computer.links.borrow_mut();
+        let links = links.entry(number).or_insert_with(|| {
+            Box::leak(Box::new(Links::new(
+                self.computer.network.root(number.get()),
+            )))
+        });
+        FilesClient::new(links.get(Name::new("files").unwrap()).unwrap())
     }
 
     pub fn log(&self) -> String {

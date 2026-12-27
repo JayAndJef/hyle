@@ -115,7 +115,7 @@ pub enum Program {
     Terminal(TerminalNumber),
     /// The shell of this terminal.
     Shell(TerminalNumber),
-    /// The server for random numbers. Like the next two, it is only there for the network.
+    /// The server for random numbers, for the network and for Unix programs.
     Random,
     /// The server for the network.
     Net,
@@ -228,6 +228,7 @@ impl Program {
                 clock::SERVICE,
                 pipes::SERVICE,
                 power::SERVICE,
+                random::SERVICE,
                 NET,
                 TERMINAL,
             ],
@@ -416,7 +417,8 @@ impl Driver {
 ///
 /// **Time:** together, this is all that `init` can give away. The tools use that of their shell. The
 /// drivers for USB share theirs too. Without a USB controller, the shells get that and the time of
-/// `stick`. Without a network card, they get that of the last three.
+/// `stick`. Without a network card, they get that of the last two, and that of `random` if it does not
+/// run either.
 #[must_use]
 pub fn built_in(width: u32) -> [settings::Program<'static>; KINDS] {
     let [number, ..] = TerminalNumber::ALL;
@@ -611,7 +613,11 @@ mod tests {
                     ("network-cards", true),
                 ],
                 Program::VirtioNet => &[("network-cards", false)],
-                Program::Shell(_) => &[("network-listen", false), ("network", false)],
+                Program::Shell(_) => &[
+                    ("random", false),
+                    ("network-listen", false),
+                    ("network", false),
+                ],
                 _ => &[],
             };
             let found: Vec<_> = found.iter().map(|(name, is)| (&**name, *is)).collect();

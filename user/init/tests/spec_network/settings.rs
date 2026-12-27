@@ -31,11 +31,11 @@ fn created(started: &Started, name: &str) -> (u64, u64) {
     panic!("{name} never began");
 }
 
-fn memory(started: &Started, name: &str) -> u64 {
+pub fn memory(started: &Started, name: &str) -> u64 {
     created(started, name).0
 }
 
-fn time(started: &Started, name: &str) -> u64 {
+pub fn time(started: &Started, name: &str) -> u64 {
     let number = started.number(name);
     let root = started.computer.root.server();
     root.time(number).unwrap().get()
@@ -53,7 +53,7 @@ fn mistakes(started: &Started) -> usize {
 }
 
 /// Computers whose card Hyle does not use: there is none, or one of three reasons.
-fn without() -> Vec<Setup> {
+pub fn without() -> Vec<Setup> {
     let mut no = Setup::good().conf("network = no");
     no.says_no = true;
     let mut setups = vec![Setup::without_card(), no];

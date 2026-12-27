@@ -1671,7 +1671,8 @@ impl Started {
         let shell = self.number(&format!("shell/{number}"));
         let (folder, names) = self.computer.view(shell);
         assert_eq!(folder, "/home", "{}", self.report());
-        assert_eq!(names, ["bin", "home"], "{}", self.report());
+        // "At the start, it has all of these folders but `/usb`". This archive has nothing for `/usr`.
+        assert_eq!(names, ["bin", "home", "tmp"], "{}", self.report());
     }
 
     /// What helps to understand a failure.

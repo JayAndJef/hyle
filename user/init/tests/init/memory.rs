@@ -1,7 +1,8 @@
 //! Who gets how much memory, on computers with other devices and other amounts of RAM.
 //!
 //! "What belongs to `random`, `net` and `virtio-net` is set aside only with a network card that Hyle
-//! uses, and what belongs to `usb` and `stick` only with such a USB controller."
+//! uses (for `random` also with Unix programs), and what belongs to `usb` and `stick` only with such
+//! a USB controller." The archive here has no Unix programs. `tests/spec_network` has them.
 
 use super::*;
 

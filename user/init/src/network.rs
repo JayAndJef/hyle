@@ -1,5 +1,6 @@
 //! Finding the network card, and starting the three programs for the network: `random`, `net` and
-//! `virtio-net`. `docs/spec/init.md` says how.
+//! `virtio-net`. `docs/spec/init.md` says how. `random` also runs without a card if there are Unix
+//! programs.
 //!
 //! **Nobody waits for the network.** The three come last, after the shells. What takes long here
 //! is only waited for in [`Init::wait_for_network`], when everything else runs: a reset of the
@@ -42,8 +43,8 @@ const RESET_PATIENCE: u64 = 10_000;
 /// The code of a driver that cannot use its card, and has never switched it on.
 const NOT_USABLE: u64 = 2;
 
-/// The programs that are only there for the network.
-pub(crate) const PROGRAMS: [Program; 3] = [Program::Random, Program::Net, Program::VirtioNet];
+/// The programs that the network needs.
+const PROGRAMS: [Program; 3] = [Program::Random, Program::Net, Program::VirtioNet];
 
 /// The class of all network cards, in the upper 8 of the 24 bits.
 const CARD_CLASS: u32 = 2;
@@ -183,6 +184,24 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         files.find(|file| self.archive.file(file).is_none())
     }
 
+    /// Returns which of the programs for the network run, with a card or without one.
+    pub(crate) fn network_programs(&self, has_card: bool) -> &'static [Program] {
+        let has_random = self.archive.file(Program::Random.file()).is_some();
+        if has_card {
+            &PROGRAMS
+        } else if self.has_unix_files() && has_random {
+            &[Program::Random]
+        } else {
+            &[]
+        }
+    }
+
+    /// Returns those that do not run. The shells get their time.
+    pub(crate) fn missing_network_programs(&self) -> impl Iterator<Item = Program> {
+        let running = self.network_programs(self.network.has_card());
+        PROGRAMS.into_iter().filter(|one| !running.contains(one))
+    }
+
     /// Chooses the first of these network cards with a driver. If there is none, the log says why.
     pub(crate) fn choose_card(&mut self, cards: &Cards) {
         if !self.uses_network {
@@ -221,9 +240,10 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         });
     }
 
-    /// Starts `random` or `net`. Without a card, it only notes that.
+    /// Starts `random` or `net`. If nobody needs it, this only notes that.
     pub(crate) fn start_for_network(&mut self, program: Program) -> Result<(), Problem> {
-        if !self.network.has_card() {
+        let running = self.network_programs(self.network.has_card());
+        if !running.contains(&program) {
             self.give_up(program);
             return Ok(());
         }
@@ -412,9 +432,14 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         if program != Program::Random || ending != (Ending::Exited { code }) {
             return false;
         }
-        self.note(
-            "ERROR the processor has no good source of random numbers, so the network stays off",
-        );
+        let effect = if self.network.has_card() {
+            "the network stays off"
+        } else {
+            "Unix programs get none"
+        };
+        self.note(&format!(
+            "ERROR the processor has no good source of random numbers, so {effect}"
+        ));
         self.network.is_over = true;
         self.give_up(Program::Random);
         // A reset goes on. The driver is given up after it, and so is one that must be reset now.

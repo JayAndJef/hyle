@@ -123,11 +123,27 @@ fn setup() -> impl Strategy<Value = Setup> {
         ],
         proptest::option::weighted(0.05, 0..400_usize),
         prop::bool::weighted(0.05),
+        prop::bool::weighted(0.4),
     );
     parts.prop_map(
-        |(cards, random, net, usb, is_limited, has_disk, faults, missing, refused, is_kept)| {
+        |(
+            cards,
+            random,
+            net,
+            usb,
+            is_limited,
+            has_disk,
+            faults,
+            missing,
+            refused,
+            is_kept,
+            has_unix,
+        )| {
             let mut setup = Setup::without_card().usb(usb).limited(is_limited);
             setup.disk = setup.disk.filter(|_| has_disk);
+            if has_unix {
+                setup = setup.unix();
+            }
             if missing == Some("") {
                 setup = setup.conf("network = no");
                 setup.says_no = true;
