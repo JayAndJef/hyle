@@ -18,7 +18,8 @@ use crate::ending::Problem;
 use crate::running::{Shell, Signals};
 use crate::{FOLDERS, PROGRAMS};
 
-/// The most Pages that a program gets.
+/// The most Pages that a program for Hyle gets. A Unix program shares its part with its copies, so it
+/// can need more.
 const MAX_PAGES: u64 = 16_384;
 
 /// The priority of every program.
@@ -59,7 +60,7 @@ pub struct Share {
     commands: u64,
     /// How many programs have got their part.
     given: u64,
-    /// The most Pages for the next one. None gets more than one before it.
+    /// The part of the next one, in Pages. It is never larger than that of one before it.
     most: u64,
     /// Whether a Unix program is among those that run. The first one is in front.
     pub(crate) has_unix: bool,
@@ -71,19 +72,23 @@ impl Share {
         Self {
             commands: u64::try_from(commands).unwrap_or(u64::MAX),
             given: 0,
-            most: MAX_PAGES,
+            most: u64::MAX,
             has_unix: false,
         }
     }
 
     /// Returns how many Pages the next program gets, if the shell has `left`.
-    fn next(&mut self, left: u64) -> u64 {
+    fn next(&mut self, left: u64, is_unix: bool) -> u64 {
         // Of 2 parts for each command, one is for the program and one stays with the shell.
         // Those before have taken theirs.
         let parts = self.commands.saturating_mul(2).saturating_sub(self.given);
         self.most = self.most.min(left.checked_div(parts).unwrap_or(0));
         self.given = self.given.saturating_add(1);
-        self.most
+        if is_unix {
+            self.most
+        } else {
+            self.most.min(MAX_PAGES)
+        }
     }
 }
 
@@ -228,7 +233,8 @@ impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
         let file = self.files.read_rest(&found.opened);
         let file = file.map_err(|failure| Problem::Failed("cannot be read", failure))?;
 
-        let pages = share.next(left().map_err(memory)?);
+        let is_unix = is_unix(&file);
+        let pages = share.next(left().map_err(memory)?, is_unix);
         let too_little = || memory(Error::OutOfMemory.into());
         let name = |name| Name::new(name).ok_or_else(too_little);
         let mut services = Vec::from([
@@ -240,7 +246,6 @@ impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
         if let Some(Extra::Service(extra)) = found.extra {
             services.push((name(extra)?, Permission::Connect));
         }
-        let is_unix = is_unix(&file);
         if is_unix {
             services.push((name(random::SERVICE)?, Permission::Connect));
         }
@@ -366,4 +371,57 @@ fn name_for_lists(path: &str) -> Option<Name> {
     };
     let name: String = last.chars().take(Name::MAX_LENGTH).map(allowed).collect();
     Name::new(&name)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use super::{MAX_PAGES, Share};
+
+    /// Returns the parts of a pipeline, one for each command, and whether it is a Unix program.
+    /// Each program takes its part away from what is left.
+    fn parts(mut left: u64, kinds: &[bool]) -> Vec<u64> {
+        let mut share = Share::new(kinds.len());
+        let mut parts = Vec::new();
+        for is_unix in kinds {
+            let part = share.next(left, *is_unix);
+            left -= part;
+            parts.push(part);
+        }
+        parts
+    }
+
+    #[test]
+    fn only_a_unix_program_gets_more_than_the_limit() {
+        assert_eq!(parts(100_000, &[true]), [50_000]);
+        assert_eq!(parts(100_000, &[false]), [MAX_PAGES]);
+        // Exactly the limit, and one more.
+        assert_eq!(parts(2 * MAX_PAGES, &[false]), [MAX_PAGES]);
+        assert_eq!(parts(2 * MAX_PAGES + 2, &[false]), [MAX_PAGES]);
+        assert_eq!(parts(2 * MAX_PAGES + 2, &[true]), [MAX_PAGES + 1]);
+        // Below it, both get the same.
+        assert_eq!(parts(3_000, &[true]), parts(3_000, &[false]));
+    }
+
+    #[test]
+    fn a_pipeline_never_gets_more_than_half() {
+        for left in [0, 7, 3_000, 40_000, 1_000_000] {
+            for kinds in 0..16_u32 {
+                let kinds: Vec<bool> = (0..4).map(|place| kinds >> place & 1 == 1).collect();
+                let parts = parts(left, &kinds);
+                assert!(parts.iter().sum::<u64>() <= left / 2, "{left} {kinds:?}");
+                for (part, is_unix) in parts.iter().zip(&kinds) {
+                    let whole = left / 8;
+                    let right = if *is_unix {
+                        whole
+                    } else {
+                        whole.min(MAX_PAGES)
+                    };
+                    // What others leave goes to nobody.
+                    assert_eq!(*part, right, "{left} {kinds:?}");
+                }
+            }
+        }
+    }
 }
