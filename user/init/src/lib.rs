@@ -10,6 +10,7 @@
 //! | `src/disk.rs` | Carrying them out, and starting the driver again after a crash |
 //! | `src/home_stick.rs` | Looking for `/home` on a USB stick, if no other disk holds it |
 //! | `src/usb.rs` | Finding the USB controllers, and starting their drivers |
+//! | `src/network.rs` | Finding the network card, and starting `random`, `net` and `virtio-net` |
 //! | `src/devices.rs` | What all drivers have in common: getting a device, and what follows their end |
 //! | `src/kernel_text.rs` | What the kernel has written, as lines for the log |
 //! | `src/crashes.rs` | Counting crashes, to give up at some point |
@@ -43,6 +44,7 @@ mod devices;
 mod disk;
 mod home_stick;
 mod kernel_text;
+mod network;
 pub mod plan;
 pub mod search;
 mod usb;
@@ -80,6 +82,7 @@ use crashes::Crashes;
 use devices::Devices;
 use disk::Disk;
 use home_stick::HomeStick;
+use network::Network;
 use plan::{COUNT, Driver, Program, UsbNumber};
 use usb::Usb;
 
@@ -250,6 +253,10 @@ pub struct Init<'a, S, C = SystemCalls> {
     disk: Disk,
     /// The USB controllers.
     usb: Usb,
+    /// Whether `system.conf` allows a network card.
+    uses_network: bool,
+    /// The network card.
+    network: Network,
     /// The drivers of all these devices.
     devices: Devices,
     /// The file server.
@@ -308,6 +315,8 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             log_has_kernel_lines: false,
             disk: Disk::new(partition, boot_disk),
             usb: Usb::default(),
+            uses_network: settings::uses_network(file.unwrap_or_default()),
+            network: Network::default(),
             devices: Devices::default(),
             files: FilesState::default(),
             user: None,
@@ -345,15 +354,18 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
     pub fn step(&mut self) {
         loop {
             self.look_who_has_ended();
+            self.interrupt_reset();
             self.has_lost = false;
             // `init` itself asks the last two. This also fails if anybody else has ended meanwhile.
             let has_failed = self.start_all() || !self.await_all(&[Program::Log, Program::Clock]);
             self.set_zone();
             self.write_messages();
-            if !has_failed {
+            // Everything else runs, so nobody has to wait for this.
+            if !has_failed && !self.wait_for_network() {
                 return;
             }
-            // Somebody has crashed or was refused something. Each round counts, so this ends.
+            // Somebody has crashed, was refused something, or can go on now. Each round counts, so
+            // this ends.
         }
     }
 
@@ -483,8 +495,9 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 continue;
             };
             self.forget(program, number);
-            if self.devices.note_trial(program, ending) {
-                // `try_driver` waits for this, and it is no crash.
+            if self.devices.note_trial(program, ending) || self.network.note_reset(program, ending)
+            {
+                // `try_driver` or `wait_for_network` waits for this, and it is no crash.
                 continue;
             }
             self.has_lost = true;
@@ -506,6 +519,9 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             self.give_up(program);
             return;
         }
+        if self.check_random(program, ending) {
+            return;
+        }
         if self.is_stick_disk(program) {
             // During the search, `check_search_for_stick` follows.
             if !self.disk.stick.is_looking() {
@@ -519,6 +535,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         }
         let is_crash = match program {
             Program::Usb(number) => self.usb.note_end(number, ending),
+            Program::VirtioNet => self.network.note_end(ending),
             _ => is_crash(program, ending),
         };
         if is_crash {
@@ -538,7 +555,10 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         match program {
             Program::Clock => self.clock_has_zone = false,
             Program::Log => self.log_has_kernel_lines = false,
-            Program::Pci => self.disk.pci_has_ended(&self.devices),
+            Program::Pci => {
+                self.disk.pci_has_ended(&self.devices);
+                self.network.pci_has_ended();
+            }
             // A new server knows none of them.
             Program::Files => self.left.clear(),
             Program::Shell(_) => self.left.push(number),
@@ -671,6 +691,8 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 Program::Disk => self.start_disk(),
                 Program::Stick => self.start_stick(),
                 Program::Usb(number) => self.start_usb(number),
+                Program::Random | Program::Net => self.start_for_network(program),
+                Program::VirtioNet => self.start_card_driver(),
                 _ => self.start(program),
             };
             if let Err(problem) = result {
@@ -776,7 +798,8 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         let result = self.prepare(program, number).and_then(|streams| {
             let words = settings.iter().map(String::as_str);
             // Only `prepare` has found this out.
-            let is_limited = own_file == Driver::Virtio.file() && self.devices.is_limited();
+            let is_virtio = own_file == Driver::Virtio.file() || program == Program::VirtioNet;
+            let is_limited = is_virtio && self.devices.is_limited();
             let limited = is_limited.then_some("limited=yes");
             let words = [own_file].into_iter().chain(words).chain(limited);
             let argument = match program {
@@ -805,17 +828,27 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
     }
 
     /// Returns how much of the processor's time a program gets, in thousandths. Without a USB
-    /// controller, the shells share the part of its driver, and that of `stick`.
+    /// controller, the shells share the part of its driver, and that of `stick`. Without a network
+    /// card, they share those of the programs for the network.
     fn time(&self, program: Program) -> Option<u64> {
         let time = self.resources(program)?.time?;
         Some(match program {
             Program::Usb(_) => self.part_of_usb(time),
-            Program::Shell(_) if self.usb.count() == 0 => {
-                let unused = [Program::Stick, Program::Usb(UsbNumber::FIRST)];
-                let unused = unused
-                    .into_iter()
-                    .filter_map(|one| self.resources(one)?.time);
-                time.saturating_add(unused.sum::<u64>() / SHELLS)
+            Program::Shell(_) => {
+                let part_of = |programs: &[Program]| {
+                    let times = programs.iter();
+                    let times = times.filter_map(|one| self.resources(*one)?.time);
+                    times.sum::<u64>() / SHELLS
+                };
+                let mut time = time;
+                if self.usb.count() == 0 {
+                    let programs = [Program::Stick, Program::Usb(UsbNumber::FIRST)];
+                    time = time.saturating_add(part_of(&programs));
+                }
+                if !self.network.has_card() {
+                    time = time.saturating_add(part_of(&network::PROGRAMS));
+                }
+                time
             }
             _ => time,
         })
@@ -851,7 +884,18 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             words.cloned().unwrap_or_default()
         };
         Ok(match program {
-            Program::Log | Program::Clock | Program::Stick | Program::Pipes => Vec::new(),
+            Program::Log
+            | Program::Clock
+            | Program::Stick
+            | Program::Pipes
+            | Program::Random
+            | Program::Net => Vec::new(),
+            Program::VirtioNet => {
+                let interrupts = self.interrupts(program).into_iter().take(1);
+                interrupts
+                    .map(|number| format!("interrupt={number}"))
+                    .collect()
+            }
             Program::Power => {
                 let Some(power_off) = self.power_off else {
                     return Ok(Vec::new());
@@ -936,6 +980,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             Program::Disk if self.is_stick_disk(program) => {}
             Program::Disk => self.hand_over_disk(number)?,
             Program::Usb(controller) => self.hand_over_controller(controller, number)?,
+            Program::VirtioNet => self.hand_over_card(number)?,
             Program::Power => {
                 let ranges = self.power_off.into_iter().flat_map(PowerOff::ports);
                 for ports in ranges {
@@ -1133,7 +1178,10 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             | Program::Usb(_)
             | Program::Pipes
             | Program::Power
-            | Program::Shell(_) => false,
+            | Program::Shell(_)
+            | Program::Random
+            | Program::Net
+            | Program::VirtioNet => false,
         }
     }
 

@@ -422,7 +422,8 @@ fn the_settings_say_how_many_are_used() {
     assert_eq!(drivers(&world), ["usb/1", "usb/2"]);
     assert_eq!(world.words("usb/2").0[2], "interrupt=141");
     assert_eq!(times(&world)["usb/2"], 4);
-    assert_eq!(times(&world)["shell/1"], 100);
+    // It has 8 more without a network card.
+    assert_eq!(times(&world)["shell/1"], 108);
     assert_eq!(limits(&world)["usb/1"], 250);
     let created = world.requests().into_iter().filter(|request| {
         matches!(request, programs::Request::Create { priority, .. } if priority.get() == 53)

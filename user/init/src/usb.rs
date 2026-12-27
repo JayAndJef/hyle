@@ -20,6 +20,7 @@ use protocol::programs::Ending;
 use protocol::{Error, Failure};
 use runtime::root::RootCalls;
 
+use crate::network::is_card;
 use crate::plan::{Program, UsbNumber};
 use crate::{Init, Problem, System};
 
@@ -104,8 +105,8 @@ impl Usb {
 }
 
 impl<S: System, C: RootCalls> Init<'_, S, C> {
-    /// Finds out which controllers there are, if `init` does not know it yet. Returns `false` if the
-    /// next round must try it again.
+    /// Finds out which controllers there are, and which network card, if `init` does not know it yet.
+    /// Returns `false` if the next round must try it again.
     pub(crate) fn know_controllers(&mut self) -> bool {
         let first = Program::Usb(UsbNumber::FIRST);
         // Otherwise `pci` or the first driver is given up, and there never is a list.
@@ -241,18 +242,23 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
 
     /// Asks `pci` for all USB controllers, and returns those that Hyle uses. The log says if there
     /// are others. Without a driver in the archive, Hyle uses none, and they stay as they are.
+    ///
+    /// It also chooses the network card, so that nobody has to ask `pci` again.
     fn find_controllers(&mut self) -> Result<Vec<Controller>, Failure> {
         let entry = self.resources(Program::Usb(UsbNumber::FIRST));
         let most = entry.map_or(0, |entry| entry.interrupts.numbers().count());
         let mut controllers = Vec::new();
         let mut others: u32 = 0;
         let mut older: u32 = 0;
+        let mut cards = Vec::new();
         let mut from = Some(Place(0));
         while let Some(place) = from {
             let Some(device) = self.next_device(place)? else {
                 break;
             };
-            if OLDER_CONTROLLERS.contains(&device.class) {
+            if is_card(&device) {
+                cards.push(device.place);
+            } else if OLDER_CONTROLLERS.contains(&device.class) {
                 older = older.saturating_add(1);
             } else if device.class != CONTROLLER {
                 // Nothing that `init` starts here.
@@ -270,6 +276,7 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
             }
             from = device.place.0.checked_add(1).map(Place);
         }
+        self.choose_card(&cards);
         self.usb.leaves_others = others > 0;
         self.usb.older = older;
         if others > 0 {

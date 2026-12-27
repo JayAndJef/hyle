@@ -1,6 +1,6 @@
 # All programs at a glance
 
-After the start, 19 programs run: the root program, `init`, nine servers, four terminals and four shells. With a USB controller, there is also `stick`, and one driver for each controller. If [`/home` is on a USB stick](../spec/init.md#a-stick-for-home), `stick-disk` runs instead of `disk`. Each command that you type adds another one while it runs.
+After the start, 19 programs run: the root program, `init`, nine servers, four terminals and four shells. With a USB controller, there is also `stick`, and one driver for each controller. With a [network card](../spec/init.md#network-cards), there are `random`, `net` and `virtio-net`. If [`/home` is on a USB stick](../spec/init.md#a-stick-for-home), `stick-disk` runs instead of `disk`. Each command that you type adds another one while it runs.
 
 The picture shows who sends requests to whom. An arrow goes from the one that asks to the one that answers. Follow it downwards to get nearer to the hardware.
 
@@ -25,6 +25,8 @@ flowchart TB
 
 - **`usb/1` to `usb/8`,** the drivers for USB. They ask `keyboard`, `stick`, `pci` and `clock`, and nobody asks them for anything. If `stick-disk` runs, they ask it too.
 - **`stick`,** for the files on a USB stick. `files` asks it, as it asks `disk`. It has no way to the controller itself, so the drivers for USB fetch its orders.
+- **`net`,** for connections to other computers. It asks `random` and `clock`. The shells and some tools may ask it, but [not every program](permissions.md).
+- **`virtio-net`,** the driver of the network card. It asks `net`, `pci` and `clock`, and nobody asks it for anything.
 - **The root program.** Everybody asks it for memory.
 - **`log`.** All servers print there. The shells use it too, for a mistake in their settings. The tool `log` reads old lines from it.
 - **`power`.** Only the shells may use it, and the tools `reboot` and `shutdown`.
@@ -49,6 +51,9 @@ flowchart TB
 | `screen` | Draws characters, and knows which terminal is visible |
 | `terminal/1` to `terminal/4` | Keep the text of one terminal, and the line that is being typed |
 | `shell/1` to `shell/4` | Read your commands, and start tools |
+| `random` | Gives out numbers that nobody can guess |
+| `net` | Opens connections to other computers, and carries bytes through them |
+| `virtio-net` | Carries packets between the network card and `net` |
 
 ## Example
 

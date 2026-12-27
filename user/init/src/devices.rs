@@ -308,7 +308,7 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
     }
 
     /// Returns whether the driver of the disk has ended and must be started again first.
-    fn must_wait_for_disk(&self, program: Program) -> bool {
+    pub(crate) fn must_wait_for_disk(&self, program: Program) -> bool {
         let disk = Program::Disk;
         program != disk && self.number(disk).is_none() && !self.is_given_up(disk)
     }

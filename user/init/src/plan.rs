@@ -7,17 +7,18 @@ use alloc::format;
 use protocol::programs::Permission;
 use protocol::terminal::TerminalNumber;
 use protocol::{
-    Name, clock, disk, files, keyboard, log, pci, pipes, power, screen, stick, usb_devices,
+    Name, clock, disk, files, keyboard, log, network, network_cards, pci, pipes, power, random,
+    screen, stick, usb_devices,
 };
 use settings::{Interrupts, Memory, Ports, Share};
 
-/// How many programs there are: ten servers, up to eight drivers for USB, four terminals and four
-/// shells.
-pub const COUNT: usize = 26;
+/// How many programs there are: ten servers, up to eight drivers for USB, four terminals, four
+/// shells, and three programs for the network.
+pub const COUNT: usize = 29;
 
 /// How many entries the settings have. All terminals have one together, and so have the shells and
 /// the drivers for USB.
-pub const KINDS: usize = 13;
+pub const KINDS: usize = 16;
 
 /// The name of all terminals in the settings, and of their file in the archive.
 const TERMINAL: &str = "terminal";
@@ -28,6 +29,12 @@ const SHELL: &str = "shell";
 /// The same for the drivers of the USB controllers.
 const USB: &str = "usb";
 
+/// The name of the server for the network. Its services have other names.
+const NET: &str = "net";
+
+/// The name of the driver of the network card.
+const VIRTIO_NET: &str = "virtio-net";
+
 /// The priority of all tools, so a shell needs a higher one.
 const TOOL_PRIORITY: u64 = 20;
 
@@ -36,6 +43,9 @@ const DISK_INTERRUPT: u64 = 128;
 
 /// The interrupts of the USB controllers, the first and the last one. They follow that of the disk.
 const USB_INTERRUPTS: (u64, u64) = (129, 136);
+
+/// The interrupt of the network card. It follows those of the USB controllers.
+const CARD_INTERRUPT: u64 = 137;
 
 /// How much `files` gets of what is left after all numbers of Pages.
 const FILES_SHARE: Share = Share::new(2, 6).unwrap();
@@ -105,6 +115,12 @@ pub enum Program {
     Terminal(TerminalNumber),
     /// The shell of this terminal.
     Shell(TerminalNumber),
+    /// The server for random numbers. Like the next two, it is only there for the network.
+    Random,
+    /// The server for the network.
+    Net,
+    /// The driver of the network card.
+    VirtioNet,
 }
 
 impl Program {
@@ -139,6 +155,9 @@ impl Program {
             Self::Shell(b),
             Self::Shell(c),
             Self::Shell(d),
+            Self::Random,
+            Self::Net,
+            Self::VirtioNet,
         ]
     };
 
@@ -159,11 +178,14 @@ impl Program {
             Self::Screen => screen::SERVICE,
             Self::Terminal(_) => TERMINAL,
             Self::Shell(_) => SHELL,
+            Self::Random => random::SERVICE,
+            Self::Net => NET,
+            Self::VirtioNet => VIRTIO_NET,
         }
     }
 
     /// Returns the name for lists. For a server, it is also that of its service. The drivers for
-    /// USB offer none.
+    /// USB and that of the network card offer none, and the services of `net` have other names.
     #[must_use]
     pub fn name(self) -> Option<Name> {
         match self {
@@ -185,7 +207,9 @@ impl Program {
     pub const fn uses(self) -> &'static [&'static str] {
         match self {
             Self::Log => &[],
-            Self::Clock | Self::Pci | Self::Pipes | Self::Power | Self::Keyboard => &[log::SERVICE],
+            Self::Clock | Self::Pci | Self::Pipes | Self::Power | Self::Keyboard | Self::Random => {
+                &[log::SERVICE]
+            }
             Self::Disk => &[log::SERVICE, clock::SERVICE, pci::SERVICE],
             Self::Stick => &[log::SERVICE, clock::SERVICE],
             Self::Usb(_) => &[
@@ -204,8 +228,11 @@ impl Program {
                 clock::SERVICE,
                 pipes::SERVICE,
                 power::SERVICE,
+                NET,
                 TERMINAL,
             ],
+            Self::Net => &[log::SERVICE, clock::SERVICE, random::SERVICE],
+            Self::VirtioNet => &[log::SERVICE, clock::SERVICE, pci::SERVICE, NET],
         }
     }
 
@@ -215,7 +242,7 @@ impl Program {
     #[must_use]
     pub fn needs(self, other: Self) -> bool {
         match self {
-            Self::Disk | Self::Usb(_) => other == Self::Pci,
+            Self::Disk | Self::Usb(_) | Self::VirtioNet => other == Self::Pci,
             Self::Screen => other == Self::Keyboard,
             Self::Terminal(_) => other == Self::Screen,
             Self::Shell(number) => {
@@ -231,7 +258,9 @@ impl Program {
     ///
     /// `files` is not here, because `init` waits for it and for `disk` in any case. The drivers for
     /// USB connect to `keyboard` only when somebody presses a key. Nobody waits for `stick`: the
-    /// drivers and `files` try again when they need it.
+    /// drivers and `files` try again when they need it. Nobody waits for the programs for the network
+    /// either, and the driver of the card waits for `pci` in a way of its own, see
+    /// [`network`](crate::network).
     #[must_use]
     pub fn waits_for(self, other: Self) -> bool {
         match self {
@@ -256,6 +285,9 @@ impl Program {
                 | Self::Screen
                 | Self::Terminal(_)
                 | Self::Shell(_)
+                | Self::Random
+                | Self::Net
+                | Self::VirtioNet
         )
     }
 
@@ -286,20 +318,37 @@ impl Program {
                 Self::Shell(number) if *server == TERMINAL => Self::Terminal(number).name(),
                 // `stick` has another service for them, so that they never take the place of `files`.
                 Self::Usb(_) if *server == stick::SERVICE => Name::new(usb_devices::SERVICE),
+                Self::VirtioNet if *server == NET => Name::new(network_cards::SERVICE),
+                // It passes both on to single programs.
+                Self::Shell(_) if *server == NET => {
+                    if let Some(name) = Name::new(network::LISTEN_SERVICE) {
+                        each(name, Permission::Connect);
+                    }
+                    Name::new(network::SERVICE)
+                }
                 _ => Name::new(server),
             };
             if let Some(name) = name {
                 each(name, Permission::Connect);
             }
         }
-        if !matches!(self, Self::Shell(_) | Self::Usb(_))
-            && let Some(name) = self.name()
-        {
-            each(name, Permission::Offer);
-        }
-        if self == Self::Stick
-            && let Some(name) = Name::new(usb_devices::SERVICE)
-        {
+        let own = self.name().filter(|_| {
+            !matches!(
+                self,
+                Self::Shell(_) | Self::Usb(_) | Self::Net | Self::VirtioNet
+            )
+        });
+        let others: &[&str] = match self {
+            Self::Stick => &[usb_devices::SERVICE],
+            Self::Net => &[
+                network::SERVICE,
+                network::LISTEN_SERVICE,
+                network_cards::SERVICE,
+            ],
+            _ => &[],
+        };
+        let others = others.iter().filter_map(|name| Name::new(name));
+        for name in own.into_iter().chain(others) {
             each(name, Permission::Offer);
         }
     }
@@ -366,7 +415,7 @@ impl Driver {
 ///
 /// **Time:** together, this is all that `init` can give away. The tools use that of their shell. The
 /// drivers for USB share theirs too. Without a USB controller, the shells get that and the time of
-/// `stick`.
+/// `stick`. Without a network card, they get that of the last three.
 #[must_use]
 pub fn built_in(width: u32) -> [settings::Program<'static>; KINDS] {
     let [number, ..] = TerminalNumber::ALL;
@@ -431,7 +480,13 @@ pub fn built_in(width: u32) -> [settings::Program<'static>; KINDS] {
         settings::Program {
             count: 4,
             lowest_priority: TOOL_PRIORITY + 1,
-            ..entry(Program::Shell(number), 40, 117, Memory::Share(SHELL_SHARE))
+            ..entry(Program::Shell(number), 40, 109, Memory::Share(SHELL_SHARE))
+        },
+        entry(Program::Random, 57, 2, Memory::Pages(500)),
+        entry(Program::Net, 53, 20, Memory::Pages(2_700)),
+        settings::Program {
+            interrupts: interrupt(CARD_INTERRUPT),
+            ..entry(Program::VirtioNet, 52, 10, Memory::Pages(400))
         },
     ]
 }
@@ -465,9 +520,9 @@ mod tests {
             let expected = if entry.name == USB { 8 } else { entry.count };
             assert_eq!(count, usize::try_from(expected).unwrap(), "{entry:?}");
         }
-        assert_eq!(table.iter().map(|one| one.count).sum::<u32>(), 19);
+        assert_eq!(table.iter().map(|one| one.count).sum::<u32>(), 22);
         let lowest = table.map(|one| one.lowest_time);
-        assert_eq!(lowest, [1, 1, 1, 1, 1, 8, 1, 1, 1, 1, 1, 1, 1]);
+        assert_eq!(lowest, [1, 1, 1, 1, 1, 8, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
     }
 
     #[test]
@@ -486,7 +541,12 @@ mod tests {
     fn the_time_is_all_that_init_can_give_away() {
         let table = built_in(1_280);
         let times = table.map(|one| one.time.unwrap_or(0));
-        assert_eq!(times, [30, 30, 10, 60, 12, 20, 70, 20, 10, 30, 60, 25, 117]);
+        assert_eq!(
+            times,
+            [
+                30, 30, 10, 60, 12, 20, 70, 20, 10, 30, 60, 25, 109, 2, 20, 10
+            ]
+        );
         let all = table.map(|one| one.time.unwrap_or(0) * u64::from(one.count));
         assert_eq!(all.iter().sum::<u64>(), MAX_GIVEN_TIME);
         // The two crates do not know each other.
@@ -524,6 +584,45 @@ mod tests {
             };
             let found: Vec<_> = found.iter().map(|(name, is)| (&**name, *is)).collect();
             assert_eq!(found, expected, "{program:?}");
+        }
+    }
+
+    /// The rows of the programs for the network, and what the shells get to pass on.
+    #[test]
+    fn who_may_use_the_network() {
+        let of_network = ["random", "network", "network-listen", "network-cards"];
+        for program in Program::ALL {
+            let mut found = Vec::new();
+            let mut all = Vec::new();
+            program.services(|name, permission| {
+                let entry = (String::from(name.as_str()), permission == Permission::Offer);
+                if of_network.contains(&name.as_str()) {
+                    found.push(entry.clone());
+                }
+                all.push(entry);
+            });
+            let expected: &[(&str, bool)] = match program {
+                Program::Random => &[("random", true)],
+                Program::Net => &[
+                    ("random", false),
+                    ("network", true),
+                    ("network-listen", true),
+                    ("network-cards", true),
+                ],
+                Program::VirtioNet => &[("network-cards", false)],
+                Program::Shell(_) => &[("network-listen", false), ("network", false)],
+                _ => &[],
+            };
+            let found: Vec<_> = found.iter().map(|(name, is)| (&**name, *is)).collect();
+            assert_eq!(found, expected, "{program:?}");
+            // `log`, and `clock` and `pci` where the table names them.
+            let count = match program {
+                Program::Random => 2,
+                Program::Net => 6,
+                Program::VirtioNet => 4,
+                _ => continue,
+            };
+            assert_eq!(all.len(), count, "{all:?}");
         }
     }
 

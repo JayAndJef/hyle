@@ -267,8 +267,8 @@ fn no_driver_is_forgotten_if_a_request_fails() {
 #[test]
 fn without_a_disk_files_are_in_ram() {
     let other = pci::Device {
-        // The maker is right, but it is a network card.
-        model: 0x1041,
+        // The maker is right, but it is a console. The tests of the network have their card.
+        model: 0x1043,
         ..DISK
     };
     for devices in [vec![], vec![BRIDGE], vec![BRIDGE, other]] {
