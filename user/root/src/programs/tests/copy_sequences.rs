@@ -363,6 +363,13 @@ impl<'a> Run<'a> {
         let known: Vec<u64> = self.model.programs.keys().copied().collect();
         assert_eq!(list.keys().copied().collect::<Vec<_>>(), known);
         self.compare_signals(&heard);
+        // A program that is replaced loses its connections and watches together with its Endpoint.
+        for (number, program) in &mut self.model.programs {
+            if program.life == Life::Replacing && !seen.endpoints.contains(number) {
+                program.servers.clear();
+                program.watched.clear();
+            }
+        }
         for (number, [_, pages, creator]) in list {
             assert_eq!(self.model.programs[&number].creator, creator);
             assert!(creator == 0 || self.model.programs.contains_key(&creator));
@@ -551,12 +558,7 @@ impl<'a> Run<'a> {
         let connections: BTreeSet<(u64, u64)> = connections.collect();
         for pair in seen.connections.symmetric_difference(&connections) {
             // Those of a program that ends or is replaced go step by step.
-            let is_leaving = |one: u64| {
-                matches!(
-                    self.model.life(one),
-                    None | Some(Life::Ending | Life::Replacing)
-                )
-            };
+            let is_leaving = |one: u64| matches!(self.model.life(one), None | Some(Life::Ending));
             assert!(is_leaving(pair.0) || is_leaving(pair.1), "{pair:?}");
         }
         assert!(seen.ports.is_empty() && seen.more_ports.is_empty());
@@ -1325,8 +1327,6 @@ impl<'a> Run<'a> {
         program.next = Some((new, new_one.body));
         program.name = new_one.name.or(program.name);
         program.is_untrusted |= new_one.is_untrusted;
-        program.servers.clear();
-        program.watched.clear();
         (program.objects, program.listens) = (0, None);
         self.model.settle_signals(who, set_of(signals));
         // Whoever has watched the new one hears that its number is gone.
@@ -1734,7 +1734,7 @@ impl<'a> Run<'a> {
             creator.is_some_and(|creator| creator.servers.contains(&who))
         });
         // Nobody can say when a client that ends stops being one.
-        if of_client && self.model.life(creator.unwrap()) != Some(Life::Running) {
+        if of_client && !self.model.runs(creator.unwrap()) {
             return;
         }
         let is_new = self.model.life(other) == Some(Life::New);
