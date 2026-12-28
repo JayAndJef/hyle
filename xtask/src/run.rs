@@ -130,6 +130,7 @@ fn clue(text: &str) -> &str {
         "assertion failed",
         "FAILED",
         "Diff in",
+        "curl:",
     ]
     .iter()
     .find_map(|sign| {

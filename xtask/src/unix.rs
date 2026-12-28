@@ -34,6 +34,20 @@ const TESTS: &str = "posix-tests";
 const AT_ONCE: usize = 4;
 /// How long a line may take.
 const LINE: Duration = Duration::from_secs(120);
+/// Where the archives of GNU programs are.
+const GNU: &str = "https://ftp.gnu.org/gnu/";
+/// An address of GNU with the same folders, which leads to a server nearby.
+const GNU_MIRROR: &str = "https://ftpmirror.gnu.org/";
+/// When `curl` gives up: if no server answers for 10 seconds, or if less than 1,000 bytes come in
+/// each second for 20 seconds. Without this, it can wait for ever.
+const PATIENCE: [&str; 6] = [
+    "--connect-timeout",
+    "10",
+    "--speed-limit",
+    "1000",
+    "--speed-time",
+    "20",
+];
 /// Byte 7 of a file, by which Hyle knows a Unix program.
 const MARK: u8 = 72;
 /// What `configure` gets from us, in most programs.
@@ -387,17 +401,44 @@ fn fetch(port: &str, source: &Path) -> Result<PathBuf> {
     };
     if !archive.exists() {
         let part = vendor.join(format!("{name}.part"));
-        let mut download = command(
-            "curl",
-            &["--fail", "--silent", "--show-error", "--location"],
-        );
-        logged(&log, download.arg("--output").arg(&part).arg(address))?;
-        check(&part)?;
+        download(&log, &addresses(address), &part, check)?;
         fs::rename(&part, &archive)
             .map_err(|e| format!("cannot rename {}: {e}", part.display()))?;
     }
     check(&archive)?;
     Ok(archive)
+}
+
+/// Returns all addresses of an archive, in the order in which to try them.
+fn addresses(address: &str) -> Vec<String> {
+    let mirror = address.strip_prefix(GNU);
+    let mirror = mirror.map(|path| format!("{GNU_MIRROR}{path}"));
+    [address.to_owned()].into_iter().chain(mirror).collect()
+}
+
+/// Downloads a file from the first of these addresses that has the right one, as `check` says.
+///
+/// # Errors
+/// Fails if none has it, and says for each one why.
+fn download(
+    log: &str,
+    addresses: &[String],
+    file: &Path,
+    check: impl Fn(&Path) -> Result,
+) -> Result {
+    let mut reasons = Vec::new();
+    for address in addresses {
+        let mut curl = command(
+            "curl",
+            &["--fail", "--silent", "--show-error", "--location"],
+        );
+        curl.args(PATIENCE).arg("--output").arg(file).arg(address);
+        match logged(log, &mut curl).and_then(|()| check(file)) {
+            Ok(()) => return Ok(()),
+            Err(reason) => reasons.push(format!("{address}: {reason}")),
+        }
+    }
+    Err(reasons.join("; "))
 }
 
 /// Counts the instructions in a file that call a kernel.
@@ -683,5 +724,41 @@ mod tests {
         assert_eq!(passed("posix-files", "ok folders 562"), None);
         assert_eq!(passed("posix-files", "FAILED files 1 of 748"), None);
         assert_eq!(passed("posix-files", "files: not found"), None);
+    }
+
+    #[test]
+    fn only_archives_of_gnu_have_a_second_address() {
+        let sed = "https://ftp.gnu.org/gnu/sed/sed-4.9.tar.xz";
+        let mirror = "https://ftpmirror.gnu.org/sed/sed-4.9.tar.xz";
+        assert_eq!(addresses(sed), [sed, mirror]);
+        let other = "https://example.org/gnu/sed-4.9.tar.xz";
+        assert_eq!(addresses(other), [other]);
+    }
+
+    #[test]
+    fn a_download_goes_on_until_a_file_is_right() {
+        let folder = work_dir().unwrap().join("download-test");
+        new_folder(&folder).unwrap();
+        let [wrong, right, file] = ["wrong", "right", "file"].map(|name| folder.join(name));
+        write(&wrong, b"wrong").unwrap();
+        write(&right, b"right").unwrap();
+        let missing = format!("file://{}", folder.join("missing").display());
+        let [wrong, right] = [wrong, right].map(|path| format!("file://{}", path.display()));
+        let check = |file: &Path| {
+            let is_right = read(file)? == b"right";
+            is_right.then_some(()).ok_or("it is wrong".to_owned())
+        };
+        let log = "unix-download-test";
+
+        let all = [missing.clone(), wrong.clone(), right];
+        download(log, &all, &file, check).unwrap();
+        assert_eq!(read(&file).unwrap(), b"right");
+
+        let error = download(log, &[missing.clone(), wrong.clone()], &file, check).unwrap_err();
+        assert!(error.starts_with(&format!("{missing}: curl: ")), "{error}");
+        assert!(
+            error.ends_with(&format!("; {wrong}: it is wrong")),
+            "{error}"
+        );
     }
 }

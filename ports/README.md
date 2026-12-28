@@ -32,7 +32,7 @@ Each folder here says how to get one program from others and how to build it for
 | `build.sh` | The commands that build it |
 | `needs` | If it uses the library of another program: the names of these |
 
-GNU programs come as archives, because their repositories lack the finished `configure`.
+GNU programs come as archives, because their repositories lack the finished `configure`. If `ftp.gnu.org` does not answer or is too slow, `xtask` tries the same file at `ftpmirror.gnu.org`. The SHA-256 must be right there too.
 
 ## How a program is built
 
