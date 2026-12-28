@@ -115,7 +115,7 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 
 ## What the checks do not cover
 
-- **The longest checks have not run on the final state of M16:** Miri, Kani, the long random sequences, and the long comparison of the root program with its model, which has never come to its end. The laptop had no charger. Miri passed shortly before. Since then, only the reader of ELF files has moved out of `kcore`.
+- **The longest checks have not run on the final state of M16:** Miri, Kani, the long random sequences, and the long comparison of the root program with its model, which has never come to its end. The laptop had no charger. Miri passed shortly before. Since then, only the reader of ELF files has moved out of `kcore`, and its own tests have passed under Miri.
 - **The proofs are about small parts.** Kani proves where new objects go, that a copy gains no rights, and how a capability is stored. It also covers parts of planning RAM and of reading a program's file. That `retype`, `copy` and `revoke` use these parts correctly rests on tests.
 - **One step about device memory is an argument, not a proof.** Kani proves that keeping a range takes exactly its pages away, and that each piece of the rest starts where the last one ended. A comment in `boot.rs` argues that therefore no device memory touches RAM. The proofs also allow at most three gaps before each range, while the kernel allows 128. Tests try the whole.
 - **Shares are tested, not proven.** Random tests compare the kernel with a model on paper: 14 Threads, 3 shares and 7 Endpoints, with `check_all` after each step. No proof covers who pays or who runs.

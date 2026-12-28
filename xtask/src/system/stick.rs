@@ -116,7 +116,7 @@ fn usual_stick(long: &[u8]) -> Result<usize> {
     no_stick(person)?;
     plug(person, "usual", "2", &stick)?;
     for (line, rows) in [
-        ("ls /", &["bin  home  usb"][..]),
+        ("ls /", &["bin  home  tmp  usb"][..]),
         ("cat /usb/readme.txt", &["from Linux"]),
         ("cat /usb/README.TXT", &["from Linux"]),
         ("ls /usb/photos", &["A long name with spaces.jpg"]),
@@ -185,7 +185,7 @@ fn usual_stick(long: &[u8]) -> Result<usize> {
 
 /// Checks that `/usb` is not there, and that nothing can be written to it.
 fn no_stick(person: &mut Person) -> Result {
-    person.expect("ls /", &["bin  home"])?;
+    person.expect("ls /", &["bin  home  tmp"])?;
     let printed = person.run("echo x > /usb/x; echo $?; mkdir /usb; echo $?")?;
     let failed = printed.iter().filter(|row| *row == "1").count();
     check(
@@ -193,7 +193,7 @@ fn no_stick(person: &mut Person) -> Result {
         "something was written without a stick",
         &printed,
     )?;
-    person.expect("ls /", &["bin  home"])
+    person.expect("ls /", &["bin  home  tmp"])
 }
 
 /// A new table and large sectors at a controller without USB 3, then a slow stick without a table
@@ -269,7 +269,7 @@ fn other_kinds(long: &[u8]) -> Result<usize> {
         .iter()
         .any(|row| row.starts_with("cp: ") && row.contains("does not work"));
     check(says_why, "`cp` does not say that it has failed", &rows)?;
-    person.expect("echo alive; ls /", &["alive", "bin  home"])?;
+    person.expect("echo alive; ls /", &["alive", "bin  home  tmp"])?;
     // Only the copy may be harmed, before and after a repair.
     let system = slow.take_out()?;
     system.expect(&[("readme.txt", Some(FROM_LINUX)), ("long", Some(long))])?;
