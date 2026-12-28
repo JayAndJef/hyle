@@ -150,7 +150,7 @@ A file with the number 72 in byte 7 of its header is a [Unix program](unix.md). 
 
 **The number is no protection,** because everybody can write it into a file of their own. It only says how a program wants to be started. `copies` gives nothing that a program could not have by starting others, and all of it stays within its [limit](copies.md#the-pot).
 
-**After Ctrl+C,** the shell asks the terminal which group is in front, and [sends](copies.md#send_signal) signal 2 to it. If no program is in it any more, or if several Unix programs run in one pipeline, it sends the signal to each program that it has started, and to its group. Then it goes on waiting, because the program may handle the signal. Programs for Hyle in the same line end at once, as ever.
+**After Ctrl+C,** the shell asks the terminal which group is in front, and [sends](copies.md#send_signal) signal 2 to it. If no program is in it any more, or if several Unix programs run in one pipeline, it sends the signal to each program that it has started, and to its group. A program that has ended is still in its group until somebody fetches its result, as on Linux. So Ctrl+C does nothing if there are only such programs in the group. Then the shell goes on waiting, because the program may handle the signal. Programs for Hyle in the same line end at once, as ever.
 
 **Ctrl+\ ends all of them,** without asking.
 

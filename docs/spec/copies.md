@@ -86,12 +86,13 @@ If it fails, nothing has changed, and both programs are as before.
 **It happens in steps:**
 
 1. The Thread of the caller ends, and the number of the new program disappears.
-2. The root program frees the old memory, at most 256 Pages at a time, as for [a program that ends](process-server.md#how-a-program-ends). It counts until it is gone.
-3. Only then does the new contents begin to run.
+2. The caller loses its connections, `listen` and what it watches, all at once. Until then, it is still a client of its servers. If a program that it watches ends before that, the new contents do not hear of it. Everything else that is "gone" in the table goes before the last step.
+3. The root program frees the old memory, at most 256 Pages at a time, as for [a program that ends](process-server.md#how-a-program-ends). It counts until it is gone.
+4. Only then does the new contents begin to run.
 
 If a signal that waits ends the program instead, the number of the new one disappears too. Whoever [watches](process-server.md#watch) the new one hears of its end.
 
-For all others, the program is Running all the time. [`next_program`](process-server.md#next_program) counts the old and the new memory for it, and [`is_untrusted`](process-server.md#is_untrusted) shows the mark from the first step on. Requests in its name, which another program can send with a borrowed capability, get `Gone` until the third step. `stop` ends it in between too, and so does a signal that is not in the new set.
+For all others, the program is Running all the time. [`next_program`](process-server.md#next_program) counts the old and the new memory for it, but if the program ends meanwhile, only the old one. [`memory`](process-server.md#memory) counts one program. [`is_untrusted`](process-server.md#is_untrusted) shows the mark from the first step on. Requests in its name, which another program can send with a borrowed capability, get `Gone` until the last step. `stop` ends it in between too, and so does a signal that is not in the new set.
 
 ### The mark of new programs
 
