@@ -38,9 +38,17 @@ use runtime::stand_in::StandIn;
 use crate::common::*;
 use crate::model::{Admission, Answers, Model, Seen};
 
-/// How many programs can run at the same time. The memory of the server is enough for the
-/// buffers of so many and for 128 pipes.
+/// How many programs can run at the same time.
 const MAX_PROGRAMS: usize = 45;
+
+/// How many programs can have ended without the server having heard of it. It watches them too, and
+/// keeps their buffers.
+const MAX_UNNOTICED: usize = 40;
+
+/// How many Pages the server can have. That is enough for 128 pipes and for the buffers of all
+/// programs that run or of whose end it has not heard, with 16 Pages for each.
+const SERVER_PAGES: u64 = 4_000;
+const _: () = assert!((MAX_PIPES + MAX_PROGRAMS + MAX_UNNOTICED + 1) * 16 < SERVER_PAGES as usize);
 
 /// The first number of those that never ask anything, for `admit`.
 const NOBODY: u64 = 1_000_000;
@@ -232,6 +240,7 @@ struct Runner<'w, 'a> {
 
 impl<'w, 'a> Runner<'w, 'a> {
     fn new(world: &'w World<'a>) -> Self {
+        world.set_limit(SERVER_PAGES);
         let mut runner = Self {
             world,
             model: Model::default(),
@@ -397,8 +406,7 @@ impl<'w, 'a> Runner<'w, 'a> {
             }
             self.unnoticed.push(*number);
         }
-        // The server watches those too of which it has not heard.
-        if now || self.unnoticed.len() > 40 {
+        if now || self.unnoticed.len() > MAX_UNNOTICED {
             self.announce();
         } else {
             self.model.count("ended: noticed later");
@@ -778,4 +786,28 @@ fn random_sequences_do_what_the_pages_say() {
     for case in CASES {
         assert!(cases.contains_key(case), "never tested: {case}");
     }
+}
+
+/// The most that the server ever has to keep in these sequences: all pipes, the buffers of all
+/// programs that run, and those of the ones of whose end it has not heard.
+#[test]
+fn the_server_has_memory_for_the_largest_sequence() {
+    let root = StandIn::root();
+    let world = World::new(&root);
+    let mut runner = Runner::new(&world);
+    let new = Step::New(0, Vec::new(), true);
+    runner.step(&Step::AllPipes);
+    while runner.programs.len() < MAX_PROGRAMS {
+        runner.step(&new);
+    }
+    for _ in 0..MAX_UNNOTICED {
+        // The last one, so that all pipes stay.
+        let last = u16::try_from(runner.programs.len() - 2).unwrap();
+        runner.step(&Step::End(last, false));
+        runner.step(&new);
+    }
+    assert_eq!(runner.model.pipe_count(), MAX_PIPES);
+    assert_eq!(runner.programs.len(), MAX_PROGRAMS);
+    assert_eq!(runner.unnoticed.len(), MAX_UNNOTICED);
+    runner.finish();
 }
