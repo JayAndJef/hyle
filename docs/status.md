@@ -12,7 +12,7 @@
 
 **The network works** with the card of a virtual computer: `net` shows the own address, and `ping`, `host` and `fetch` use it. [A page from the network](how/network.md) explains who takes part. Try it with `cargo xtask run --network`, which reaches the internet. Only programs with [a permission](spec/shell.md#programs-that-may-use-the-network) get a connection. There is no encryption yet, and no driver for the card of a real computer.
 
-**Unix programs work, if they are compiled for Hyle.** `bash`, `make`, `vim`, `nano`, `less`, the C compiler `tcc`, and more than 100 small commands are there. Try `cargo xtask run --unix`, and then `bash` or `vim a`. The first time, it gets the sources from the internet and builds them. [Unix programs](spec/unix.md) says what they can rely on, and [a page about the inside](design/unix.md) how it works. The usual image, and the one in the browser, do not contain them.
+**Unix programs work, if they are compiled for Hyle.** `bash`, `make`, `vim`, `nano`, `less`, the C compiler `tcc`, and more than 100 small commands are there. `cargo xtask unix` gets the sources from the internet and builds them. Then try `cargo xtask run --unix`, and there `bash` or `vim a`. [Unix programs](spec/unix.md) says what they can rely on, and [a page about the inside](design/unix.md) how it works. The usual image, and the one in the browser, do not contain them.
 
 A second image boots the kernel with a program that tests the kernel alone.
 

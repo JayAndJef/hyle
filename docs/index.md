@@ -9,6 +9,10 @@ Hyle is an operating system kernel for 64-bit x86 computers, written in Rust. It
 
 **The name** is pronounced HY-lee. It is Aristotle's word for matter that has not taken a form yet. The free RAM that the kernel hands out is like that, until a program turns it into an object. The logo shows six Pages of RAM: four have become letters, and two are still free.
 
+The recording shows [Unix programs](spec/unix.md) in Hyle: `bash` starts, `vim` writes a small C program, `make` builds it, and other tools follow. It plays 1.4 times as fast as it was typed. To try it, build these programs with `cargo xtask unix`, and then start Hyle with `cargo xtask run --unix`.
+
+![Hyle in 50 seconds: bash starts, vim writes a small C program, make builds it, and diff, find, awk and tar run](pictures/unix-programs.gif)
+
 **Not done:** most of it. [Status](status.md) says what exists today.
 
 **New here?** [Try it out](try-it.md) starts it in your browser or in a window. [The big picture](how/index.md) then shows how it works, in short pages with pictures, and says which page answers which question.
