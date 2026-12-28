@@ -416,7 +416,17 @@ fn miri() -> Result<String> {
 /// `archive`, `elf`, `partitions` and `protocol` have nothing to find for Miri: they forbid unsafe
 /// code and use no crate that contains any.
 fn miri_tests(log: &str, arguments: &[&str]) -> Result {
-    let start = [MIRI_TOOLCHAIN, "miri", "test", "-p", "kcore", "-p", "abi"];
+    let start = [
+        MIRI_TOOLCHAIN,
+        "miri",
+        "test",
+        "-p",
+        "kcore",
+        "-p",
+        "abi",
+        "-p",
+        "elf",
+    ];
     let mut miri = command("cargo", &[&start[..], arguments].concat());
     miri.env("MIRIFLAGS", "-Zmiri-strict-provenance")
         .env("CARGO_BUILD_JOBS", JOBS);
