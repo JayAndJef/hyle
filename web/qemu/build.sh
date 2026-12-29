@@ -157,11 +157,11 @@ C
 )
 
 # QEMU. The size of the memory cannot change while it runs. It holds the RAM of the
-# virtual computer (256 MiB), the translated code (256 MiB) and QEMU's own data.
+# virtual computer (up to 1 GiB), the translated code (up to 512 MiB) and QEMU's own data.
 unset CFLAGS CXXFLAGS LDFLAGS
 flags="-O3 -Wno-error=unused-command-line-argument -matomics -mbulk-memory -DNDEBUG \
 -DG_DISABLE_ASSERT -D_GNU_SOURCE -pthread -sASYNCIFY=1 -sASYNCIFY_IMPORTS=ffi_call_js \
--sPROXY_TO_PTHREAD=1 -sFORCE_FILESYSTEM -sALLOW_TABLE_GROWTH -sTOTAL_MEMORY=1GB \
+-sPROXY_TO_PTHREAD=1 -sFORCE_FILESYSTEM -sALLOW_TABLE_GROWTH -sTOTAL_MEMORY=2GB \
 -sWASM_BIGINT -sMALLOC=mimalloc -sEXPORT_ES6=1 -sENVIRONMENT=web,worker"
 mkdir -p build/qemu
 (

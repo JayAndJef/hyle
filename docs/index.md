@@ -92,7 +92,7 @@ The split matters for finding bugs. A mistake in `kcore` can be caught by a test
 | `cargo xtask measure --programs` | Measures how much of the processor's time each program of the whole system uses, at rest and during six activities. It asks QEMU several hundred times per second which program runs, and takes about two minutes |
 | `cargo xtask measure --waiting` | Measures how long somebody at the screen waits: for the prompt after power on, for a character, and for lines such as `ls` and `cp`. It looks at pictures of the screen, and takes about a minute |
 | `cargo xtask docs` | Builds this site into `target/site` |
-| `cargo xtask web` | Builds the page on which Hyle runs in a browser, into `target/site/try`. `cargo xtask docs` deletes it, so that one comes first. The first time, it builds QEMU too, which takes some minutes and 3 GB of room. `node web/test.mjs` then tries the page in Chrome |
+| `cargo xtask web` | Builds the page on which Hyle runs in a browser, into `target/site/try`. `cargo xtask unix` comes before it. `cargo xtask docs` deletes it, so that one comes first. The first time, it builds QEMU too, which takes some minutes and 3 GB of room. `node web/test.mjs` then tries the page in Chrome |
 | `cargo xtask trust` | Lists what the checks accept without proof: assumptions, skipped tests and silenced warnings |
 
 ## API reference

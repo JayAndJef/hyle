@@ -6,8 +6,9 @@ use std::fs;
 use std::path::Path;
 
 use crate::Result;
-use crate::qemu::system_iso;
+use crate::qemu::{Build, Image, build_iso, system_iso};
 use crate::run::{command, logged, root};
+use crate::unix;
 
 /// What decides how QEMU is built, in `web/qemu`.
 const QEMU_INPUTS: [&str; 3] = ["build.sh", "x2apic.patch", "screen.patch"];
@@ -23,7 +24,8 @@ const PAGE: [&str; 6] = [
 ];
 
 /// Builds everything into `target/site/try`, which is a part of the documentation site.
-/// `cargo xtask docs` deletes the folder, so it has to come first.
+/// `cargo xtask docs` deletes the folder, so it has to come first. `cargo xtask unix` must have built
+/// the Unix programs.
 ///
 /// # Errors
 /// Fails if something cannot be built, downloaded or written.
@@ -38,11 +40,15 @@ pub fn build() -> Result<String> {
         let file = root().join(file);
         copy(&file, &page.join(file.file_name().unwrap_or_default()))?;
     }
-    let image = page.join("hyle.iso");
-    copy(&system_iso()?, &image)?;
-    // Without the name and the time, equal images give equal files.
-    let mut gzip = command("gzip", &["--best", "--no-name"]);
-    logged("web-image", gzip.arg(&image))?;
+    let with_unix = build_iso(Image::SystemWithUnix, Build::Release)?;
+    for (from, name) in [(system_iso()?, "hyle.iso"), (with_unix, "hyle-unix.iso")] {
+        let image = page.join(name);
+        copy(&from, &image)?;
+        // Without the name and the time, equal images give equal files.
+        let mut gzip = command("gzip", &["--best", "--no-name"]);
+        logged("web-image", gzip.arg(&image))?;
+    }
+    unix::pack_sources(&page.join("unix-source.tar.xz"))?;
     Ok(format!(
         "built {}. To open it: python3 -m http.server --bind 127.0.0.1 --directory target/site, \
          then http://127.0.0.1:8000/try/",

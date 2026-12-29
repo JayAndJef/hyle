@@ -5,6 +5,8 @@
 // the shell and the file server, so nobody has to read the screen. Then it types `shutdown`,
 // and waits until the page says that the computer is off.
 //
+// After that, it starts Hyle with the Unix programs. There, `bash` has to run before `reboot` does.
+//
 // The server here sends no special headers, as GitHub Pages. CHROME names another program.
 
 import { spawn } from "node:child_process";
@@ -70,10 +72,12 @@ async function run() {
   const evaluate = async (expression) =>
     (await send("Runtime.evaluate", { expression, returnByValue: true, userGesture: true })).result
       ?.value;
-  const press = async (code) => {
+  const press = async (...codes) => {
     for (const type of ["rawKeyDown", "keyUp"]) {
-      await send("Input.dispatchKeyEvent", { type, code });
-      await sleep(40);
+      for (const code of codes) {
+        await send("Input.dispatchKeyEvent", { type, code });
+        await sleep(40);
+      }
     }
   };
   const text = (id) => evaluate(`document.getElementById("${id}")?.textContent`);
@@ -91,22 +95,28 @@ async function run() {
 
   const began = Date.now();
   const seconds = () => `${((Date.now() - began) / 1000).toFixed(1)} s`;
-  try {
+  const OTHER_KEYS = { " ": ["Space"], "-": ["Minus"], "&": ["ShiftLeft", "Digit7"] };
+  // The shell takes some more seconds after the start, and hears nothing before that.
+  const enter = async (command) => {
+    for (const c of command) await press(...(OTHER_KEYS[c] ?? [`Key${c.toUpperCase()}`]));
+    await sleep(500);
+    await savePicture();
+    await press("Enter");
+    await sleep(3000);
+  };
+  const start = async (button) => {
+    // Without the first step, the browser could keep the page as it is.
+    await send("Page.navigate", { url: "about:blank" });
     await send("Page.navigate", { url: `http://127.0.0.1:${server.address().port}/try/` });
     await until("the button", () =>
-      evaluate(`(() => { const b = document.getElementById("start");
-        if (!b || b.disabled || b.hidden) return false; b.click(); return true })()`),
+      evaluate(`(() => { const b = document.getElementById("${button}");
+        if (!b || b.disabled || b.parentElement.hidden) return false; b.click(); return true })()`),
     );
     await until("the first start", async () => (await starts()) > 0);
     console.log(`Hyle has started after ${seconds()}`);
-    // The shell takes some more seconds, and hears nothing before that.
-    const enter = async (command) => {
-      for (const letter of command) await press(`Key${letter.toUpperCase()}`);
-      await sleep(500);
-      await savePicture();
-      await press("Enter");
-      await sleep(3000);
-    };
+  };
+  try {
+    await start("start");
     await until("the second start", async () => {
       await enter("reboot");
       return (await starts()) > 1;
@@ -117,6 +127,12 @@ async function run() {
       return /switched the computer off/.test(await text("state"));
     });
     console.log(`the shell has switched it off after ${seconds()}`);
+    await start("start-unix");
+    await until("the start after bash", async () => {
+      await enter("bash -c true && reboot");
+      return (await starts()) > 1;
+    });
+    console.log(`bash has run after ${seconds()}`);
   } catch (error) {
     await savePicture();
     console.error(`The log of the page:\n${await text("log")}`);

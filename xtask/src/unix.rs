@@ -335,10 +335,21 @@ fn in_a_box(recipe: &Path, source: &Path, out: &Path, needs: &[String]) -> Comma
 /// is the SHA-256 of the archive there.
 fn unpack(port: &str, recipe: &Path, folder: &Path) -> Result {
     let log = format!("unix-{port}");
+    let Some(archive) = archive_of(port, recipe)? else {
+        return Ok(());
+    };
+    let mut tar = command("tar", &["--extract", "--strip-components=1", "--file"]);
+    logged(&log, tar.arg(&archive).arg("--directory").arg(folder))
+}
+
+/// Returns the archive with the source of a port, and gets it first if it is missing. A port with
+/// nothing but our own files has none.
+fn archive_of(port: &str, recipe: &Path) -> Result<Option<PathBuf>> {
+    let log = format!("unix-{port}");
     let archive = if recipe.join("source").exists() {
         fetch(port, &recipe.join("source"))?
     } else if !recipe.join(MODULE).exists() {
-        return Ok(());
+        return Ok(None);
     } else {
         let module = format!("ports/{port}/{MODULE}");
         let commit = commit_of(port)?;
@@ -360,8 +371,43 @@ fn unpack(port: &str, recipe: &Path, folder: &Path) -> Result {
         logged(&log, pack.arg("--output").arg(&archive).arg(&commit))?;
         archive
     };
-    let mut tar = command("tar", &["--extract", "--strip-components=1", "--file"]);
-    logged(&log, tar.arg(&archive).arg("--directory").arg(folder))
+    Ok(Some(archive))
+}
+
+/// Packs what the Unix programs are made of into one file: the archives with their sources, and the
+/// folder `ports` with our changes and the scripts that build them. Whoever publishes an image with
+/// these programs must offer that.
+///
+/// # Errors
+/// Fails if a source cannot be fetched, or the file cannot be written.
+pub fn pack_sources(file: &Path) -> Result {
+    let folder = work_dir()?.join("unix-source");
+    empty(&folder)?;
+    let ports = folder.join("ports");
+    new_folder(&ports)?;
+    let archives = folder.join("archives");
+    new_folder(&archives)?;
+    for entry in inside(&root().join("ports"))? {
+        if !entry.is_dir() {
+            copy(&entry, &ports.join(name_of(&entry)))?;
+            continue;
+        }
+        let port = name_of(&entry);
+        if let Some(archive) = archive_of(&port, &entry)? {
+            copy(&archive, &archives.join(name_of(&archive)))?;
+        }
+        let to = ports.join(&port);
+        new_folder(&to)?;
+        for part in inside(&entry)? {
+            // The source in a submodule is in its archive already.
+            if part.is_file() {
+                copy(&part, &to.join(name_of(&part)))?;
+            }
+        }
+    }
+    let mut tar = command("tar", &["--create", "--xz", "--file"]);
+    tar.arg(file).arg("--directory").arg(&folder);
+    logged("unix-source", tar.args(["ports", "archives"]))
 }
 
 /// Returns the commit of the submodule of a port, as this repository names it.

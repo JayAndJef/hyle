@@ -739,7 +739,7 @@ The numbers that mark the boot information, the archive and the start page spell
 
 ## 100. Hyle runs in a browser, in a QEMU of our own
 
-The site has a page on which everybody can try Hyle. A copy of QEMU, compiled to WebAssembly, runs in the browser and starts the same disc image as everywhere else. Hyle needs no change for that.
+The site has a page on which everybody can try Hyle. A copy of QEMU, compiled to WebAssembly, runs in the browser and starts the same disc images as everywhere else. Hyle needs no change for that.
 
 | Alternative | Why not |
 |---|---|
@@ -753,6 +753,8 @@ So `web/qemu` builds [`qemu-wasm`](https://github.com/ktock/qemu-wasm) at a fixe
 **What it costs:** this is QEMU 8.2 from 2023, with nobody who corrects it for us. The page has no other site's data and no network, so a mistake in it reaches only what the browser gives to any page. Building it needs the network and a compiler of its own, Emscripten 3.1.50. No other part of the project depends on it.
 
 **Licence:** QEMU is under the GNU General Public License, version 2, and parts of it under later ones. Whoever offers the program must offer its source code. So the build packs all of it, with the libraries, our changes and the script, into one file that is published next to the page.
+
+**There are two buttons,** since M16. The first one starts the small image, with 7 MB to load. The second one starts that with [the Unix programs](#118-files-for-unix-programs-are-in-usr-and-links-never-lead-out-of-what-a-program-sees), with 18 MB, so nobody waits for them who does not want them. Next to it is a file with the source code of all these programs. `vim` needs more memory than a terminal gets with 256 MiB of RAM, so this one has 1 GiB, and QEMU 2 GiB together.
 
 *Added before M12.*
 
@@ -995,7 +997,7 @@ Hyle has the GPL, version 3 or later. The layer below `musl` ends up inside of e
 
 `vim` and `git` bring hundreds of files. They come with the image, like `/bin`. Only `init` can change them, so [the shell trusts them](../spec/untrusted-programs.md).
 
-- **They have a folder of their own,** so that the small image, and the one in the browser, can leave them out.
+- **They have a folder of their own,** so that the small image can leave them out.
 - **They are always in RAM,** as `/bin` is. That is simple, and costs RAM.
 - **[Symbolic links](../spec/files.md#links) come with them.** A link with a `/` at its start begins at the top folder of the program that uses it. So nobody can put a link into a folder that leads another program, or themselves, to files outside of what it sees.
 - **No hard links.** One file with several names would need rules for `/usb`, `/bin` and what `remove` means.
