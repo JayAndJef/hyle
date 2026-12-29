@@ -7,7 +7,7 @@
 
 A microkernel in Rust for 64-bit x86, in the style of seL4. Parts of it are formally verified, but the kernel as a whole is not.
 
-[![Hyle in 50 seconds: bash starts, vim writes a small C program, make builds it, and diff, find, awk and tar run](docs/pictures/unix-programs.gif)](https://jayandjef.github.io/hyle/try/)
+[![Hyle in 70 seconds: bash starts, vim writes a small C program, make builds it, diff, find, awk and tar run, and fetch gets a page from the internet](docs/pictures/unix-programs.gif)](https://jayandjef.github.io/hyle/try/)
 
 ## Build and run
 
@@ -23,10 +23,10 @@ This opens Hyle in a window. Type `help` there.
 
 ```sh
 cargo xtask unix
-cargo xtask run --unix
+cargo xtask run --unix --network
 ```
 
-The first command gets their sources from the internet and builds them, which takes some minutes and needs `bwrap`. Then type `bash` in the window. These programs are not in the browser yet.
+The first command gets their sources from the internet and builds them, which takes some minutes and needs `bwrap`. Then type `allow network bash` in the window. With `bash` alone, it cannot reach the network. These programs are not in the browser yet.
 
 ## Why the name?
 
