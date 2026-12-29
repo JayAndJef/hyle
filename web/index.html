@@ -17,7 +17,9 @@ a { color: var(--mark) }
 #computer:focus-within { border-color: var(--mark); box-shadow: 0 0 0 2px var(--mark) }
 #computer:fullscreen { display: grid; place-items: center; border: 0; box-shadow: none }
 canvas { display: block; width: 100%; height: 100%; object-fit: contain; outline: 0 }
-#start { position: absolute; inset: 0; margin: auto; width: max-content; height: max-content; padding: .8rem 1.6rem; font: inherit; font-size: 1.2rem; cursor: pointer }
+#starts { position: absolute; inset: 0; margin: auto; width: max-content; height: max-content; display: grid; gap: .8rem }
+#starts button { padding: .8rem 1.6rem; font-size: 1.2rem; cursor: pointer }
+#starts[hidden] { display: none }
 .bar { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center; justify-content: space-between; min-height: 2.5rem }
 button { font: inherit }
 button[hidden] { display: none !important }
@@ -38,7 +40,10 @@ td { padding: .2rem 1rem .2rem 0; vertical-align: top }
 
 <div id="computer">
 <canvas id="screen" width="1280" height="800" tabindex="0" aria-label="The screen of the virtual computer"></canvas>
+<div id="starts">
 <button id="start" disabled>Start (about 7 MB)</button>
+<button id="start-unix" disabled>Start with Unix programs (about 18 MB)</button>
+</div>
 </div>
 <div class="bar">
 <span id="state" role="status">Preparing …</span>
@@ -53,12 +58,23 @@ td { padding: .2rem 1rem .2rem 0; vertical-align: top }
 <tr><td><code>spin</code></td><td>Computes without end. Alt+2 shows the second of four terminals, which works as before. Ctrl+C ends it</td></tr>
 </table>
 
+<p><b>With Unix programs,</b> <code>bash</code>, <code>vim</code>, <code>nano</code>, <code>make</code>, a small C compiler and more than 100 other commands are there too. It takes about 40 seconds to start, and needs 2 GB of free memory. Each program takes some seconds here, and <code>vim</code> about 12.</p>
+
+<table>
+<tr><td><code>bash</code></td><td>The shell that most Linux systems have. The lines below are for it</td></tr>
+<tr><td><code>ls /usr/bin</code></td><td>The Unix programs</td></tr>
+<tr><td><code>seq 9 | sort -r | head -2</code></td><td>Three programs that work together</td></tr>
+<tr><td><code>vim notes</code></td><td>An editor: <code>i</code> to write, Esc, and then <code>:wq</code> to save and leave</td></tr>
+</table>
+
+<p>Programs that you compile yourself do not start here. Hyle protects the others from them only on processors that it knows, and this one is imitated.</p>
+
 <p><b>Good to know:</b> it needs a real keyboard, and takes the keys as on a US keyboard. All files are gone when you close or reload the page. The browser keeps some shortcuts for itself, such as Ctrl+W, and in some browsers Alt+1. It is much slower here than on a real computer. The keys F1 to F12 go to the browser, so F6 leaves the picture.</p>
 
 <details><summary>What the system logs</summary><pre id="log"></pre></details>
 
 <p><a href="../index.html">How Hyle works</a></p>
-<p><small>The virtual computer is <a href="https://www.qemu.org">QEMU</a>, in the version for browsers by <a href="https://github.com/ktock/qemu-wasm">Kohei Tokunaga</a>, with changes for Hyle. It is free software under the GNU General Public License, version 2. <a href="qemu/source.tar.xz">Its complete source code</a>, with all changes, libraries and the script that builds it.</small></p>
+<p><small>The virtual computer is <a href="https://www.qemu.org">QEMU</a>, in the version for browsers by <a href="https://github.com/ktock/qemu-wasm">Kohei Tokunaga</a>, with changes for Hyle. It is free software under the GNU General Public License, version 2. <a href="qemu/source.tar.xz">Its complete source code</a>, with all changes, libraries and the script that builds it. The Unix programs are free software too, most of them under the GNU General Public License, version 3. <a href="unix-source.tar.xz">Their complete source code</a>, with all changes and the scripts that build them. <a href="https://github.com/JayAndJef/hyle/tree/main/ports">The list of them</a> names their licences.</small></p>
 <script type="module" src="page.js"></script>
 </body>
 </html>

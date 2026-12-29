@@ -18,6 +18,7 @@ on:
       - crates/**
       - kernel/**
       - user/**
+      - ports/**
       - xtask/**
       - web/**
       - .cargo/**
@@ -67,7 +68,18 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends xorriso ninja-build autoconf \
-            automake libtool libltdl-dev pkg-config libglib2.0-dev-bin python3-venv
+            automake libtool libltdl-dev pkg-config libglib2.0-dev-bin python3-venv bubblewrap
+      # Ubuntu lets no program make a box of its own, unless there is a rule for it. `bwrap` needs that.
+      - run: sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
+      # The Unix programs change rarely too. `xtask` finds out by itself what is out of date.
+      - uses: actions/cache@v6
+        with:
+          path: |
+            target/unix
+            vendor
+          key: unix-${{ hashFiles('ports/**', 'user/unix/**', 'xtask/src/unix.rs') }}
+          restore-keys: unix-
+      - run: cargo xtask unix
       - run: cargo xtask web
       # A page that does not work is not published.
       - run: node web/test.mjs target/xtask/web-test.png

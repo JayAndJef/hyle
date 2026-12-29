@@ -2,7 +2,7 @@
 
 const find = (id) => document.getElementById(id);
 const canvas = find("screen");
-const start = find("start");
+const starts = find("starts");
 const log = find("log");
 
 function say(text) {
@@ -37,9 +37,19 @@ async function bytes(path) {
   return answer;
 }
 
+/**
+ * What each button starts: the disc image, the RAM of the virtual computer, the room for its
+ * translated code in MiB, and how long Hyle takes until it hears the keys. A terminal of Hyle may use a twelfth of the RAM, and `vim` needs more
+ * than 30 MiB. All must fit into the memory of QEMU, which `qemu/build.sh` sets.
+ */
+const KINDS = {
+  "start": { image: "hyle.iso.gz", ram: "256M", code: 256, wait: "a quarter of a minute" },
+  "start-unix": { image: "hyle-unix.iso.gz", ram: "1G", code: 512, wait: "40 seconds" },
+};
+
 /** Starts the virtual computer, and returns what QEMU offers to this page. */
-async function startQemu() {
-  const packed = (await bytes("hyle.iso.gz")).body;
+async function startQemu(kind) {
+  const packed = (await bytes(kind.image)).body;
   const image = new Response(packed.pipeThrough(new DecompressionStream("gzip")));
   const files = { "/hyle.iso": image.arrayBuffer() };
   for (const name of ["bios-256k.bin", "vgabios-stdvga.bin", "kvmvapic.bin"]) {
@@ -56,8 +66,8 @@ async function startQemu() {
   const module = {
     // The network and the disk are missing on purpose: neither would work here.
     arguments: [
-      ["-M", "q35"], ["-cpu", "max"], ["-m", "256M"],
-      ["-accel", "tcg,tb-size=256"],
+      ["-M", "q35"], ["-cpu", "max"], ["-m", kind.ram],
+      ["-accel", `tcg,tb-size=${kind.code}`],
       ["-L", "/bios"], ["-cdrom", "/hyle.iso"],
       ["-nic", "none"], ["-display", "none"],
       ["-serial", "file:/dev/stdout"],
@@ -162,14 +172,16 @@ function passKeys(qemu) {
   });
 }
 
-start.addEventListener("click", async () => {
-  start.hidden = true;
+starts.addEventListener("click", async (event) => {
+  const kind = KINDS[event.target.id];
+  if (!kind) return;
+  starts.hidden = true;
   say("Loading …");
-  const qemu = await startQemu();
+  const qemu = await startQemu(kind);
   showScreen(qemu);
   passKeys(qemu);
   canvas.focus();
-  say("Running. Hyle takes about a quarter of a minute to start. Then type, and click the picture if it does not react.");
+  say(`Running. Hyle takes about ${kind.wait} to start. Then type, and click the picture if it does not react.`);
   find("full").hidden = !document.fullscreenEnabled;
 });
 
@@ -181,9 +193,9 @@ find("full").addEventListener("click", async () => {
 });
 
 if (await canShareMemory()) {
-  start.disabled = false;
+  for (const button of starts.children) button.disabled = false;
   say("Ready.");
 } else {
-  start.hidden = true;
+  starts.hidden = true;
   say("This browser cannot run it: threads that share memory are missing. A current Chrome, Edge or Firefox on a computer can.");
 }

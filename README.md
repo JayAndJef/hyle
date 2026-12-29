@@ -26,7 +26,7 @@ cargo xtask unix
 cargo xtask run --unix --network
 ```
 
-The first command gets their sources from the internet and builds them, which takes some minutes and needs `bwrap`. Then type `allow network bash` in the window. With `bash` alone, it cannot reach the network. These programs are not in the browser yet.
+The first command gets their sources from the internet and builds them, which takes some minutes and needs `bwrap`. Then type `allow network bash` in the window. With `bash` alone, it cannot reach the network. [In the browser](https://jayandjef.github.io/hyle/try/), the second button starts Hyle with these programs, but without a network.
 
 ## Why the name?
 
