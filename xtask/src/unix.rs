@@ -285,6 +285,9 @@ pub fn box_with_tools() -> Command {
             format!("/{name}"),
         ]);
     }
+    // On Debian and Ubuntu, `awk` and others are links that lead through this folder.
+    let links = "/etc/alternatives";
+    bwrap.args(["--ro-bind-try", links, links]);
     bwrap.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
     bwrap.args(["--setenv", "PATH", "/usr/bin"]);
     bwrap
