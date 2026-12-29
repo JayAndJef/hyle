@@ -8,7 +8,8 @@
     --sysincludepaths="{B}/include:/usr/include" --libpaths="{B}:/usr/lib" --crtprefix="/usr/lib"
 echo '#define CONFIG_TCC_SWITCHES "-static"' >> config.h
 make -j"$JOBS" tcc
-make libtcc1.a
+# Without this, it would take the headers of this computer, which belong to another C library.
+make libtcc1.a 'XFLAGS-unx=-B$(TOPSRC) -I/hyle/include'
 hyle-cc -O2 -I. -DTARGETOS_Hyle=1 -o tcc-for-hyle tcc.c
 
 install -D tcc-for-hyle "$OUT/usr/bin/tcc"
