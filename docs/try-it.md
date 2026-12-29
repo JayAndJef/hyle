@@ -1,6 +1,6 @@
 # Try it out
 
-**[Try Hyle in your browser](https://jayandjef.github.io/hyle/try/)** without installing anything. It needs a current Chrome, Edge or Firefox on a computer with a keyboard. It is much slower there, and all files are gone after you leave the page. The second button starts Hyle with [Unix programs](spec/unix.md), such as `bash` and `vim`. This one takes about 40 seconds to start, and needs 2 GB of free memory.
+**[Try Hyle in your browser](https://jayandjef.github.io/hyle/try/)** without installing anything. It needs a current Chrome, Edge or Firefox on a computer with a keyboard. It is much slower there, and all files are gone after you leave the page. The second button starts Hyle with [Unix programs](spec/unix.md), such as `bash` and `vim`. This one takes about 40 seconds to start, or longer on a slow computer, and needs 2 GB of free memory.
 
 ## In a window
 
